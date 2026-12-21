@@ -21,7 +21,7 @@ const load = (rel) => require(path.join(root, rel));
   "js/engine/pool_solver.js",
   "js/engine/layout_v4.js",
   "js/engine/layout_v41.js",
-  "js/engine/layout_glm.js",
+  "js/engine/layout_glm.js", "js/engine/layout_glm5_next.js",
   "js/engine/kv_index.js",
   "js/engine/analysis.js",
   "js/engine/pp.js",
@@ -97,7 +97,7 @@ for (const m of allModels) {
     const tag = `${m.name}[${asyncOn ? "async" : "sync"}]`;
     ok(Number.isFinite(res.kv_bytes_per_token) && res.kv_bytes_per_token > 0, `${tag} kv_bytes_per_token > 0`);
     ok(Boolean(c.runtime_meta && c.runtime_meta.classification
-      && ["v41_cross_layer", "v4_compressed", "swa_hybrid", "linear_hybrid", "single_group_full"].includes(c.runtime_meta.classification.kv_family)),
+      && ["v41_cross_layer", "v4_compressed", "swa_hybrid", "linear_hybrid", "glm5_next", "single_group_full"].includes(c.runtime_meta.classification.kv_family)),
       `${tag} runtime_meta.classification.kv_family 有效`);
     if (!asyncOn) {
       ok(KVC.kvIndex.supports(m.name), `${m.name} kvIndex.supports === true`);

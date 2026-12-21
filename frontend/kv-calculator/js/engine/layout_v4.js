@@ -231,13 +231,13 @@
     const inFlightSteady = asyncOn ? (1 + runtimeSpec) : 0;
     function _v4SteadyGroup(Lv, win, blk) {
       if (!Lv) return 0;
-      const alloc = cdiv(Lv + lookaheadSteady, blk);
+      const alloc = cdiv(Math.min(Lv + lookaheadSteady, La), blk);
       const freed = Math.floor(Math.max(0, Lv - inFlightSteady - win) / blk);
       return Math.max(0, alloc - freed);
     }
     const LSteady = Lt || La;
-    const g0St = nR4 ? _mlaBlocks(LSteady + lookaheadSteady, 4) : 0;
-    const g1St = nR128 ? _mlaBlocks(LSteady + lookaheadSteady, 128) : 0;
+    const g0St = nR4 ? _mlaBlocks(Math.min(LSteady + lookaheadSteady, La), 4) : 0;
+    const g1St = nR128 ? _mlaBlocks(Math.min(LSteady + lookaheadSteady, La), 128) : 0;
     const g2St = _v4SteadyGroup(LSteady, window, swaBlock);
     const g3St = g2St;
     const g4St = nR4 ? _v4SteadyGroup(LSteady, c4Window, c4Block) : 0;

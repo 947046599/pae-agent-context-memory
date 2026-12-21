@@ -122,6 +122,8 @@
       enableMtp: Number(kv.num_speculative_tokens) > 0,
       // attention 分片规则按模型族查表（checkpoint.js ATTENTION_SUBMODULE）
       modelType: String(cfg.model_type || ""),
+      numKeyValueHeads: cfg.num_key_value_heads, numAttentionHeads: cfg.num_attention_heads,
+      isMla: Boolean(cfg.kv_lora_rank || cfg.compress_ratios),
       // DSA CP：开 = wq_b 复制，关 = ÷TP（deepseek_v41/model.py:407）
       dsaCp: st.enableDsaCp !== false,
       useSequenceParallelMoe: Boolean(st.useSequenceParallelMoe),
@@ -153,7 +155,7 @@
       lastPaint = now;
       if (seq === renderSeq && app.weightLoadProgress) app.weightLoadProgress(p.done, p.total);
     }).then((res) => {
-      if (seq !== renderSeq) return;
+      if (seq !== renderSeq || st?.currentVariant?.repo !== repo || st?.currentVariant?.owner !== owner) return;
       inFlightKey = null;
       const latest = (pendingOpts && KVC.checkpoint.rowsFromCache)
         ? (KVC.checkpoint.rowsFromCache(owner, repo, pendingOpts) || res)
@@ -169,7 +171,7 @@
           perBytes: totalPer(latest.rows) });
       }
     }).catch((err) => {
-      if (seq !== renderSeq) return;
+      if (seq !== renderSeq || st?.currentVariant?.repo !== repo || st?.currentVariant?.owner !== owner) return;
       inFlightKey = null;
       const reason = (err && err.message) ? err.message : String(err);
       renderError(host, reason);

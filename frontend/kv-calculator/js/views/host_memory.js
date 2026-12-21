@@ -61,8 +61,8 @@
   }
 
   /** Max Concurrency 之后的显存组成卡片:与 KPI 同在一个 4 列栅格里,幂等替换原有 .mem-kpi 卡片。
-   *  item = [label, value, color, display?, sub?];后两项可覆盖默认的 GiB / 百分比。 */
-  function renderMetrics(items, total) {
+   *  item = [label, value, color, display?]，display 可覆盖默认的 GiB 格式。 */
+  function renderMetrics(items) {
     const host = document.getElementById("kpi-tiles");
     if (!host) return;
     // 幂等清理：先移除上次 renderMetrics 追加的 .mem-kpi 卡片，避免单独调用 hostMemory.render 时重复累加
@@ -79,14 +79,11 @@
       const label = String(it[0]);
       const val = Number(it[1]) || 0;
       const color = it[2];
-      const pct = total > 0 ? (val / total * 100).toFixed(1) : "0.0";
       const display = it[3] !== undefined ? String(it[3])
         : F.fmtNum(val, 3) + " GiB";
-      const sub = it[4] !== undefined ? String(it[4]) : `${pct}% of total`;
       return `<div class="kpi mem-kpi" style="--accent:${F.escapeAttr(color)}">` +
         `<span class="kpi-label">${F.escapeHtml(label)}</span>` +
         `<div class="kpi-row"><span class="kpi-value mid">${F.escapeHtml(display)}</span></div>` +
-        (sub ? `<div class="kpi-row sub"><span class="kpi-sub">${F.escapeHtml(sub)}</span></div>` : "") +
         `</div>`;
     }).join("");
     if (typeof host.insertAdjacentHTML === "function") host.insertAdjacentHTML("beforeend", cards);
@@ -113,7 +110,7 @@
     const mml = zero ? 0 : (num(kv.max_model_len) || num(c.max_model_len) || 0);
     const specTok = zero ? 0 : Math.max(0, Math.trunc(num(kv.num_speculative_tokens) || 0));
     const numTxt = (v) => Number(v || 0).toLocaleString("en-US");
-    const availGb = zero ? 0 : (num(c.available_kv_gb) || 0);
+    const availGb = zero ? 0 : (rm.planner_bytes != null ? rm.planner_bytes / 2 ** 30 : num(c.available_kv_gb) || 0);
     const L = KVC.latex || null;
     const texInline = (t) => (L ? L.render(t) : `<code>${F.escapeHtml(t)}</code>`);
     const texBlock = (t) => {
@@ -189,7 +186,10 @@
 
     const rows = [];
     const bpbMib = bpb > 0 ? F.fmtNum(bpb / (1024 * 1024), 2) : "0";
-    const poolLines = bpb > 0
+    const poolLines = !zero && c.pp_stages ? [
+      'N_{\\text{total}} = \\min_{i \\in PP} N_i = ' + numTxt(nb),
+      'N_{\\text{avail}} = ' + numTxt(usableNb),
+    ] : bpb > 0
       ? [
         `N_{\\text{total}} = \\left\\lfloor \\frac{M_{\\text{kv}}}{S_{\\text{blk}}} \\right\\rfloor`,
         `= \\left\\lfloor \\frac{${F.fmtNum(availGb, 2)}\\text{ GiB}}{${bpbMib}\\text{ MiB}} \\right\\rfloor = ${numTxt(nb)}`,
@@ -342,10 +342,14 @@
         { subnoteHtml: admSubnote }
       ));
 
-      const specSym = specTok > 0 ? " + 2\\cdot\\text{spec}" : "";
-      const specVal = specTok > 0 ? ` + 2 \\times ${numTxt(specTok)}` : "";
+      const capped = mml > 0 && finalCtx + 2 * specTok > mml;
+      const slotLen = capped ? mml : finalCtx + 2 * specTok;
+      const specSym = capped ? "" : specTok > 0 ? " + 2\\cdot\\text{spec}" : "";
+      const slotTex = capped ? "L_{\\max}" : "L_{\\text{total}}" + specSym;
+      const specVal = capped ? "" : specTok > 0 ? ` + 2 \\times ${numTxt(specTok)}` : "";
       let endDesc = `生成结束时总上下文长度 L_total = ${numTxt(finalCtx)} tokens（输入 ${numTxt(inputLen)} + 输出 ${numTxt(outputLen)}）`
         + (specTok > 0 ? `，开启推测解码时需额外预留 2 × ${numTxt(specTok)} 个前瞻槽位。` : "。");
+      if (capped) endDesc += " 分配长度已截断到 max_model_len。";
       let endTexLines = [];
       let endSubnoteHtml = "";
 
@@ -355,7 +359,7 @@
         const stateTerm = zero ? 0 : (num(v41.state_blocks_per_request) || 0);
         const swaGroups = zero ? 0 : (num(v41.sliding_window_groups) || 0);
         const win = zero ? 0 : (num(v41.sliding_window) || 128);
-        const needSlot = zero ? 0 : (finalCtx + 2 * specTok);
+        const needSlot = zero ? 0 : slotLen;
         const alloc = (bs > 0 && needSlot > 0) ? Math.ceil(needSlot / bs) : 0;
         const proc = zero ? 0 : Math.max(0, asyncOnV41 ? (finalCtx - 2 - specTok) : (finalCtx - 1));
         const skipped = (bs > 0 && win > 0) ? Math.floor(Math.max(0, proc - win + 1) / bs) : 0;
@@ -363,8 +367,8 @@
         const stateSym = stateTerm > 0 ? " + B_{\\text{state}}" : "";
         const stateNum = stateTerm > 0 ? ` + ${numTxt(stateTerm)}` : "";
         endTexLines = [
-          `B_{D,\\text{end}} = \\left\\lceil \\frac{L_{\\text{total}}${specSym}}{b} \\right\\rceil${stateSym}`,
-          `+ G_{\\text{swa}} \\cdot \\left(\\left\\lceil \\frac{L_{\\text{total}}${specSym}}{b} \\right\\rceil - \\left\\lfloor \\frac{\\max(0,\\, L_{\\text{proc}} - W + 1)}{b} \\right\\rfloor\\right)`,
+          `B_{D,\\text{end}} = \\left\\lceil \\frac{${slotTex}}{b} \\right\\rceil${stateSym}`,
+          `+ G_{\\text{swa}} \\cdot \\left(\\left\\lceil \\frac{${slotTex}}{b} \\right\\rceil - \\left\\lfloor \\frac{\\max(0,\\, L_{\\text{proc}} - W + 1)}{b} \\right\\rfloor\\right)`,
           `= ${numTxt(alloc)}${stateNum} + ${numTxt(swaGroups)} \\times (${numTxt(alloc)} - ${numTxt(skipped)}) = ${numTxt(dEnd)}`,
         ];
         const boundaryTex = asyncOnV41
@@ -376,7 +380,7 @@
         const inFlight = asyncOnV4 ? (1 + specTok) : 0;
         endDesc += " 对 6 个分组分别按各自块大小（b_g）向上取整分配，并减去 4 个带窗口分组中已滑出窗口的旧块（S_g）。";
         endTexLines = [
-          `B_{D,\\text{end}} = \\sum_{g=1}^{6} \\left(\\left\\lceil \\frac{L_{\\text{total}}${specSym}}{b_g} \\right\\rceil - S_g\\right)`,
+          `B_{D,\\text{end}} = \\sum_{g=1}^{6} \\left(\\left\\lceil \\frac{${slotTex}}{b_g} \\right\\rceil - S_g\\right)`,
           `= ${numTxt(dEnd)}`,
         ];
         const sd = dget(c.v4_layout, "steady_dims", null) || {};
@@ -395,12 +399,12 @@
           const sg = num(swMeta.sliding_groups) || 0;
           const swaHeld = num(swMeta.swa_held_per_group) || 0;
           const win = num(swMeta.window) || 512;
-          const fullAlloc = bs > 0 ? Math.ceil((finalCtx + 2 * specTok) / bs) : 0;
+          const fullAlloc = bs > 0 ? Math.ceil(slotLen / bs) : 0;
           const ohSym = overheadRt > 0 ? " + B_{\\text{lin}}" : "";
           const ohNum = overheadRt > 0 ? ` + ${numTxt(overheadRt)}` : "";
           endDesc += ` 其中全量注意分组数 G_full = ${numTxt(fg)}，滑窗分组数 G_swa = ${numTxt(sg)}，单组滑窗当前持有 B_swa,1 = ${numTxt(swaHeld)} 块。`;
           endTexLines = [
-            `B_{D,\\text{end}} = G_{\\text{full}} \\cdot \\left\\lceil \\frac{L_{\\text{total}}${specSym}}{b} \\right\\rceil + G_{\\text{swa}} \\cdot B_{\\text{swa},1}${ohSym}`,
+            `B_{D,\\text{end}} = G_{\\text{full}} \\cdot \\left\\lceil \\frac{${slotTex}}{b} \\right\\rceil + G_{\\text{swa}} \\cdot B_{\\text{swa},1}${ohSym}`,
             `= ${numTxt(fg)} \\times ${numTxt(fullAlloc)} + ${numTxt(sg)} \\times ${numTxt(swaHeld)}${ohNum} = ${numTxt(dEnd)}`,
           ];
           endSubnoteHtml = `每组滑窗窗口 ${numTxt(win)} tokens，每块 ${numTxt(bs)} tokens`
@@ -411,8 +415,8 @@
           const ohNum = overheadRt > 0 ? ` + ${numTxt(overheadRt)}` : "";
           if (overheadRt > 0) endDesc += ` 另含固定线性状态占用 B_lin = ${numTxt(overheadRt)} 块。`;
           endTexLines = [
-            `B_{D,\\text{end}} = \\left\\lceil \\frac{L_{\\text{in}} + L_{\\text{out}}${specSym}}{b} \\right\\rceil${ohSym}`,
-            `= \\left\\lceil \\frac{${numTxt(inputLen)} + ${numTxt(outputLen)}${specVal}}{${numTxt(bs)}} \\right\\rceil${ohNum} = ${numTxt(dEnd)}`,
+            `B_{D,\\text{end}} = \\left\\lceil \\frac{${slotTex}}{b} \\right\\rceil${ohSym}`,
+            `= \\left\\lceil \\frac{${capped ? numTxt(slotLen) : numTxt(inputLen) + " + " + numTxt(outputLen)}${specVal}}{${numTxt(bs)}} \\right\\rceil${ohNum} = ${numTxt(dEnd)}`,
           ];
         }
       }
@@ -448,10 +452,10 @@
       if (!zero && smD && smD.max_tokens !== undefined) {
         const mmlCond = mml > 0 ? ",\\quad L \\le L_{\\max}" : "";
         smFormulaHtml =
-          `<div class="conc-step-desc">满足接收准入与解码占用均不超过可用块数的最大序列长度 L：</div>`
+          `<div class="conc-step-desc">固定当前输入，接收准入和连续解码全程峰值均不超过可用块数的最大总长度 L：</div>`
           + texBlock(`B_{D,\\text{adm}}(L) \\le N_{\\text{avail}},\\quad B_{D,\\text{dec}}(L) \\le N_{\\text{avail}}${mmlCond}`)
           + texBlock(`L_{\\max,D} = ${numTxt(smValue)}`);
-        smNoteHtml = `当 L = ${numTxt(smValue)} tokens 时：接收准入 ${numTxt(smD.adm_blocks)} 块、解码占用 ${numTxt(smD.held_blocks)} 块（均 ≤ 可用 ${numTxt(usableNb)} 块`
+        smNoteHtml = `当 L = ${numTxt(smValue)} tokens 时：接收准入 ${numTxt(smD.adm_blocks)} 块、解码峰值 ${numTxt(smD.held_blocks)} 块（均 ≤ 可用 ${numTxt(usableNb)} 块`
           + (mml > 0 ? `，且上限 max_model_len = ${numTxt(mml)}` : "") + "）。";
       } else {
         const poolTokens = nb * bs;
@@ -463,6 +467,11 @@
       }
     }
 
+    if (!zero && smValue === 0) {
+      smNoteHtml = activePdTab === "decode"
+        ? "当前输入无法完成接收准入或容纳首步解码。"
+        : "当前池无法容纳单个预填充请求。";
+    }
     const tplTok = (!zero && KVC.app && KVC.app.state)
       ? Math.max(0, Math.trunc(Number(KVC.app.state.chatTemplateTokens) || 0))
       : 0;
@@ -478,7 +487,7 @@
     cc.innerHTML =
       tabBar +
       vizHtml +
-      `<div class="conc-note">注：实际最大并发受 max_num_seqs 和 max_concurrency 等参数限制</div>` +
+      `<div class="conc-note">仅按显存估算，P 与 D 容量独立，不能相加。混部容量 ${zero ? 0 : c.max_concurrency_memory ?? '无有限上限'}</div>` +
       `<details class="conc-details"${concDetailsOpen ? " open" : ""}>` +
       `<summary>详细计算公式</summary>` +
       `<table class="data budget-table conc-table"><colgroup><col style="width:22%"><col style="width:60%">` +
@@ -512,7 +521,7 @@
     const deviceHbm = num(kv.npu_hbm_gb) || 0;
     const GIB = 1024 * 1024 * 1024;
     const mnbts = zero ? 0 : (mc ? mc.mnbts : (num(rm.max_num_batched_tokens) || 8192));
-    const maxBS = mc ? mc.maxBS : Math.trunc(num(rm.mns_per_rank) || 64);
+    const mc2Depth = mc?.mc2BufferDepth ?? 64;
 
     const hidden = zero ? 0 : (mc ? mc.hidden : (num(cfg.hidden_size) || 0));
     const topk = mc ? mc.topk : (num(cfg.num_experts_per_tok) || num(cfg.moe_topk)
@@ -522,31 +531,9 @@
     const isMoeModel = mc ? Boolean(mc.isMoe) : isMoeConfig(cfg);
     const enableEp = mc ? Boolean(mc.enableEp) : isMoeModel;
     const localExp = nExp ? nExp / Math.max(1, ep) : 0;
-    const kvTokens = 131072, kvSeqs = 8;
-
-    const modelObj = (KVC.app && KVC.app.state && KVC.app.state.currentModel) || null;
-    const modelName = (modelObj && modelObj.name) || kv.model || "";
-    const computeName = (modelObj && modelObj.compute_name) || "";
-    const kvSupported = Boolean(KVC.kvIndex && (
-      KVC.kvIndex.supports(modelName) || KVC.kvIndex.supports(computeName) || KVC.kvIndex.supports(cfg)
-    ));
-    const kvDtVal = String(rm.kv_cache_dtype || "auto").toLowerCase();
-    const devFam = KVC.device ? KVC.device.normalizeDeviceFamily(kv.device_type || "") : "";
-    const isV4Family = Boolean(kv.v4_structural || c.v41_layout);
-    const kvB = kvDtVal === "fp8" ? 1
-      : (kvDtVal === "bf16" ? 2
-        : ((isV4Family && devFam === "A5") ? 1 : 2));
-    const liC8 = Boolean(rm.enable_sparse_li_c8) && devFam !== "A5";
-    const idxB = liC8 ? 1 : kvB;
-    const kvIdx = (kvSupported && KVC.kvIndex)
-      ? KVC.kvIndex.compute(cfg, {
-        tokens: kvTokens, sequences: zero ? 0 : kvSeqs, tp: Math.max(1, tp),
-        kvBytesPerElem: kvB, indexBytesPerElem: idxB,
-        deviceFamily: devFam,
-        modelName: modelName || computeName,
-      })
-      : null;
-    const kvIndex = kvIdx ? kvIdx.total / GIB : 0;
+    // 物理池只计一次。单请求块占用是池内的逻辑份额。
+    const stride = rm.physical_bytes_per_block || c.bytes_per_block || 0;
+    const kvIndex = zero ? 0 : (rm.allocated_bytes ?? (c.num_blocks || 0) * stride) / GIB;
 
     const zeroMem = {
       activation: 0, activationBaseBytes: 0, activationMoeBytes: 0,
@@ -555,7 +542,7 @@
     };
     const mem = zero ? zeroMem : (mc || (KVC.memModel
       ? KVC.memModel.compute({
-        hidden, topk, nExp, dp, tp, ep, mnbts, maxBS, graphCount: 5, cannGB: 1,
+        hidden, topk, nExp, dp, tp, ep, mnbts, graphCount: 5, cannGB: 1,
         isMoe: isMoeModel, enableEp, deviceType: kv.device_type || "",
       })
       : zeroMem));
@@ -566,7 +553,7 @@
       ? KVC.memModel.ACLGRAPH_BASE_GIB : (0.27 * 1e9 / GIB);
     const activation = zero ? 0 : (num(c.peak_activation_gb) !== null ? num(c.peak_activation_gb) : mem.activation);
     const hccl = mem.hccl;
-    const graph = mem.aclgraph;
+    const graph = zero ? 0 : (num(c.npu_graph_gb) ?? mem.aclgraph);
     const cann = mem.cann;
     const osReserved = zero ? 0 : (num(c.os_reserved_gb) !== null ? num(c.os_reserved_gb) : mem.os);
 
@@ -598,9 +585,27 @@
 
     const gibv = (x) => `${F.fmtNum(x, 3)} GiB`;
     const steps = [];
-    if (kvIdx) {
-      const st = kvIdx.rows.map((r) =>
-        [r.k, r.expr, (r.bytes !== null && r.bytes !== undefined) ? gibv(r.bytes / GIB) : String(r.text)]);
+    {
+      const pd = c.pd_concurrency;
+      const st = [
+        ["每 rank 分配池", F.fmtTokens(poolBlocks) + " 块 × " + F.fmtTokens(stride) + " B", gibv(kvIndex)],
+      ];
+      const layout = !zero && c.glm5_next_layout;
+      if (layout) {
+        st.push(["主页面（MLA / KDA）", layout.main_slots + " × " + F.fmtTokens(layout.main_page_bytes) + " B",
+          F.fmtTokens(layout.main_slots * layout.main_page_bytes) + " B / 块"]);
+        st.push(["索引与尾部页面", layout.small_slots + " × " + F.fmtTokens(layout.small_page_bytes) + " B",
+          F.fmtTokens(layout.small_slots * layout.small_page_bytes) + " B / 块"]);
+      }
+      if (!zero && pd) {
+        for (const [label, blocks] of [
+          ["P 单请求驻留", pd.prefill.resident_held_blocks],
+          ["D 单请求峰值", pd.decode.peak_held_blocks],
+        ]) {
+          st.push([label, blocks + " 块 × " + c.bytes_per_block + " B（池内逻辑份额）",
+            gibv(blocks * c.bytes_per_block / GIB)]);
+        }
+      }
       steps.push({ label: "KV + Index Cache", value: kvIndex, color: "var(--pie-kv)", steps: st });
     }
     {
@@ -659,9 +664,9 @@
       if (isMoeModel) {
         st.push(["④ MC2 buffer",
           (enableEp && ep > 1)
-            ? `mc2_buffer_count(2) × (local_experts(${localExp}) × max_num_seqs(${maxBS}) × EP(${ep})`
+            ? `mc2_buffer_count(2) × (local_experts(${localExp}) × MC2 缓冲深度(${mc2Depth}) × EP(${ep})`
               + ` × align512(align32(2 B × hidden(${hidden})) + 64)`
-              + ` + top_k(${topk}) × max_num_seqs(${maxBS}) × align512(2 B × hidden(${hidden})))`
+              + ` + top_k(${topk}) × MC2 缓冲深度(${mc2Depth}) × align512(2 B × hidden(${hidden})))`
             : `未启用 EP(ep=${ep}) → 0`,
           gibv(mc2GiB)]);
         st.push(["⑤ 合计", `① + ② + ③ + ④`, gibv(dpGiB + tpGiB + epGiB + mc2GiB)]);
@@ -683,10 +688,10 @@
     renderMetrics([["权重占用", weight, "var(--pie-weight)"]]
       .concat(steps.map((d) => [d.label, d.value, d.color]))
       .concat([["可容纳最长token", singleMaxTokens, "var(--seq-3)",
-        `${F.fmtTokens(singleMaxTokens)}`, ""]]), total);
+        F.fmtTokens(singleMaxTokens)]]));
     const segs = [
       ["权重", weight, "var(--pie-weight)"],
-      ...(kvIdx ? [["KV + Index", kvIndex, "var(--pie-kv)"]] : []),
+      ["KV + Index", kvIndex, "var(--pie-kv)"],
       ["peak activation", activation, "var(--pie-act)"],
       ["HCCL", hccl, "var(--pie-nontorch)"],
       ["NPU graph", graph, "var(--pie-os)"],
@@ -699,7 +704,6 @@
       segs.map((s) => `<span><i style="background:${s[2]}"></i>${F.escapeHtml(s[0])} ${F.escapeHtml(g(s[1]))}</span>`).join("") +
       `</div>`;
     const boxHtml = `<div class="mem-details">` + steps.map((d) => {
-      const pctD = total > 0 ? (d.value / total * 100).toFixed(1) : "0.0";
       const stepRows = d.steps.map((st) =>
         `<div class="md-step"><span class="md-step-k">${F.escapeHtml(st[0])}</span>` +
         `<code>${F.escapeHtml(st[1])}</code>` +
@@ -707,7 +711,6 @@
       return `<div class="mem-detail">` +
         `<div class="md-head"><span class="md-label"><i style="background:${d.color}"></i>${F.escapeHtml(d.label)}</span>` +
         `<span class="md-value">${F.fmtNum(d.value, 3)} GiB</span></div>` +
-        `<div class="md-pct">${pctD}% of total</div>` +
         stepRows +
         `</div>`;
     }).join("") + `</div>`;

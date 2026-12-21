@@ -9,6 +9,7 @@
     if (opts === undefined) opts = {};
     const maxModelLen = opts.maxModelLen !== undefined ? opts.maxModelLen : null;
     const runtimeSpecTokens = opts.runtimeSpecTokens || 0;
+    if (profile?.model_type === "glm5_next_text") return null;
     const enableSparseSfaC8 = opts.enableSparseSfaC8 || false;
     const enableSparseLiC8 = opts.enableSparseLiC8 || false;
     const deviceFamily = opts.deviceFamily !== undefined ? opts.deviceFamily : null;

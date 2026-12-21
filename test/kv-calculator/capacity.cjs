@@ -1,0 +1,376 @@
+// Offline capacity checks. Run from any directory with Node 18+.
+const assert = require("node:assert/strict");
+const { K, C, ms, inn, get, input, run, combo, assertBoundary, bridge } = require("./capacity_helpers.cjs");
+// 复算仅适用于 950DT / auto / Async / 无 spec / 单个 prompt chunk 的统一样例。
+// 复用引擎选出的块长。压缩族采用该版本页宽，逐 token 枚举 D 峰值。
+function reference(k, tp, b) {
+  const L = k.num_hidden_layers,
+    type = k.model_type,
+    ceil = Math.ceil;
+  let full = [b],
+    windows = [],
+    fixed = 0,
+    extra = 0,
+    trunc = 0;
+  let bytes,
+    f = L;
+  if (type === "glm5_next_text") {
+    assert.equal(tp, 8);
+    assert.equal(b, 640);
+    bytes = 12 * 640 * 1024 + 11 * 160 * 256;
+    fixed = 4;
+    extra = 3;
+    trunc = 1;
+  } else if (type === "deepseek_v4") {
+    full = [128, 4096];
+    windows = [
+      [32, 128],
+      [32, 128],
+      [2, 8],
+      [4, 128],
+    ];
+    trunc = 1;
+    bytes = ceil(L / 2) * (4224 + 19456);
+  } else if (type === "deepseek_v41") {
+    fixed = 1;
+    trunc = 1;
+    windows = Array(10).fill([128, 128]);
+    bytes = 3 * 131072 + 69632;
+  } else if (type === "step3p5" || type === "step5") {
+    f = k.layer_types.slice(0, L).filter((s) => s === "full_attention").length;
+    windows = Array(ceil((L - f) / f)).fill([128, 512]);
+    const summary = type === "step5" ? 32 : 0;
+    bytes = f * b * (4 * k.head_dim + summary);
+  } else {
+    if (type === "kimi_linear")
+      f = k.linear_attn_config.full_attn_layers.length;
+    if (type === "bailing_hybrid") f = L - 4 * Math.floor(L / 5);
+    if (type === "qwen3_next" || type.startsWith("qwen3_5"))
+      f = k.layer_types?.filter((s) => s === "full_attention").length || L / 4;
+    if (f < L) {
+      fixed = extra = ceil((L - f) / f);
+      trunc = 1;
+    }
+    if (k.kv_lora_rank) {
+      const idx = k.index_head_dim ? (k.index_topk_freq === 4 ? 21 : L) : 0;
+      bytes =
+        2 *
+        b *
+        (f * (k.kv_lora_rank + k.qk_rope_head_dim) +
+          idx * (k.index_head_dim || 0));
+    } else {
+      const dim = k.head_dim || k.hidden_size / k.num_attention_heads;
+      const sparse = k.sparse_attention_config;
+      const idx = sparse
+        ? sparse.sparse_attention_freq.filter(Boolean).length *
+          sparse.sparse_index_dim *
+          2
+        : 0;
+      bytes = b * (4 * f * dim * Math.max(1, k.num_key_value_heads / tp) + idx);
+    }
+  }
+  const blocks = Math.floor((20 * 2 ** 30) / bytes),
+    u = blocks - 1;
+  function held(n, processed) {
+    let total = fixed;
+    for (const sz of full) total += ceil(n / sz);
+    for (const [sz, width] of windows)
+      total +=
+        ceil(n / sz) - Math.floor(Math.max(0, processed - width + 1) / sz);
+    return total;
+  }
+  const prompt = 4096 - trunc,
+    adm = held(prompt, 0) + extra,
+    resident = held(prompt, prompt);
+  let peak = resident;
+  for (let n = 4096; n <= 5120; n++) peak = Math.max(peak, held(n, n - 2));
+  return {
+    bytes,
+    blocks,
+    p: Math.max(0, 1 + Math.floor((u - adm) / resident)),
+    d: Math.floor(u / peak),
+  };
+}
+
+const brief = (c) => ({
+  kv: c.available_kv_gb,
+  N: c.num_blocks,
+  bytes: c.bytes_per_block,
+  P: c.pd_concurrency.prefill.total_concurrency,
+  D: c.pd_concurrency.decode.total_concurrency,
+  effective: c.effective_concurrency.sweep[0].effective_concurrency,
+});
+
+const q = {
+  ...input(get("Qwen3-8B")),
+  input_len: 4096,
+  kv_cache_memory_gb: 20,
+};
+const base = combo(q);
+assert.equal(brief(base).effective, 227);
+assert.equal(base.kv_cache_size, 1165056);
+assert.equal(base.runtime_meta.rank_page_bytes_per_token, 18432);
+assert.throws(
+  () => combo({ ...q, serving: { ...q.serving, max_model_len: 4096 } }),
+  /max_model_len/,
+);
+assert.throws(
+  () => combo({ ...q, serving: { ...q.serving, gpu_memory_utilization: 1.2 } }),
+  /gpu_memory_utilization/,
+);
+assert.equal(
+  combo({ ...q, kv_cache_memory_gb: 120 }).runtime_meta.feasibility
+    .physical_fit,
+  false,
+);
+assert.equal(
+  combo({ ...q, kv_cache_memory_gb: 0.5 }).runtime_meta.feasibility.startup_fit,
+  false,
+);
+// 100% 共享前缀、无输出、无额外私有页。先扣除一个保留块。
+const sharedInput = {
+  ...q,
+  output_len: 0,
+  defaults: { prefix_cache_hit_rates: [1, 0] },
+};
+const onePageGiB = base.bytes_per_block / 2 ** 30;
+for (const blocks of [0, 1, 32, 33]) {
+  const tiny = combo({ ...sharedInput, kv_cache_memory_gb: blocks * onePageGiB });
+  const [cold, hot] = tiny.effective_concurrency.sweep;
+  assert.equal(cold.hit_rate, 0);
+  assert.equal(cold.effective_concurrency, blocks === 33 ? 1 : 0);
+  assert.equal(hot.effective_concurrency, blocks === 33 ? null : 0);
+}
+let devices = 0,
+  variants = 0;
+for (const m of ms) {
+  const k = inn(m),
+    tp = k.num_attention_heads % 8 ? 4 : 8,
+    i = input(m, tp);
+  i.input_len = 4096;
+  i.serving.async_scheduling = true;
+  const c = combo({ ...i, kv_cache_memory_gb: 20 }),
+    a = brief(c);
+  assertBoundary(c, m.name);
+  const e = reference(k, tp, c.block_size);
+  assert.deepEqual(
+    [a.bytes, a.N, a.P, a.D],
+    [e.bytes, e.blocks, e.p, e.d],
+    m.name,
+  );
+  assert.throws(
+    () =>
+      combo({
+        ...i,
+        input_len: 8192,
+        serving: { ...i.serving, max_model_len: 4096 },
+      }),
+    /max_model_len/,
+    m.name,
+  );
+  for (const dev of ["950DT", "950PR", "A2", "A3"])
+    for (const asyncOn of [true, false]) {
+      const x = {
+        ...i,
+        num_npus: dev === "A3" ? tp / 2 : tp,
+        device_type: dev,
+        quantization: "w8a8",
+        serving: { ...i.serving, async_scheduling: asyncOn },
+      };
+      const y = run(x),
+        b = y.combinations[0],
+        mc = b.mem_components;
+      const exp =
+        (y.npu_hbm_gb - b.os_reserved_gb) * 0.9 -
+        25 -
+        mc.activation -
+        mc.nonTorch;
+      assert.ok(
+        Math.abs(Math.max(0, exp) - b.available_kv_gb) <= 0.000051,
+        m.name,
+      );
+      assert.deepEqual(
+        brief(combo({ ...x, serving: { ...x.serving, max_num_seqs: 1 } })),
+        brief(b),
+        m.name,
+      );
+      assertBoundary(b, m.name + dev + asyncOn);
+      devices++;
+    }
+  for (const v of C.variantOptions(m)) {
+    const x = input(m, tp, v);
+    x.input_len = 4096;
+    const cfg = K.util.innerConfig(x.model_config);
+    assert.ok(
+      cfg.num_hidden_layers > 0 && combo(x).bytes_per_block > 0,
+      v.repo,
+    );
+    if (v.config)
+      for (const key of [
+        "compress_ratios",
+        "max_position_embeddings",
+        "num_attention_heads",
+        "num_hidden_layers",
+      ]) {
+        const value = K.util.innerConfig(v.config)[key];
+        if (value != null)
+          assert.deepEqual(cfg[key], value, v.repo + " " + key);
+      }
+    variants++;
+  }
+}
+assert.ok(ms.length >= 85 && variants >= 186);
+const m = get("DeepSeek-V4-Flash");
+const v = C.variantOptions(m).find((v) => /DSpark/i.test(v.repo));
+const ds = input(m, 8, v);
+ds.spec_method = "dspark";
+ds.serving.num_speculative_tokens = 3;
+const ratios = ds.model_config.compress_ratios;
+assert.equal(ratios.length, 46);
+assert.equal(ratios.length - ds.model_config.num_hidden_layers, 3);
+const dc = combo({ ...ds, kv_cache_memory_gb: 20 });
+const db = brief(dc);
+assert.deepEqual(
+  [dc.v4_layout.num_layer_tuples, db.bytes, db.N, db.P, db.D],
+  [25, 592000, 36275, 130, 181],
+);
+const glm = input(get("GLM-5.2"));
+Object.assign(glm.serving, { num_speculative_tokens: 3, max_model_len: 16384 });
+assert.equal(
+  combo({ ...glm, input_len: 15360, kv_cache_memory_gb: 20 }).pd_concurrency
+    .decode.peak_held_blocks,
+  128,
+);
+
+const solver = K.poolSolver;
+const groups = solver.buildV41Groups(128, 128, 11, true);
+const opts = {
+  inputLen: 16384,
+  maxModelLen: 500000,
+  spec: 5,
+  asyncOn: true,
+  needTruncate: true,
+  mnbts: 4096,
+  inFlightCap: 8192,
+};
+let safe = opts.inputLen;
+while (safe < 168 * 128) {
+  const l = safe + 1,
+    alloc = Math.ceil((l + 10) / 128),
+    skipped = Math.floor((l - 7 - 128 + 1) / 128);
+  if (alloc + 1 + 11 * (alloc - skipped) > 168) break;
+  safe = l;
+}
+assert.equal(safe, 17142);
+assert.equal(
+  solver.solveMaxSingleSeqLenPD(groups, 168, opts).decode.max_tokens,
+  safe,
+);
+for (let u = 0; u <= 20; u++)
+  for (let h = 0; h <= 6; h++)
+    for (let a = 0; a <= 7; a++)
+      for (const shared of [0, 2]) {
+        const tier = solver.solveConcurrencyTiers(
+          u,
+          a,
+          shared,
+          { peak_held: h, end_held: h, start_held: h },
+          1,
+        );
+        let n = 0;
+        if (h === 0) n = u >= a + shared ? null : 0;
+        else while ((n + 1) * h + shared <= u && n * h + a + shared <= u) n++;
+        assert.equal(tier.eff_sawtooth_safe, n);
+      }
+const weights = [];
+for (let l = 0; l < 48; l++)
+  for (const k of ["k", "v"])
+    weights.push({
+      name: "model.layers." + l + ".self_attn." + k + "_proj.weight",
+      dtype: "BF16",
+      shape: [512, 2048],
+      bytes: 512 * 2048 * 2,
+    });
+const shard = (tensors, extra = {}) =>
+  K.checkpoint.rowsFromTensors(tensors, {
+    mainLayers: 48,
+    tp: 8,
+    ep: 8,
+    modelType: "qwen3_moe",
+    isMoe: true,
+    numKeyValueHeads: 4,
+    numAttentionHeads: 32,
+    ...extra,
+  });
+const total = (out) => out.rows.reduce((s, r) => s + r.per_bytes, 0);
+const sliced = shard(weights, { ppPartition: [16, 32] });
+assert.equal(total(sliced), 48 * 2 ** 20);
+assert.deepEqual(sliced.stageBytes, [16 * 2 ** 20, 32 * 2 ** 20]);
+const projection = (name, bytes) =>
+  total(
+    shard([
+      {
+        name: "model.layers.0.self_attn." + name,
+        dtype: "BF16",
+        shape: [bytes / 2],
+        bytes,
+      },
+    ]),
+  );
+assert.equal(projection("qkv_proj.weight", 40 * 128 * 2), 6 * 128 * 2);
+assert.equal(projection("k_proj.bias", 512 * 2), 128 * 2);
+assert.equal(projection("v_proj.weight_scale", 2), 2);
+const vis = [
+  {
+    name: "visual.patch_embed.proj.weight",
+    dtype: "BF16",
+    shape: [16, 16],
+    bytes: 512,
+  },
+];
+assert.equal(total(shard(vis)), 512);
+assert.equal(total(shard(vis, { visionMode: "off" })), 0);
+const pp = {
+  ...q,
+  num_npus: 16,
+  serving: { ...q.serving, pipeline_parallel_size: 2 },
+  kv_cache_memory_gb: null,
+  checkpoint_weight_gb_per_npu: null,
+  pp_stage_weights_gb: [1, 85],
+};
+const pc = combo(pp);
+assert.deepEqual(
+  pc.pp_stages.map((s) => s.weight_per_npu_gb),
+  [1, 85],
+);
+assert.equal(pc.runtime_meta.pp_pool_binding_stage, 1);
+assert.ok(pc.pp_stages.every((s) => s.num_blocks === 0));
+assert.equal(pc.runtime_meta.feasibility.feasible, false);
+assert.throws(
+  () => combo({ ...pp, pp_stage_weights_gb: [1] }),
+  /pp_stage_weights_gb/,
+);
+assert.throws(
+  () => combo({ ...q, num_npus: 3, serving: { ...q.serving, tp: 3 } }),
+  /Q heads/,
+);
+const auto = run({
+  ...q,
+  kv_cache_memory_gb: 0.5,
+  serving: { ...q.serving, max_model_len: -1 },
+});
+assert.ok(
+  auto.max_model_len >= 5120 && auto.max_model_len < q.serving.max_model_len,
+);
+assert.ok(auto.combinations[0].runtime_meta.feasibility.startup_fit);
+const a2 = bridge.mergeOverrides(
+  { ...q, npu_hbm_override_gb: 96 },
+  { device_type: "A2" },
+  {},
+);
+assert.equal(run(a2).npu_hbm_gb, 64);
+assert.throws(
+  () => bridge.mergeOverrides(q, { quantization: "w4a8" }, {}),
+  /权重/,
+);
+console.log({ models: ms.length, devices, variants });

@@ -34,7 +34,7 @@
     // DeepSeek V3 / R1(MLA)
     "DeepSeek-V3", "DeepSeek-V3-0324", "DeepSeek-R1-0528",
     // GLM(MLA + DSA indexer);GLM-5.3 是上游漏配项
-    "GLM-5", "GLM-5.1", "GLM-5.2", "GLM-5.3",
+    "GLM-5", "GLM-5.1", "GLM-5.2", "GLM-5.3", "GLM-5.3-Flash",
     // Hunyuan Hy4 (MLA + DSA indexer)
     "Hy4-preview",
     // Kimi(MLA)
@@ -142,6 +142,20 @@
       || num(cfg.num_attention_groups) || 1);
     const localKvHeads = Math.max(1, Math.ceil(kvh / tp));
     const devFam = String(o.deviceFamily || "").toUpperCase();
+
+    if (cfg.model_type === "glm5_next_text") {
+      const spec = Math.max(0, Math.trunc(o.numSpeculativeTokens || 0));
+      const l = KVC.glm5Next.layout(cfg, tp, spec, kvB === 1 ? "fp8" : "bf16");
+      const mla = sequences * tokens * l.mla_layers * l.mla_bytes_per_token;
+      const kda = sequences * l.kda_layers * l.kda_state_bytes;
+      const index = sequences * l.mla_layers * (Math.floor(tokens / cfg.index_kpool)
+        * cfg.index_head_dim * 2 + l.tail_page_bytes);
+      return build("glm5_next", mla + kda, index, [
+        bytesRow("MLA", "稀疏层 × tokens × MLA 字节", mla),
+        bytesRow("KDA", "线性层 × 单层状态", kda),
+        bytesRow("Indexer", "每 4 token 一个 BF16 向量，另含私有尾部", index),
+      ], "按序列汇总逻辑大小，物理块对齐及组间复用由容量引擎计算。");
+    }
 
     // ---- 1. DeepSeek-V4 / V4.1:compress_ratios + sliding_window + indexer ----
     // MLA 与 Indexer KV Cache 在 TP 间复制(vllm-ascend 不按 TP 切分)

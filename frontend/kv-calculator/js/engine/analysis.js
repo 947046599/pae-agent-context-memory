@@ -3,7 +3,6 @@
 ;(function (global) {
   "use strict";
   const KVC = (global.KVC = global.KVC || {});
-  const { roundN } = KVC.util;
 
   /** 前缀命中率 → 有效并发扫描(per-rank,不与 max_num_seqs 取 min)。 */
   function effectiveConcurrency(kvCacheSize, inputLen, outputLen, maxNumSeqs, hitRates, meta) {
@@ -14,12 +13,12 @@
     const sweep = [];
     for (const p of hitRates) {
       const denom = il * (1 - p) + ol;
-      // denom==0 仅当 output_len==0 且 p==1.0 → 回退 ks。
-      const raw = denom > 0 ? (ks - il * p) / denom : ks;
+      const remaining = ks - il * p;
+      const raw = remaining < 0 ? 0 : denom > 0 ? remaining / denom : null;
       sweep.push({
         hit_rate: p,
-        raw_concurrency: roundN(raw, 4),
-        effective_concurrency: raw >= 0 ? Math.floor(raw) : 0,
+        raw_concurrency: raw,
+        effective_concurrency: raw === null ? null : Math.floor(raw),
       });
     }
     return {

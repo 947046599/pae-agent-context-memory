@@ -3,7 +3,7 @@
    1. Catalog "owner/repo" splitting, dedup, embedded fp8/quant detection, & syncDeviceForQuant (950DT)
    2. Kimi-K3 / Step-5-Preview isMoeConfig, layerSplit MTP slice, & host_memory <-> evaluate agreement
    3. DP > 1 without #f-max_num_seqs input (host_memory MC2/HCCL matches evaluate, no DP×mns inflation)
-   4. app.applyData fixes (ep: 0, num_speculative_tokens: 0, A3 + num_npus -> DP order, quantOverride + repoConfig)
+   4. app.applyData fixes (ep: 0, num_speculative_tokens: 0, A3 + num_npus -> DP order, repoConfig + weightCaps)
    5. buildWeightLoadInput num_speculative_tokens, structure.js in-flight progress & model label
    6. V4 (output_len=0 OOM -> 0) & V4/V4.1 (output_len >> input_len steady cap, OOM 0 个)
    7. V4.1 PP=2 (_pp_draft_layers, kv_source_layer_ids rebasing, has_emb/has_lm_head/mtp_layers, enable_dsa_cp, missing ckpt error)
@@ -85,7 +85,7 @@ function makeSafetensorsHeaderBuffer(tensorDefs) {
     const dtypeBytes = t.dtype === "F32" ? 4 : (t.dtype === "F8_E4M3" || t.dtype === "I8" || t.dtype === "U8" ? 1 : 2);
     const numel = t.shape.reduce((a, b) => a * b, 1);
     const byteLen = numel * dtypeBytes;
-    headerObj[t.name] = { dtype: t.dtype, shape: t.shape, data_offsets: [offset, offset + byteLen] };
+    headerObj[t.name] = { dtype: t.dtype, shape: t.shape, data_offsets: t.offsets || [offset, offset + byteLen] };
     offset += byteLen;
   }
   const jsonBytes = Buffer.from(JSON.stringify(headerObj), "utf8");
@@ -149,7 +149,7 @@ globalThis.fetch = async (url, init) => {
   "js/engine/pool_solver.js",
   "js/engine/layout_v4.js",
   "js/engine/layout_v41.js",
-  "js/engine/layout_glm.js",
+  "js/engine/layout_glm.js", "js/engine/layout_glm5_next.js",
   "js/engine/kv_index.js",
   "js/engine/analysis.js",
   "js/engine/pp.js",
@@ -306,15 +306,15 @@ console.log("3. DP > 1 without #f-max_num_seqs input:");
   eq(app.state.weightStatus, "ready", "checkpoint cache hit leaves weightStatus=ready");
   eq(app.state.zeroMode, false, "zeroMode cleared once ready");
   eq(c.dp, 2, "combo.dp === 2");
-  eq(c.runtime_meta.mns_per_rank, c.mem_components.maxBS, "runtime_meta.mns_per_rank agrees with mem_components.maxBS");
+  eq(c.mem_components.mc2BufferDepth, 64, "MC2 估算使用固定深度");
   const html = fakeEl("host-memory").innerHTML;
-  ok(html.includes(`max_num_seqs(${c.mem_components.maxBS})`), "host_memory MC2 formula uses per-rank mns_per_rank");
-  ok(!html.includes(`max_num_seqs(${c.mem_components.maxBS * 2})`), "host_memory does not double-count DP*mns");
+  ok(html.includes("MC2 缓冲深度(64)"), "显示 MC2 固定缓冲估算");
+  ok(!html.includes("max_num_seqs("), "MC2 独立于调度参数");
   ok(html.includes(`${KVC.util.roundN(c.mem_components.hccl, 3)} GiB`), "host_memory HCCL matches engine for DP=2");
 }
 
 // =========================================================================
-// Test 4: app.applyData (ep:0, num_speculative_tokens:0, A3+num_npus->dp, quantOverride+repoConfig)
+// Test 4: app.applyData (ep:0, num_speculative_tokens:0, A3+num_npus->dp, repoConfig+weightCaps)
 // =========================================================================
 console.log("4. app.applyData edge cases:");
 app.state.epAuto = true;
@@ -329,12 +329,13 @@ eq(app.state.epAuto, false, "applyData(ep:0) marks epAuto=false");
 eq(fakeEl("f-spec_type").value, "none", "applyData(num_speculative_tokens:0) sets spec_type=none");
 eq(fakeEl("f-num_speculative_tokens").value, "0", "applyData(num_speculative_tokens:0) sets f-num_speculative_tokens=0");
 
-// quantOverride must not suppress repoConfig metadata updates when switching variants/models
-app.state.quantOverride = "bf16";
-const prevRepoCfg = app.state.repoConfig;
+// 切换模型不得复用上一个仓库的结构、投机能力和权重。
+const stale = { num_hidden_layers: 999 };
+app.state.repoConfig = stale;
+app.state.weightCaps = { mtp: true, dspark: true };
 app.selectByName("GLM-5.2");
-ok(app.state.repoConfig !== prevRepoCfg || app.state.currentModel.name === "GLM-5.2", "quantOverride did not prevent model metadata update");
-app.state.quantOverride = null;
+ok(app.state.repoConfig !== stale, "model change drops stale config");
+ok(!app.state.weightCaps?.dspark, "model change drops stale DSpark weights");
 
 // =========================================================================
 // Test 5: buildWeightLoadInput num_speculative_tokens & structure loading state
@@ -634,6 +635,74 @@ console.log("13. DSpark spec_method & host_memory sync / SWA rendering:");
   ok(concHtmlSync.includes("L_{\\text{proc}} = L_{\\text{total}} - 1") && !concSyncText.includes("− 2 −"),
     "V4.1 sync mode host_memory displays L_total - 1 recycle boundary");
   KVC.hostMemory.setActiveTab("prefill");
+}
+
+console.log("14. GLM-5.3-Flash 仓库、精度与多模态输入");
+{
+  const w8 = "Eco-Tech/GLM-5.3-Flash-w8a8";
+  const kv = fakeEl("f-kv_cache_dtype");
+  ok(app.selectByName("glm5.3-flash"), "Flash alias");
+  eq(app.state.currentModel.name, "GLM-5.3-Flash", "Flash alias not GLM-5.3");
+  eq(app.state.variantOptions.length, 4, "four repositories");
+  eq(app.buildEffInput().weight_repo, w8 + "-mxfp8", "MXFP8 is the default repository");
+  eq(kv.value, "fp8", "950DT MXFP8");
+  app.applyData({ device_type: "950PR" });
+  eq(kv.value, "auto", "950PR automatic");
+  app.applyData({ weight_repo: w8, device_type: "A3", input_len: 5120 });
+  eq(kv.value, "int8", "A3 W8A8");
+  eq(app.buildEffInput().input_len, 5120, "image tokens counted once");
+  app.applyData({ device_type: "A2" });
+  eq(kv.value, "auto", "A2 automatic");
+  kv.value = "bf16";
+  kv.dispatch("change");
+  app.applyData({ device_type: "A3" });
+  eq(kv.value, "bf16", "manual BF16 survives device switch");
+  app.applyData({ kv_cache_dtype: "auto" });
+  app.applyData({ weight_repo: w8 + "-mxfp8", device_type: "950DT" });
+  eq(kv.value, "auto", "explicit auto survives repository switch");
+  for (const suffix of ["", "-BF16"]) {
+    app.applyData({ model: "GLM-5.3-Flash", weight_repo: "ZhipuAI/GLM-5.3-Flash" + suffix });
+    eq(kv.value, "auto", "official repository " + suffix);
+  }
+  for (const repo of ["GLM-5.3-Flash-w8a8", "GLM-5.3-Flash-w8a8-mxfp8"]) {
+    registerMockSafetensorsRepo("Eco-Tech", repo, [
+      { name: "model.visual.downsample.weight", dtype: "BF16", shape: [4096, 1024, 2, 2] },
+      { name: "model.language_model.layers.3.self_attn.q_b_proj.weight", dtype: "BF16", shape: [16384, 1536] },
+      { name: "model.language_model.layers.45.self_attn.q_b_proj.weight", dtype: "BF16", shape: [16384, 1536] },
+    ]);
+    await KVC.checkpoint.moduleRowsFor("Eco-Tech", repo, { tp: 8, mainLayers: 45, modelType: "glm5_next_text" });
+    const mx = repo.endsWith("mxfp8");
+    const query = globalThis.PA.memory;
+    const applied = query.apply({ model: "glm5.3-flash", weight_repo: "Eco-Tech/" + repo,
+      device_type: mx ? "950DT" : "A3", tp: 8, dp: 1, input_len: 5120, output_len: 1024,
+      kv_cache_memory_gb: 20, num_speculative_tokens: 0 });
+    ok(applied.ok, "PA.apply Flash " + (applied.error || repo));
+    eq(query.get_context().kv_cache_dtype, mx ? "fp8" : "int8", "context precision");
+    const estimate = query.estimate({});
+    const c = app.state.result.combinations[0];
+    eq(estimate.pool.block_size, c.block_size, "PA and page block size");
+    eq(estimate.pool.num_blocks, 2647, "PA pool blocks");
+    eq(estimate.concurrency.prefill.total, c.pd_concurrency.prefill.total_concurrency, "PA prefill");
+    eq(estimate.concurrency.decode.total, c.pd_concurrency.decode.total_concurrency, "PA decode");
+    ok(query.estimate({ weight_repo: mx ? w8 : w8 + "-mxfp8" }).error, "estimate rejects stale weights");
+  }
+  app.selectByName("GLM-5.3");
+  eq(app.buildEffInput().kv_cache_dtype, null, "no precision leak into original GLM-5.3");
+}
+
+// 坏分片不能返回部分权重。
+for (const [repo, dtype, offsets, reason] of [
+  ["unknown", "UNKNOWN", [0, 4], "未知权重 dtype"],
+  ["size", "BF16", [0, 3], "权重字节与形状不一致"],
+  ["gap", "BF16", [1, 5], "权重数据偏移"],
+  ["missing", "BF16", [0, 4], "索引中的张量缺失"],
+]) {
+  registerMockSafetensorsRepo("invalid", repo, [{ name: "x", dtype, shape: [2], offsets }]);
+  if (repo === "missing") mockRepos.get("invalid/missing").indexJson.weight_map.y = "model.safetensors";
+  let message = "";
+  try { await KVC.checkpoint.moduleRowsFor("invalid", repo, {}); }
+  catch (error) { message = error.message; }
+  ok(message.includes(reason), "reject invalid checkpoint " + repo + " " + message);
 }
 
 console.log(`\nregression: ${passed} passed, ${failed} failed`);

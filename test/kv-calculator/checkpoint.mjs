@@ -14,7 +14,7 @@ const load = (rel) => require(path.join(root, rel));
 
 ["js/engine/util.js", "js/engine/data.js", "js/engine/common.js", "js/engine/device.js",
   "js/engine/profile.js", "js/engine/layout.js", "js/engine/layout_v4.js", "js/engine/layout_v41.js",
-  "js/engine/layout_glm.js", "js/engine/analysis.js", "js/engine/evaluate.js",
+  "js/engine/layout_glm.js", "js/engine/layout_glm5_next.js", "js/engine/analysis.js", "js/engine/evaluate.js",
   "js/models.js", "js/visualizer_catalog.js", "js/repo_meta.js", "js/checkpoint.js", "js/format.js"].forEach(load);
 const KVC = globalThis.KVC;
 const CP = KVC.checkpoint;
@@ -182,6 +182,33 @@ const v4Attn = CP.rowsFromTensors([
   modelType: "deepseek_v4", dsaCp: true });
 eq(row(v4Attn, "attn.wq_a").shard, "全量", "V4 wq_a 复制");
 eq(row(v4Attn, "attn.wq_b").shard, "全量", "V4 DSA CP 开 → wq_b 复制");
+
+// GLM-5.3-Flash 模拟原厂与 Eco-Tech 张量。磁盘 dtype 与加载后的驻留宽度分开核对。
+{
+  const tensor = (i, n, shape) => T("model.language_model.layers." + i + "." + n, "BF16", shape);
+  const tensors = [
+    T("model.visual.downsample.weight", "BF16", [4096, 1024, 2, 2]),
+    tensor(0, "self_attn.forget_gate.f_a_proj.weight", [128, 4096]),
+    tensor(0, "self_attn.g_b_proj.weight", [8192, 128]),
+    tensor(0, "self_attn.q_conv1d.weight", [8192, 1, 4]),
+    tensor(3, "self_attn.indexer.index_kpool_compress_ape", [4, 128]),
+    { name: "model.language_model.layers.3.self_attn.indexer.wk.weight",
+      dtype: "F8_E4M3", shape: [128, 4096], bytes: 524288 },
+    T("model.language_model.layers.3.self_attn.indexer.wk.weight_scale_inv", "F32", [1, 32]),
+    tensor(3, "mlp.experts.0.gate_proj.weight", [2048, 4096]),
+    tensor(45, "self_attn.indexer.wq_b.weight", [4096, 1536]),
+    T("rot.weight", "BF16", [4096, 4096]),
+  ];
+  const opts = { tp: 8, ep: 16, isMoe: true, mainLayers: 45, modelType: "glm5_next_text", ppPartition: [3, 42] };
+  const r = CP.rowsFromTensors(tensors, opts);
+  eq(r.rows.find(t => t.module.includes("downsample")).category, "vision", "downsample is visual");
+  eq(r.stageBytes[0], 33554432 + 1048576 + 262144 + 24576, "vision + replicated f_a + TP g_b + convolution");
+  eq(r.stageBytes[1], 2048 + 1048576 + 1048576, "FP32 APE, BF16 wk, EP16 expert");
+  eq(r.rows.filter(t => t.category === "MTP").length, 0, "draft-only rotation excluded");
+  const draft = CP.rowsFromTensors(tensors, { ...opts, enableMtp: true });
+  eq(draft.stageBytes[1] - r.stageBytes[1], 12582912 + 33554432, "MTP loaded once on last stage");
+  eq(draft.stageBytes.reduce((a, b) => a + b), draft.rows.reduce((a, t) => a + t.per_bytes, 0), "stage sum");
+}
 
 // GLM：wq_b / kv_a_proj_with_mqa 是 ReplicatedLinear
 const glmAttn = CP.rowsFromTensors([

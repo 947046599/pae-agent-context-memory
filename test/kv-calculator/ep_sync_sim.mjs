@@ -60,6 +60,7 @@ load("js/engine/pool_solver.js");
 load("js/engine/layout_v4.js");
 load("js/engine/layout_v41.js");
 load("js/engine/layout_glm.js");
+load("js/engine/layout_glm5_next.js");
 load("js/engine/analysis.js");
 load("js/engine/pp.js");
 load("js/engine/evaluate.js");
@@ -184,7 +185,7 @@ fakeEl("f-dp").value = "1"; fakeEl("f-dp").dispatch("input");
 console.log("场景 7:TP3(无手填卡数)→ world=3,引擎通过");
 fakeEl("f-tp").value = "3"; fakeEl("f-tp").dispatch("input");
 check(app.buildEffInput().num_npus, 3, "TP3 → 卡数 3");
-evalOk("TP=3 引擎计算(world=3 恒整除)");
+evalError("TP=3 无法均分 64 个 Q 头", "Q heads");
 fakeEl("f-tp").value = "8"; fakeEl("f-tp").dispatch("input");
 
 // ---- 场景 8:EP=0 → 无专家并行(按 TP 切分,发 ep=TP, enable_expert_parallel=false) ----
@@ -291,7 +292,7 @@ check(cc.includes("conc-table"), true, "含并发分析表格");
 check(cc.includes("P 节点最大并发预估") && cc.includes("D 节点最大并发预估"), true, "含 P/D 节点双 Sheet 切换页");
 const conc14 = c14.pd_concurrency.prefill.total_concurrency;
 check(cc.includes(`<b>${conc14} 个</b>`), true, `P 节点最大并发=${conc14} 与引擎 pd_concurrency.prefill 一致`);
-check(cc.includes("注：实际最大并发受 max_num_seqs 和 max_concurrency 等参数限制"), true, "含 max_num_seqs / max_concurrency 限制提示");
+check(cc.includes("仅按显存估算，P 与 D 容量独立，不能相加"), true, "说明 P/D 口径");
 check(cc.includes("KV Cache block数"), true, "含 KV 池块数推导");
 
 console.log(failed ? `\n${failed} FAILED` : "\nALL PASS");

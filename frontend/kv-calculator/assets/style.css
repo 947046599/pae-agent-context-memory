@@ -189,10 +189,9 @@ details[open] summary { margin-bottom: 8px; }
 .kpi-row { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .kpi .kpi-value { font-size: 17px; font-weight: 600; line-height: 1.25; font-variant-numeric: tabular-nums; color: var(--text); white-space: nowrap; }
 .kpi .kpi-value.mid { font-size: 19px; }
-.kpi .kpi-value.hero { font-size: 22px; }
-.kpi-row.sub { margin-top: 2px; padding-top: 4px; border-top: 1px dashed var(--border); }
-.kpi-row.sub .kpi-value { font-size: 12px; font-weight: 500; color: var(--text-muted); }
-.kpi .kpi-sub { font-size: 11px; color: var(--text-faint); }
+.kpi-capacity { font-size: 13px; color: var(--text-muted); }
+.kpi-capacity > span { min-width: 4em; }
+.kpi .kpi-capacity .kpi-value { font-size: 16px; font-weight: 700; }
 .kpi.muted .kpi-value { color: var(--text-faint); }
 .kpi .meter { height: 4px; border-radius: 2px; background: var(--border); overflow: hidden; margin-top: 6px; }
 .kpi .meter > div { height: 100%; background: var(--seq-1); }
@@ -452,7 +451,6 @@ body::after { background: var(--pie-weight); bottom: -300px; left: -180px; opaci
 .mem-detail .md-label { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-muted); }
 .mem-detail .md-label i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
 .mem-detail .md-value { font-size: 14px; font-weight: 600; color: var(--text); white-space: nowrap; }
-.mem-detail .md-pct { font-size: 11px; color: var(--text-faint); }
 .mem-detail .md-step {
   display: grid; grid-template-columns: minmax(88px, max-content) minmax(0, 1fr) max-content;
   gap: 10px; margin-top: 6px; font-size: 11px; align-items: baseline;

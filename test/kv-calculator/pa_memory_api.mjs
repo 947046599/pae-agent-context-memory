@@ -56,7 +56,7 @@ globalThis.localStorage = { getItem: () => null, setItem() {} };
   "js/engine/pool_solver.js",
   "js/engine/layout_v4.js",
   "js/engine/layout_v41.js",
-  "js/engine/layout_glm.js",
+  "js/engine/layout_glm.js", "js/engine/layout_glm5_next.js",
   "js/engine/kv_index.js",
   "js/engine/analysis.js",
   "js/engine/pp.js",
@@ -188,7 +188,15 @@ console.log("2. host_memory KV + Index Cache 展示校验:");
   ok(!fakeEl("kpi-tiles").innerHTML.includes("终态"), "Max Concurrency KPI 卡片不含终态/波峰副行");
   ok(!fakeEl("mem-stack").innerHTML.includes("当前 KV 池"), "显存构成不再展示冗余的「当前 KV 池」切换项");
   ok(fakeEl("host-memory").innerHTML.includes("KV + Index Cache"), "显存构成展示 KV + Index Cache");
-  ok(fakeEl("host-memory").innerHTML.includes("320 B"), "V4.1 KV + Index Cache 使用正确 A5 packed 320B/state（非 512B）");
+  const pool = res.combinations[0];
+  const allocated = pool.num_blocks * pool.bytes_per_block;
+  eq(pool.runtime_meta.allocated_bytes, allocated, "V4.1 按块计算物理占用");
+  ok(fakeEl("host-memory").innerHTML.includes(KVC.format.fmtNum(allocated / 2 ** 30, 3) + " GiB"), "展示已分配池容量");
+  const tiles = fakeEl("kpi-tiles").innerHTML;
+  ok(tiles.includes(">Per Token Size</span>") &&
+    tiles.includes(KVC.format.fmtBytes(pool.runtime_meta.rank_page_bytes_per_token)), "Per Token Size 保留每 rank 页字节值");
+  ok(!/模型逻辑值|混部|kpi-row sub|% of total|每 rank 页大小/.test(tiles), "KPI 不含虚线副行和百分比");
+  ok(!fakeEl("host-memory").innerHTML.includes("% of total"), "显存明细无占比副行");
 
   // 校验 5 个显存分量子方框的容量值统一用 GiB 表述
   const hmHtml = fakeEl("host-memory").innerHTML;
@@ -223,6 +231,8 @@ console.log("2. host_memory KV + Index Cache 展示校验:");
   KVC.kpi.render(res);
   KVC.hostMemory.render(res);
   const kpiHtmlZero = fakeEl("kpi-tiles").innerHTML;
+  ok(kpiHtmlZero.includes(">Per Token Size</span>") &&
+    (kpiHtmlZero.match(/<strong class="kpi-value">0<\/strong>/g) || []).length === 2, "加载时两种并发显示为 0");
   const memKpiVals = Array.from(kpiHtmlZero.matchAll(/<div class="kpi mem-kpi"[\s\S]*?<span class="kpi-label">([^<]+)<\/span>[\s\S]*?<span class="kpi-value mid">([^<]+)<\/span>/g))
     .map((m) => ({ label: m[1], val: m[2] }));
   for (const lbl of ["KV + Index Cache", "peak activation", "HCCL buffer", "NPU graph memory", "CANN + PTA + 算子"]) {
@@ -274,9 +284,14 @@ console.log("2. host_memory KV + Index Cache 展示校验:");
   KVC.kpi.render(highKvRes);
   KVC.hostMemory.render(highKvRes);
   const kpiP = fakeEl("kpi-tiles").innerHTML;
-  const maxConcP = kpiP.match(/<span class="kpi-label">Max Concurrency \(P 节点\)<\/span>\s*<div class="kpi-row"><span class="kpi-value">([^<]+)<\/span>/);
-  eq(maxConcP && maxConcP[1], String(pdHigh.prefill.total_concurrency), `KPI Max Concurrency (P 节点) = ${pdHigh.prefill.total_concurrency}`);
-  ok(kpiP.includes(`D 节点: ${pdHigh.decode.total_concurrency}`), "KPI 副行同步显示 D 节点并发");
+  function checkCapacityTile(html) {
+    ok(html.includes(">Max Concurrency</span>") && !html.includes("节点"), "并发标题独立于当前标签");
+    const rows = Array.from(html.matchAll(/<div class="kpi-row kpi-capacity"><span>(Prefill|Decode):<\/span> <strong class="kpi-value">([^<]+)<\/strong><\/div>/g));
+    eq(rows.length, 2, "两行并发");
+    eq(rows[0]?.[1] + " " + rows[0]?.[2], "Prefill " + pdHigh.prefill.total_concurrency, "第一行 Prefill");
+    eq(rows[1]?.[1] + " " + rows[1]?.[2], "Decode " + pdHigh.decode.total_concurrency, "第二行 Decode");
+  }
+  checkCapacityTile(kpiP);
   const concP = fakeEl("concurrency").innerHTML;
   const concPVisible = concP.replace(/data-tex="[^"]*"/g, "");
   ok(concP.includes('class="conc-viz"') && concP.includes('id="conc-packing-svg"')
@@ -307,14 +322,12 @@ console.log("2. host_memory KV + Index Cache 展示校验:");
     ok(texMatchesP.length > 0 && texMatchesP.every((t) => !/[\u4e00-\u9fff]/.test(t)),
       "P 节点 Sheet 所有 LaTeX 公式不含中文字符");
   }
-  ok(concP.includes("注：实际最大并发受 max_num_seqs 和 max_concurrency 等参数限制"), "P 节点 Sheet 注明限制说明");
+  ok(concP.includes("仅按显存估算，P 与 D 容量独立，不能相加"), "P 节点 Sheet 注明限制说明");
 
   // 切换到 D 节点 Sheet
   KVC.hostMemory.setActiveTab("decode");
   const kpiD = fakeEl("kpi-tiles").innerHTML;
-  const maxConcD = kpiD.match(/<span class="kpi-label">Max Concurrency \(D 节点\)<\/span>\s*<div class="kpi-row"><span class="kpi-value">([^<]+)<\/span>/);
-  eq(maxConcD && maxConcD[1], String(pdHigh.decode.total_concurrency), `切换后 KPI Max Concurrency (D 节点) = ${pdHigh.decode.total_concurrency}`);
-  ok(kpiD.includes(`P 节点: ${pdHigh.prefill.total_concurrency}`), "切换后 KPI 副行同步显示 P 节点并发");
+  checkCapacityTile(kpiD);
   const concD = fakeEl("concurrency").innerHTML;
   const concDVisible = concD.replace(/data-tex="[^"]*"/g, "");
   ok(concD.includes('id="conc-packing-svg"') && concD.includes('id="conc-decode-svg"') && concD.includes('id="conc-sweep-svg"'),
@@ -337,7 +350,7 @@ console.log("2. host_memory KV + Index Cache 展示校验:");
     ok(texMatchesD.length > 0 && texMatchesD.every((t) => !/[\u4e00-\u9fff]/.test(t)),
       "D 节点 Sheet 所有 LaTeX 公式不含中文字符");
   }
-  ok(concD.includes("注：实际最大并发受 max_num_seqs 和 max_concurrency 等参数限制"), "D 节点 Sheet 注明限制说明");
+  ok(concD.includes("仅按显存估算，P 与 D 容量独立，不能相加"), "D 节点 Sheet 注明限制说明");
 
   // V4.1 上 D 节点远端接收无 66×11 SWA 准入峰，且 token 预算仅作参考不封顶 D 节点并发
   const v41PdRes = KVC.evaluate.evaluateFromConfig({

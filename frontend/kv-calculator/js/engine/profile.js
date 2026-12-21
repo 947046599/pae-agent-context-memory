@@ -494,6 +494,8 @@
     let hf = {};
     if (modelConfigRaw) {
       hf = unwrapModelConfig(modelConfigRaw);
+      if (hf.model_type === "glm5_next" || innerConfig(hf).model_type === "glm5_next_text"
+          || /^glm-?5\.3-flash$/i.test(model)) KVC.glm5Next.validateConfig(hf);
       if (paramsB === null) {
         const est = estimateParamsFromHfConfig(hf);
         if (est !== null) { paramsB = est; source = "hf_config_estimate"; }
@@ -517,7 +519,10 @@
     if (explicitHeadDim) {
       headDim = Math.trunc(explicitHeadDim) || null;
     }
-    if (headDim) {
+    if (inner.model_type === "glm5_next_text") {
+      headDim = inner.head_dim;
+      headDimSource = "explicit";
+    } else if (headDim) {
       headDimSource = "explicit";
     } else if (hidden && kvHeads) {
       const nHeads = Math.trunc(dget(inner, "num_attention_heads", null) || kvHeads);
@@ -533,7 +538,8 @@
     // 避免 spec=0 时污染 Qwen3.5/3.6/3.8 等混合线性模型的 kv_group_size 与 kv_padding_waste。
     const fullCount = (numKvLayers || 0) + (runtimeSpecTokens > 0 ? mtpNumLayers : 0);
     const hasLinearAttention = numLinearAttn > 0;
-    const [kvGroupSize, numLinearGroups, kvPaddingWaste] = computeHybridLayout(fullCount, numLinearAttn);
+    const [kvGroupSize, numLinearGroups, kvPaddingWaste] = inner.model_type === "glm5_next_text"
+      ? KVC.glm5Next.hybridLayout(inner, runtimeSpecTokens) : computeHybridLayout(fullCount, numLinearAttn);
     const _attnSubtypes = countAttentionSubtypes(inner, layers, mtpNumLayers, numLinearAttn);
     const _modelType = dget(inner, "model_type", null) || dget(hf, "model_type", null);
     const _architectures = (function () {
@@ -652,7 +658,13 @@
       compress_ratios: compressRatios,
       sliding_window: _intOrNull(dget(inner, "sliding_window", null)),
       index_head_dim: _intOrNull(dget(inner, "index_head_dim", null)),
-      qk_rope_head_dim: _intOrNull(dget(inner, "qk_rope_head_dim", null)),
+      qk_rope_head_dim: _mtLower === "glm5_next_text" && inner.qk_rope_head_dim === 0
+        ? 0 : _intOrNull(dget(inner, "qk_rope_head_dim", null)),
+      ...(_mtLower === "glm5_next_text" ? {
+        vision_config: hf.vision_config,
+        index_kpool: _intOrNull(inner.index_kpool),
+        index_kpool_compress: inner.index_kpool_compress,
+      } : {}),
       index_topk: _intOrNull(dget(inner, "index_topk", null)),
       index_n_heads: _intOrNull(dget(inner, "index_n_heads", null)),
       indexer_types: indexerTypes,

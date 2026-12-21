@@ -31,7 +31,7 @@
   };
 
   /** 模板模式 + 模型族 → 固定 token 增量。
-   *  none 恒 0；族或模式未登记时返回 null（表示"未校准"，调用方按 0 计并提示）。 */
+   *  none 恒 0；族或模式未登记时返回 null（表示"未校准"，调用方按 0 计）。 */
   function chatTemplateTokens(mode, modelType) {
     const key = String(mode || "none");
     if (key === "none") return 0;
@@ -130,6 +130,10 @@
    *  kvCacheDtype: --kv-cache-dtype 的解析结果,对所有模型生效。 */
   function kvBytesPerToken(profile, model, defaults, runtimeSpecTokens, kvCacheDtype) {
     if (runtimeSpecTokens === undefined) runtimeSpecTokens = 0;
+    if (profile.model_type === "glm5_next_text") {
+      const s = KVC.glm5Next.structure(profile, runtimeSpecTokens, kvCacheDtype || "auto");
+      return { bpt: s.logical, source: "glm5_next_mla_kpool" };
+    }
     // MLA / DSA-MLA 结构推导(替代原 mla_kv_bytes_per_token_overrides 硬编码表):
     //   per-token = num_layers × (kv_lora_rank + qk_rope_head_dim) × kv_dtype_bytes
     //             + (DSA 时) indexer_layers × index_k_bytes_per_token
@@ -261,7 +265,9 @@
     const isLinearHybrid = hasLinFlag || hasLinLt || hasLac || isLinMt;
 
     let kvFamily = "single_group_full";
-    if (mt === "deepseek_v41" || (Array.isArray(kvSources) && kvSources.length > 0)) {
+    if (mt === "glm5_next_text") {
+      kvFamily = "glm5_next";
+    } else if (mt === "deepseek_v41" || (Array.isArray(kvSources) && kvSources.length > 0)) {
       kvFamily = "v41_cross_layer";
     } else if (Array.isArray(ratios) && ratios.length > 0) {
       kvFamily = "v4_compressed";
@@ -271,7 +277,7 @@
       kvFamily = "linear_hybrid";
     }
 
-    const isMla = Boolean(
+    const isMla = Boolean(kvFamily === "glm5_next" ||
       (num(dget(cfg, "kv_lora_rank", null)) && num(dget(cfg, "qk_rope_head_dim", null)))
       || dget(cfg, "attention_type", null) === "mla"
       || (Array.isArray(ratios) && ratios.length > 0)
@@ -285,7 +291,8 @@
       || mt === "step5");
 
     let indexer = "none";
-    if (kvFamily === "v41_cross_layer") indexer = "v41_shared";
+    if (kvFamily === "glm5_next") indexer = "kpool";
+    else if (kvFamily === "v41_cross_layer") indexer = "v41_shared";
     else if (kvFamily === "v4_compressed") indexer = "v4_ratio";
     else if (isMla && isDsaMlaProfile(cfg)) indexer = "dsa_mla";
     else if (hasMsa) indexer = "msa_gqa";

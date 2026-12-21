@@ -157,6 +157,51 @@
     };
   }
 
+  // GLM-5.3-Flash 的四个 config 共用同一文本塔和视觉塔。保留完整仓库标识，
+  // 因为两种 Ascend 权重在通用量化分类中均为 w8a8。
+  function glm5FlashEntry() {
+    const name = "GLM-5.3-Flash";
+    const layers = Array.from({ length: 45 }, (_, i) => i);
+    const sparse = i => i % 4 === 3;
+    const config = {
+      model_type: "glm5_next", architectures: ["Glm5NextForConditionalGeneration"],
+      text_config: {
+        model_type: "glm5_next_text", dtype: "bfloat16", max_position_embeddings: 1048576,
+        hidden_size: 4096, vocab_size: 154880, intermediate_size: 12288, tie_word_embeddings: false,
+        num_hidden_layers: 45, num_nextn_predict_layers: 1, num_attention_heads: 64, num_key_value_heads: 64,
+        n_routed_experts: 288, n_shared_experts: 1, num_experts_per_tok: 8,
+        first_k_dense_replace: 3, moe_intermediate_size: 2048, mhc: true, hc_mult: 4,
+        q_lora_rank: 1536, kv_lora_rank: 512, qk_nope_head_dim: 256, qk_rope_head_dim: 0,
+        head_dim: 0, qk_head_dim: 256, v_head_dim: 256, mla_use_nope: true,
+        index_head_dim: 128, index_n_heads: 32, index_topk: 2048, index_kpool: 4, index_kpool_compress: true,
+        layer_types: layers.map(i => sparse(i) ? "deepseek_sparse_attention" : "linear_attention"),
+        linear_attn_config: {
+          num_heads: 64, head_dim: 128, short_conv_kernel_size: 4,
+          kda_layers: layers.filter(i => !sparse(i)), full_attn_layers: layers.filter(sparse),
+        },
+      },
+      vision_config: {
+        model_type: "glm5_next_vision", hidden_size: 1024, depth: 24, num_heads: 16,
+        image_size: 448, patch_size: 14, temporal_patch_size: 2, spatial_merge_size: 2,
+        intermediate_size: 4096, projection_intermediate_size: 10240, out_hidden_size: 4096,
+      },
+    };
+    return { name, variants: [
+      { owner: "Eco-Tech", repo: name + "-w8a8-mxfp8", quant: "w8a8", weightBytes: 338074909560, config },
+      { owner: "Eco-Tech", repo: name + "-w8a8", quant: "w8a8", weightBytes: 331637823356, config },
+      { owner: "ZhipuAI", repo: name, quant: "fp8", weightBytes: 328326771576,
+        config: { ...config, quantization_config: { quant_method: "fp8" } } },
+      { owner: "ZhipuAI", repo: name + "-BF16", quant: "bf16", weightBytes: 642646653816, config },
+    ] };
+  }
+
+  function defaultKvDtype(device, variant) {
+    const key = (typeof variant === "string" ? variant : variantKey(variant || {})).toLowerCase();
+    if (device === "950DT" && key === "eco-tech/glm-5.3-flash-w8a8-mxfp8") return "fp8";
+    if (device === "A3" && key === "eco-tech/glm-5.3-flash-w8a8") return "int8";
+    return "auto";
+  }
+
   /** 返回可见的家族→模型列表(优先 VISUALIZER_CATALOG,按 released 升序)。 */
   function visibleFamilies() {
     const cat = KVC.VISUALIZER_CATALOG;
@@ -172,7 +217,9 @@
         }
       }
       return cat.vendors.map((v) => {
-        const rows = v.models.map((mm, i) => {
+        const models = v.brand === "GLM" && !v.models.some(m => m.name === "GLM-5.3-Flash")
+          ? [...v.models, glm5FlashEntry()] : v.models;
+        const rows = models.map((mm, i) => {
           const lib = ours.get(mm.name);
           const e = lib ? Object.assign({}, lib) : synthCatalogEntry(mm.name, v.brand, mm);
           if (lib && mm.variants && mm.variants[0] && mm.variants[0].config) {
@@ -181,6 +228,14 @@
               mm.name, Object.assign({}, mm.variants[0].config, lib.model_config || {}));
           } else if (lib && lib.model_config) {
             e.model_config = applyCatalogConfigPatch(mm.name, lib.model_config);
+          }
+          // 文本塔 28 个 Q 头不能按 8 路分片，保留 8 卡参考配置，改用 DP2×TP4。
+          if (mm.name === "Qwen2.5-VL-7B-Instruct") {
+            e.defaults = { ...e.defaults, serving: { ...e.defaults.serving, tp: 4, dp: 2 } };
+          }
+          if (mm.name === "Command-R-V01") {
+            e.defaults = { ...e.defaults, input_len: 4096,
+              serving: { ...e.defaults.serving, max_model_len: 8192 } };
           }
           e.catalogVariants = mm.variants || [];
           e.vendorOwner = v.owner || null;
@@ -272,17 +327,21 @@
   /** 当前生效的原始 model_config(目录模型优先取实读 repoConfig → 当前变体 config → 模型内置)。 */
   function activeModelConfig(m, st) {
     if (!m && (!st || !st.currentVariant)) return null;
-    if (m && m.synthetic) {
-      const raw = (st && st.repoConfig)
-        || (st && st.currentVariant && st.currentVariant.config)
-        || m.model_config || null;
-      return raw ? applyCatalogConfigPatch(m.name, raw) : null;
-    }
-    const raw = (m && m.model_config)
-      || (st && st.repoConfig)
-      || (st && st.currentVariant && st.currentVariant.config)
-      || null;
-    return (raw && m && m.name) ? applyCatalogConfigPatch(m.name, raw) : raw;
+    const local = m?.model_config;
+    const selected = st?.currentVariant?.config;
+    const remote = st?.repoConfig;
+    if (!remote && !selected) return local ? applyCatalogConfigPatch(m.name, local) : null;
+    // 结构字段始终由当前仓库决定。嵌套文本模型也按同样次序补齐缺项。
+    const raw = { ...local, ...selected, ...remote };
+    const keys = ["text_config", "llm_config", "language_config"];
+    const target = remote || selected;
+    const nested = keys.find(key => target?.[key]);
+    const text = { ...innerConfig(local), ...innerConfig(selected), ...innerConfig(remote) };
+    // 仓库可能从嵌套文本配置换成平铺配置，避免旧 text_config 遮住新字段。
+    for (const key of keys) delete raw[key];
+    if (nested) raw[nested] = text;
+    else Object.assign(raw, text);
+    return applyCatalogConfigPatch(m?.name, raw);
   }
 
   function activeInnerConfig(m, st) {
@@ -291,7 +350,8 @@
   }
 
   function capsFromModel(m, st) {
-    const inner = activeInnerConfig(m, st);
+    const repo = st?.repoConfig || st?.currentVariant?.config;
+    const inner = repo ? innerConfig(repo) : activeInnerConfig(m, st);
     const mtpLayers = Number(inner.num_nextn_predict_layers
       || inner.mtp_num_hidden_layers || inner.num_mtp_layers
       || inner.num_mtp_modules || 0);
@@ -299,15 +359,15 @@
       (Array.isArray(inner.dspark_target_layer_ids) && inner.dspark_target_layer_ids.length)
       || inner.dspark_block_size || inner.dspark_markov_rank);
     return {
-      mtp: mtpLayers > 0 || Boolean(m && m.spec_method === "mtp"),
-      dspark: dspark || Boolean(m && m.spec_method === "dspark"),
+      mtp: mtpLayers > 0 || Boolean(!repo && m?.spec_method === "mtp"),
+      dspark: dspark || Boolean(!repo && m?.spec_method === "dspark"),
     };
   }
 
   KVC.catalog = {
     QUANT_OPTIONS, MODEL_WHITELIST, OFFICIAL_VARIANTS,
     installOfficialVariants, patchGeneratedModels, synthCatalogEntry,
-    visibleFamilies, variantKey, variantOptions, pickDefaultVariant,
+    visibleFamilies, defaultKvDtype, variantKey, variantOptions, pickDefaultVariant,
     activeModelConfig, activeInnerConfig, capsFromModel,
   };
 })(globalThis);

@@ -21,6 +21,8 @@
   "use strict";
   const KVC = (global.KVC = global.KVC || {});
   const GIB = 1024 * 1024 * 1024;
+  // MC2 估算采用固定缓冲深度，独立于调度槽位。
+  const MC2_BUFFER_DEPTH = 64;
   const MB = 1024 * 1024;
   // 上游 visualizer 经验值:5 张 ACLGraph ≈ 0.27 GB = 0.251 GiB
   const ACLGRAPH_BASE_GIB = 0.27 * 1e9 / GIB;
@@ -146,7 +148,6 @@
     const isMoe = opts.isMoe !== undefined ? Boolean(opts.isMoe) : Boolean(nExp > 0);
     const enableEp = opts.enableEp !== undefined ? Boolean(opts.enableEp) : isMoe;
     const ep = isMoe ? Math.max(1, Math.trunc(opts.ep || tp)) : 1;
-    const maxBS = Number(opts.maxBS) || 0;
     const localExp = (isMoe && nExp) ? nExp / ep : 0;
     // 单位按源码:vllm_ascend/utils.py:1277-1289 的 calculate_dp_buffer_size()
     // 返回的是 **MiB 数**(ceil((dp+1)*4 B / 1 MiB),下限 50),直接作为
@@ -158,8 +159,8 @@
     const epActive = isMoe && enableEp && ep > 1;
     const hcclEP = epActive ? (200 * MB) / GIB : 0;
     const hcclMC2 = epActive
-      ? (2 * (localExp * maxBS * ep * align(align(2 * hidden, 32) + 64, 512)
-        + topk * maxBS * align(2 * hidden, 512))) / GIB : 0;
+      ? (2 * (localExp * MC2_BUFFER_DEPTH * ep * align(align(2 * hidden, 32) + 64, 512)
+        + topk * MC2_BUFFER_DEPTH * align(2 * hidden, 512))) / GIB : 0;
     const hccl = hcclDP + hcclTP + hcclEP + hcclMC2;
     const cann = (opts.cannGB !== undefined && opts.cannGB !== null
       && Number.isFinite(Number(opts.cannGB)))
@@ -172,7 +173,7 @@
     };
   }
 
-  /** opts: { hidden, topk, nExp, dp, tp, ep, mnbts, maxBS, graphCount, cannGB, isMoe, enableEp, osGB, deviceType } */
+  /** opts: { hidden, topk, nExp, dp, tp, ep, mnbts, graphCount, cannGB, isMoe, enableEp, osGB, deviceType } */
   function compute(opts) {
     if (opts === undefined) opts = {};
     const hidden = Number(opts.hidden) || 0;
@@ -184,7 +185,6 @@
     const enableEp = opts.enableEp !== undefined ? Boolean(opts.enableEp) : isMoe;
     const ep = isMoe ? Math.max(1, Math.trunc(opts.ep || tp)) : 1;
     const mnbts = opts.mnbts;
-    const maxBS = Number(opts.maxBS) || 0;
     // ACLGraph 张数 / CANN+PTA+算子预估:来自服务参数表单,空值回退 5 张 / 1 GiB
     const graphCount = (opts.graphCount !== undefined && opts.graphCount !== null
       && Number.isFinite(Number(opts.graphCount)))
@@ -203,7 +203,7 @@
       visionTokens: opts.visionTokens,
     });
     const activation = actParts.total;
-    const ntParts = nonTorchParts({ hidden, topk, nExp, dp, tp, ep, maxBS, cannGB, isMoe, enableEp });
+    const ntParts = nonTorchParts({ hidden, topk, nExp, dp, tp, ep, cannGB, isMoe, enableEp });
     const hcclDP = ntParts.hcclDP;
     const hcclTP = ntParts.hcclTP;
     const hcclEP = ntParts.hcclEP;
@@ -230,6 +230,7 @@
       hcclTP: hcclTP,
       hcclEP: hcclEP,
       hcclMC2: hcclMC2,
+      mc2BufferDepth: MC2_BUFFER_DEPTH,
       aclgraph: aclgraph,
       cann: cann,
       os: os,

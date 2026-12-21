@@ -18,7 +18,10 @@
 
   function resolvePartition(explicit, totalLayers, pp) {
     if (pp <= 1) return [totalLayers];
+    if (pp > totalLayers) throw new Error("PP 超过主干层数");
     if (!explicit) return defaultPartition(totalLayers, pp);
+    if (!Array.isArray(explicit) || explicit.some(p => !Number.isSafeInteger(Number(p))))
+      throw new Error("pp_layer_partition 必须是整数数组");
     const parts = explicit.map((x) => Math.trunc(x));
     if (parts.length !== pp) {
       throw new Error(`pp_layer_partition has ${parts.length} entries but pipeline_parallel_size=${pp}`);
@@ -113,9 +116,11 @@
       if (!last) view.mtp_num_layers = 0;
       // draft 层(compress_ratios 尾部条目)只挂在末级
       view._pp_draft_layers = last ? draftLayers : 0;
-      if (view.num_linear_attn_layers) {
+      if (view.num_linear_attn_layers || view.model_type === "glm5_next_text") {
         const fullCount = (view.num_kv_layers || 0) + (view.mtp_num_layers || 0);
-        const [gs, ng, waste] = KVC.profile.computeHybridLayout(fullCount, view.num_linear_attn_layers);
+        const [gs, ng, waste] = view.model_type === "glm5_next_text"
+          ? KVC.glm5Next.hybridLayout(view, profile.runtime_spec_tokens || 0)
+          : KVC.profile.computeHybridLayout(fullCount, view.num_linear_attn_layers);
         view.kv_group_size = gs;
         view.num_linear_groups = ng;
         view.kv_padding_waste = KVC.util.roundN(waste, 4);

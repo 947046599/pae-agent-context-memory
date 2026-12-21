@@ -4,6 +4,6 @@
   "private": true,
   "description": "KV Cache 容量计算器(昇腾 NPU)—— kv-cache-analyse 计算引擎的纯静态 JS 移植,离线可用",
   "scripts": {
-    "test": "node ../../test/kv-calculator/golden.mjs && node ../../test/kv-calculator/v4_formula.mjs && node ../../test/kv-calculator/checkpoint.mjs && node ../../test/kv-calculator/unit.mjs && node ../../test/kv-calculator/ep_sync_sim.mjs && node ../../test/kv-calculator/regression.mjs && node ../../test/kv-calculator/catalog_audit.mjs && node ../../test/kv-calculator/formula_verify.mjs && node ../../test/kv-calculator/pa_memory_api.mjs"
+    "test": "node ../../test/kv-calculator/capacity.cjs && node ../../test/kv-calculator/glm5_next.cjs && node ../../test/kv-calculator/golden.mjs && node ../../test/kv-calculator/v4_formula.mjs && node ../../test/kv-calculator/checkpoint.mjs && node ../../test/kv-calculator/unit.mjs && node ../../test/kv-calculator/ep_sync_sim.mjs && node ../../test/kv-calculator/regression.mjs && node ../../test/kv-calculator/catalog_audit.mjs && node ../../test/kv-calculator/formula_verify.mjs && node ../../test/kv-calculator/pa_memory_api.mjs"
   }
 }

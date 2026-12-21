@@ -160,7 +160,8 @@
     for (const file of SINGLE_CANDIDATES) {
       try {
         const res = await reqRetry(resolveUrl(owner, repo, file), { Range: "bytes=0-7" });
-        if (res.ok) return { shards: [file], weightMap: null };
+        await res.body?.cancel();
+        if (res.status === 206) return { shards: [file], weightMap: null };
       } catch (e) { /* 不存在 */ }
     }
     throw new Error("未找到 safetensors 权重清单");
@@ -171,7 +172,8 @@
     await mapWithConcurrency(OPTIONAL_SHARDS, OPTIONAL_SHARDS.length, async (file) => {
       try {
         const res = await reqRetry(resolveUrl(owner, repo, file), { Range: "bytes=0-7" }, REQ_TIMEOUT_MS, 1);
-        if (res.ok) found.push(file);
+        await res.body?.cancel();
+        if (res.status === 206) found.push(file);
       } catch (e) { /* 不存在 */ }
     });
     return found;
@@ -185,6 +187,10 @@
     let res = await reqRetry(url, { Range: `bytes=0-${INITIAL_HEADER_BYTES - 1}` },
       REQ_TIMEOUT_MS, RETRIES + 1, onThrottle);
     if (!res.ok) throw new Error(`header 长度读取失败: HTTP ${res.status}`);
+    if (res.status !== 206) {
+      await res.body?.cancel();
+      throw new Error("仓库不支持 Range，已停止读取权重文件");
+    }
     const first = await res.arrayBuffer();
     if (first.byteLength < 8) throw new Error("safetensors header 长度字段不足 8 字节");
     const len = readULong(first);
@@ -198,6 +204,10 @@
       const restRes = await reqRetry(url, { Range: `bytes=${first.byteLength}-${total - 1}` },
         REQ_TIMEOUT_MS, RETRIES + 1, onThrottle);
       if (!restRes.ok) throw new Error(`header 读取失败: HTTP ${restRes.status}`);
+      if (restRes.status !== 206) {
+        await restRes.body?.cancel();
+        throw new Error("仓库未返回请求的 header 区间");
+      }
       const rest = new Uint8Array(await restRes.arrayBuffer());
       const copied = first.byteLength - 8;
       if (copied + rest.length < len) throw new Error("safetensors header 被截断");
@@ -206,14 +216,30 @@
       header.set(rest.subarray(0, len - copied), copied);
     }
     const json = JSON.parse(new TextDecoder().decode(header));
-    const out = [];
+    const out = [], ranges = [];
     for (const name of Object.keys(json)) {
       if (name === "__metadata__") continue;
       const info = json[name];
-      if (!info || !Array.isArray(info.shape)) continue;
-      const numel = info.shape.reduce((a, b) => a * b, 1);
-      const bytes = numel * (DTYPE_BYTES[String(info.dtype || "").toUpperCase()] || 0);
+      const offsets = info?.data_offsets;
+      if (!Array.isArray(info?.shape) || !info.shape.every(x => Number.isSafeInteger(x) && x >= 0)
+          || !Array.isArray(offsets) || offsets.length !== 2
+          || !offsets.every(x => Number.isSafeInteger(x) && x >= 0)) {
+        throw new Error("张量形状或偏移无效 " + name);
+      }
+      const width = DTYPE_BYTES[String(info.dtype || "").toUpperCase()];
+      if (!width) throw new Error("未知权重 dtype " + info.dtype + " " + name);
+      const bytes = offsets[1] - offsets[0];
+      if (bytes !== Math.ceil(info.shape.reduce((a,b) => a*b, 1) * width)) {
+        throw new Error("权重字节与形状不一致 " + name);
+      }
+      if (bytes) ranges.push(offsets);
       out.push({ name: name, dtype: String(info.dtype || ""), shape: info.shape.slice(), bytes: bytes });
+    }
+    ranges.sort((a, b) => a[0] - b[0]);
+    let end = 0;
+    for (const [from, to] of ranges) {
+      if (from !== end) throw new Error("权重数据偏移重叠或不连续");
+      end = to;
     }
     return out;
   }
@@ -244,7 +270,14 @@
       }
       return tensors;
     });
-    return { tensors: lists.reduce((a, b) => a.concat(b), []), shards: shards.length };
+    const tensors = lists.flat();
+    const names = new Set(tensors.map(t => t.name));
+    if (names.size !== tensors.length) throw new Error("权重分片包含重复张量");
+    if (manifest.weightMap) {
+      const missing = Object.keys(manifest.weightMap).find(name => !names.has(name));
+      if (missing) throw new Error("索引中的张量缺失 " + missing);
+    }
+    return { tensors, shards: shards.length };
   }
 
   // ---------- 模块归类(沿用 visualizer 的规则) ----------
@@ -269,6 +302,8 @@
   }
 
   function classifyTensor(name) {
+    // visual.downsample 中的 "ple." 不是 PLE 条件记忆表。
+    if (/(?:^|\.)visual\.downsample\./i.test(name)) return "vision";
     // Engram(n-gram 条件记忆表):
     //   - CPU offload 的超大 embedding 表(ple.* / engram.*embed* / engram.*table* / *_codes / *_scales)计入 host 内存,per_bytes=0
     //   - NPU 常驻的投影/门控参数(engram.wkv / q_weight / k_weight / short_conv / norm)留在显存(replicated)
@@ -440,6 +475,15 @@
     if (/(^|\.)(markov_w[12]|confidence_head|e_proj|h_proj|eh_proj|enorm|hnorm)(\.|$)/i.test(tName)) {
       return "replicated";
     }
+    // GLM-5.3-Flash: indexer 的 wk + weights_proj 合并后 disable_tp=True，
+    // KDA 的 f_a/g_a 复制，f_b/g_b 和 Q/K/V 按头切分。
+    if (/^glm5_next(_text)?$/.test(c.modelType) && /\.(hc_(attn|ffn)_|(attn|ffn)_hc\.)/.test(tName)) {
+      return "replicated";
+    }
+    if (/^glm5_next(_text)?$/.test(c.modelType) && mod === "attention"
+        && /\.(?:indexer|q_a_proj|kv_a_proj_with_mqa|f_a_proj|g_a_proj)\./.test(tName)) {
+      return "replicated";
+    }
     switch (mod) {
       case "routed_expert": return "ep";
       case "attention": {
@@ -523,6 +567,39 @@
    * 张量清单 → 逐模块行。
    * opts: { tp, ep, isMoe, mainLayers, enableMtp }
    */
+  // 只有普通 GQA 的 K/V 输出会在 TP 大于头数时复制。MLA 和线性注意力沿用专用规则。
+  function projectionShard(t, mod, opts, tp, kind) {
+    const name = t.name;
+    if (mod === "vision") {
+      if (opts.visionMode === "off") return ["off", Infinity];
+      if (/^glm5_next(_text)?$/.test(opts.modelType) && /(?:norm\d*|downsample)\./.test(name)) return ["replicated", 1];
+      if (opts.visionMode === "replicated" ||
+          /(?:^|\.)(?:pos_embed|position_embedding|patch_embed|norm\d*|layernorm\d*|ln_\d+)\./i.test(name) ||
+          /\.(?:proj|linear_fc2|down_proj)\.bias$/i.test(name)) return ["replicated", 1];
+    }
+    if (mod !== "attention" || kind !== "tp" || opts.isMla ||
+        /(?:linear_attn|indexer|mamba)\./i.test(name)) return null;
+    const kv = Number(opts.numKeyValueHeads), q = Number(opts.numAttentionHeads);
+    if (!(kv > 0 && tp > kv)) return null;
+    if (/\.(?:k_proj|v_proj|wk|wv|qkv_proj|query_key_value|qkv)\./i.test(name)) {
+      // 标量 scale/offset 无法切分。
+      if (t.shape.every(d => d === 1)) return ["replicated", 1];
+      if (/\.(?:k_proj|v_proj|wk|wv)\./i.test(name)) return ["kv", kv];
+      if (q > 0) return ["qkv", (q + 2 * kv) / (q / tp + 2)];
+    }
+    return null;
+  }
+
+  // 对磁盘 dtype 和加载后 dtype 不同的参数，保留 checkpoint 字节用于清单核对。
+  function glm5ResidentBytes(name, numel, bytes) {
+    if (/\.indexer\.wk\.weight_scale(?:_inv)?$/.test(name)) return 0;
+    if (/\.indexer\.(wk\.weight|index_kpool_compress_gate)$/.test(name)) return numel * 2;
+    if (/\.[qkv]_conv1d\.weight$/.test(name)) return numel * (4 + 2); // FP32 参数 + 合并 BF16 常驻副本
+    if (/\.(A_log|dt_bias|index_kpool_compress_ape|e_score_correction_bias)$/.test(name)
+        || /\.(hc_(attn|ffn)_|(attn|ffn)_hc\.)(base|fn|scale)$/.test(name)) return numel * 4;
+    return bytes;
+  }
+
   function rowsFromTensors(tensors, opts) {
     const tp = Math.max(1, Math.trunc(opts.tp || 1));
     const ep = Math.max(1, Math.trunc(opts.ep || tp));
@@ -535,22 +612,28 @@
     const useSequenceParallelMoe = Boolean(opts.useSequenceParallelMoe);
     const attnSharding = opts.attnSharding ? String(opts.attnSharding) : "";
     const groups = new Map();
+    const partition = opts.ppPartition;
+    const stageBytes = partition ? partition.map(() => 0) : null;
+    const flash = /^glm5_next(_text)?$/.test(modelType);
     let totalFull = 0;
     for (const t of tensors) {
       if (!(t.bytes > 0)) continue;
-      const mtp = isMtpTensor(t.name, mainLayers);
+      // 主干视觉 merger 已融合 QuaRot。仅 W8A8 草稿模型单独加载 rot.weight。
+      const mtp = isMtpTensor(t.name, mainLayers) || (flash && t.name === "rot.weight");
       if (mtp && !enableMtp) continue;
       const mod = classifyTensor(t.name);
       const category = mtp ? "MTP" : mod;
-      const shardKind = shardKindFor(category, mod, isMoe, tp, ep,
+      let shardKind = shardKindFor(category, mod, isMoe, tp, ep,
         {
           tensorName: t.name, modelType: modelType, dsaCp: dsaCp,
           useSequenceParallelMoe: useSequenceParallelMoe,
           attnSharding: attnSharding,
         });
-      const divisor = divisorForKind(shardKind, tp, ep);
+      let divisor = divisorForKind(shardKind, tp, ep);
+      const override = projectionShard(t, mod, opts, tp, shardKind);
+      if (override) [shardKind, divisor] = override;
       const display = shortName(t.name.replace(/\.\d+(?=\.|$)/g, ".*")).replace(PARAM_SUFFIX, "");
-      const key = [category, display, divisor].join("|");
+      const key = [category, display, shardKind, divisor].join("|");
       let g = groups.get(key);
       if (!g) {
         g = {
@@ -562,8 +645,21 @@
         groups.set(key, g);
       }
       const numel = t.shape.reduce((a, b) => a * b, 1);
+      const resident = flash
+        ? glm5ResidentBytes(t.name, numel, t.bytes) : t.bytes;
       const bpe = numel ? t.bytes / numel : 0;
       const lm = t.name.match(/(?:^|\.)layers\.(\d+)(?:\.|$)/);
+      if (stageBytes && mod !== "engram") {
+        const last = stageBytes.length - 1;
+        let stage = 0;
+        if (mtp || mod === "lm_head") stage = last;
+        else if (lm && mod !== "vision") {
+          let layer = Number(lm[1]);
+          while (stage < last && layer >= partition[stage]) layer -= partition[stage++];
+        } else if (mod === "norm") stage = last;
+        stageBytes[stage] += resident / divisor;
+        if (last && mod === "embedding" && !mtp && opts.tieWordEmbeddings) stageBytes[last] += t.bytes / divisor;
+      }
       if (lm) g.layers.add(Number(lm[1]));
       const em = t.name.match(/\.experts?\.(\d+)(?:\.|$)/);
       if (em) g.experts.add(Number(em[1]));
@@ -579,9 +675,10 @@
       if (em) sig.experts.add(Number(em[1]));
       sig.count += 1;
       sig.bytes += t.bytes;
+      sig.resident = (sig.resident || 0) + resident;
       g.count += 1;
       g.full_bytes += t.bytes;
-      g.per_bytes += t.bytes / divisor;
+      g.per_bytes += resident / divisor;
       totalFull += t.bytes;
     }
     // 每个 signature(权重 / weight_scale / weight_offset / scale …)各占一行:
@@ -623,10 +720,16 @@
           //   TP=1 时 divisor === 1 与「复制」同值，但语义不同（÷TP1 vs 不切分）。
           let shard;
           if (g.shardKind === "replicated") shard = "全量";
+          else if (g.shardKind === "kv") shard = "÷KV头" + g.divisor;
+          else if (g.shardKind === "qkv") shard = "Q÷TP" + tp + "，K/V÷" + opts.numKeyValueHeads;
+          else if (g.shardKind === "off") shard = "未加载视觉塔";
           else if (g.shardKind === "ep") shard = ep > 1 ? "÷EP" + ep : "全量";
           else shard = "÷TP" + tp;
           row.shard = shard;
-          row.per_bytes = Math.round(sig.bytes / g.divisor);
+          row.per_bytes = Math.round(sig.resident / g.divisor);
+          if (sig.resident !== sig.bytes) {
+            row.formula += sig.resident ? " → 加载后 " + sig.resident + " B（分片前）" : " → 加载后释放";
+          }
         }
         rows.push(row);
       }
@@ -641,7 +744,7 @@
       return a.module < b.module ? -1 : (a.module > b.module ? 1 : 0);
     });
     for (const r of rows) if (r.category === "MTP") r.module = "MTP·" + r.module;
-    return { rows: rows, totalFullBytes: totalFull };
+    return { rows, totalFullBytes: totalFull, stageBytes };
   }
 
   // ---------- 缓存 ----------

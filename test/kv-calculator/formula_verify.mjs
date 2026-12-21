@@ -31,7 +31,7 @@ const load = (rel) => require(path.join(root, rel));
   "js/engine/pool_solver.js",
   "js/engine/layout_v4.js",
   "js/engine/layout_v41.js",
-  "js/engine/layout_glm.js",
+  "js/engine/layout_glm.js", "js/engine/layout_glm5_next.js",
   "js/engine/kv_index.js",
   "js/engine/analysis.js",
   "js/engine/pp.js",
@@ -200,28 +200,31 @@ console.log("4. MiniMax-M3 MSA 复制索引 (TP 不切分):");
   eq(evTp4.bytes_per_block, 128 * (30720 + 14592), "MiniMax-M3 bytes_per_block = 128 × (GQA/TP + MSA_idx)");
 }
 
-// 5. Step-5 FP8 Summary & V1 非共享预算缩放 vs V2 共享
-console.log("5. Step-5 FP8 Summary & V1 非共享多组预算缩放 (worker.py:724-760):");
+// 5. V2 runner 本身不能决定共享条件。
+console.log("5. Step-5 FP8 Summary & 多组预算:");
 {
   const step5 = KVC.catalog.visibleFamilies().flatMap((f) => f.models).find((m) => m.name === "Step-5-Preview");
-  const evV1 = KVC.evaluate.evaluateFromConfig({
+  const evaluate = (overrides) => KVC.evaluate.evaluateFromConfig({
     model: step5.name, quantization: "fp8", device_type: "950DT", num_npus: 8,
-    input_len: 16384, output_len: 1024, chat_template: "none", kv_cache_memory_gb: 20,
-    use_v2_model_runner: false,
+    input_len: 16384, output_len: 1024, chat_template: "none",
     serving: { tp: 8, ep: 8, max_model_len: 65536, block_size: 128, num_speculative_tokens: 0 },
     model_config: step5.model_config, checkpoint_weight_gb_per_npu: 40,
+    ...overrides,
   }, {}).combinations[0];
-  const evV2 = KVC.evaluate.evaluateFromConfig({
-    model: step5.name, quantization: "fp8", device_type: "950DT", num_npus: 8,
-    input_len: 16384, output_len: 1024, chat_template: "none", kv_cache_memory_gb: 20,
-    use_v2_model_runner: true,
-    serving: { tp: 8, ep: 8, max_model_len: 65536, block_size: 128, num_speculative_tokens: 0 },
-    model_config: step5.model_config, checkpoint_weight_gb_per_npu: 40,
-  }, {}).combinations[0];
-  eq(evV1.runtime_meta.step5_summary_bpt_per_rank, 23 * 32, "Step-5 FP8 summary = 23 × (256/8) = 736 B/tok");
-  eq(evV1.runtime_meta.sliding_window.kv_backing_mode, "v1_per_layer_scaled", "Step-5 V1 走非共享多组预算缩放");
-  eq(evV2.runtime_meta.sliding_window.kv_backing_mode, "shared_backing", "Step-5 V2 走共享池");
-  ok(evV1.num_blocks < evV2.num_blocks, `Step-5 V1 num_blocks(${evV1.num_blocks}) < V2(${evV2.num_blocks})`);
+  const auto = evaluate({use_v2_model_runner: false});
+  const shared = evaluate({shared_kv_backing: true});
+  const manual = evaluate({kv_cache_memory_gb: 20, use_v2_model_runner: true});
+  const manualShared = evaluate({kv_cache_memory_gb: 20, shared_kv_backing: true});
+  eq(auto.runtime_meta.step5_summary_bpt_per_rank, 23 * 32, "Step-5 FP8 summary = 23 × 32");
+  eq(auto.runtime_meta.sliding_window.kv_backing_mode, "per_layer_scaled", "自动非共享池按组缩放");
+  eq(shared.runtime_meta.sliding_window.kv_backing_mode, "shared_backing", "显式共享池");
+  eq(evaluate({use_v2_model_runner: true}).num_blocks, auto.num_blocks, "V2 仍默认非共享");
+  ok(auto.num_blocks < shared.num_blocks, "自动非共享池规划块数较少");
+  eq(manual.runtime_meta.sliding_window.kv_backing_mode, "per_layer_manual", "手工池跳过缩放");
+  eq(manual.num_blocks, Math.floor(20 * 2 ** 30 / manual.bytes_per_block), "手工池按指定预算取整");
+  eq(manual.num_blocks, manualShared.num_blocks, "手工两种布局规划块数相同");
+  ok(manual.runtime_meta.allocated_bytes > manualShared.runtime_meta.allocated_bytes, "物理分配反映多组开销");
+  eq(manual.runtime_meta.feasibility.physical_fit, false, "物理超额标记不可行");
 }
 
 // 6. LinearHybrid launchBlockSize & mambaCacheMode="all" & BailingV2_5 ssm_only

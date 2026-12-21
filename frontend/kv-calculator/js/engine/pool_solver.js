@@ -35,10 +35,10 @@
 
   /** kv_cache_manager.py:526-529: num_tokens_need_slot = (ctx - 1) + (1 + spec) + spec = ctx + 2*spec。
    *  Sync 与 Async 仅在 num_in_flight_tokens（回收边界）有别，need_slot 公式完全一致。 */
-  function needSlotTokens(ctx, specTokens) {
+  function needSlotTokens(ctx, specTokens, maxLen) {
     const c = Math.max(0, Math.trunc(ctx || 0));
     const s = Math.max(0, Math.trunc(specTokens || 0));
-    return c > 0 ? (c + 2 * s) : 0;
+    return c > 0 ? Math.min(c + 2 * s, maxLen > 0 ? maxLen : Infinity) : 0;
   }
 
   /** kv_cache_manager.py:540-544: 回收边界 = (ctx - 1) - num_in_flight_tokens。
@@ -51,10 +51,10 @@
   }
 
   /** 单组 SWA（含 V4 压缩状态组）在逻辑上下文长度 ctx 时的精确持有块数。 */
-  function swaGroupHeld(ctx, blockSize, window, specTokens, asyncOn) {
+  function swaGroupHeld(ctx, blockSize, window, specTokens, asyncOn, maxLen) {
     const bs = Math.max(1, Math.trunc(blockSize || 1));
     const win = Math.max(1, Math.trunc(window || 1));
-    const needSlot = needSlotTokens(ctx, specTokens);
+    const needSlot = needSlotTokens(ctx, specTokens, maxLen);
     const alloc = needSlot > 0 ? cdiv(needSlot, bs) : 0;
     const processed = processedTokens(ctx, specTokens, asyncOn);
     const skippedTokens = Math.max(0, processed - win + 1);
@@ -125,10 +125,10 @@
   }
 
   /** 计算给定逻辑上下文长度 ctx 下全部组的私有持有块数与共享前缀块数。 */
-  function evalGroupsHeldAt(groups, ctx, specTokens, asyncOn, sharedPrefixLen) {
+  function evalGroupsHeldAt(groups, ctx, specTokens, asyncOn, sharedPrefixLen, maxLen) {
     const c = Math.max(0, Math.trunc(ctx || 0));
     const shLen = Math.max(0, Math.trunc(sharedPrefixLen || 0));
-    const needSlot = needSlotTokens(c, specTokens);
+    const needSlot = needSlotTokens(c, specTokens, maxLen);
     let total = 0;
     let shared = 0;
     for (const g of groups) {
@@ -140,7 +140,7 @@
         shared += cnt * sh;
         total += cnt * Math.max(0, alloc - sh);
       } else if (g.kind === "swa") {
-        const h = c > 0 ? swaGroupHeld(c, g.blockSize, g.window, specTokens, asyncOn).held : 0;
+        const h = c > 0 ? swaGroupHeld(c, g.blockSize, g.window, specTokens, asyncOn, maxLen).held : 0;
         total += cnt * h;
       } else if (g.kind === "circular_state" || g.kind === "fixed_overhead") {
         total += cnt * Math.max(0, Math.trunc(g.blocks || 0));
@@ -150,13 +150,15 @@
   }
 
   /** 精确求解解码生命周期 [L_start, L_end] 的起始持有、终态持有与周期锯齿最大峰值（O(lcm) 精确解，无近似）。 */
-  function evalDecodeLifetimeStats(groups, inputLen, outputLen, specTokens, asyncOn, sharedPrefixLen) {
+  function evalDecodeLifetimeStats(groups, inputLen, outputLen, specTokens, asyncOn, sharedPrefixLen, maxLen) {
     const il = Math.max(0, Math.trunc(inputLen || 0));
     const ol = Math.max(0, Math.trunc(outputLen || 0));
     const startLen = Math.max(1, il);
+    // 达到分配上限后只能回收，不再产生更高峰值。周期搜索止于上限拐点。
     const endLen = Math.max(1, il + ol);
-    const startRes = evalGroupsHeldAt(groups, startLen, specTokens, asyncOn, sharedPrefixLen);
-    const endRes = evalGroupsHeldAt(groups, endLen, specTokens, asyncOn, sharedPrefixLen);
+    const peakEnd = maxLen > 0 ? Math.max(startLen, Math.min(endLen, maxLen - 2 * specTokens)) : endLen;
+    const startRes = evalGroupsHeldAt(groups, startLen, specTokens, asyncOn, sharedPrefixLen, maxLen);
+    const endRes = evalGroupsHeldAt(groups, endLen, specTokens, asyncOn, sharedPrefixLen, maxLen);
 
     let hasSwa = false;
     let period = 1;
@@ -188,19 +190,19 @@
     let peakLen = endLen;
     const scanRange = (lo, hi) => {
       for (let L = lo; L <= hi; L++) {
-        const h = evalGroupsHeldAt(groups, L, specTokens, asyncOn, sharedPrefixLen).total;
+        const h = evalGroupsHeldAt(groups, L, specTokens, asyncOn, sharedPrefixLen, maxLen).total;
         if (h > peak) {
           peak = h;
           peakLen = L;
         }
       }
     };
-    const span = endLen - startLen;
+    const span = peakEnd - startLen;
     if (span <= 2048) {
-      scanRange(startLen, endLen);
+      scanRange(startLen, peakEnd);
     } else {
-      const tailLo = Math.max(startLen, endLen - Math.max(period, 128) + 1);
-      scanRange(tailLo, endLen);
+      const tailLo = Math.max(startLen, peakEnd - Math.max(period, 128) + 1);
+      scanRange(tailLo, peakEnd);
       const warmupHi = Math.min(tailLo - 1, maxWin + 2 * Math.max(0, Math.trunc(specTokens || 0)) + period + 4);
       if (warmupHi >= startLen) {
         scanRange(startLen, warmupHi);
@@ -273,10 +275,10 @@
     }
 
     // Check ②: 首 Chunk 分配 (mnbts - draftSlots) + spec
-    const privPrompt = Math.max(1, fullPrompt - cachedTokens);
+    const privPrompt = Math.max(0, fullPrompt - cachedTokens);
     const idleBudget = mnbts > 0 ? Math.max(1, mnbts - draftSlots) : privPrompt;
     const chunk1Main = Math.min(privPrompt, idleBudget);
-    const chunk1Need = mml > 0 ? Math.min(mml, chunk1Main + spec) : (chunk1Main + spec);
+    const chunk1Need = mml > 0 ? Math.min(Math.max(0, mml - cachedTokens), chunk1Main + spec) : chunk1Main + spec;
     let check2 = admOverheadDelta;
     for (const g of groups) {
       const cnt = Math.max(1, Math.trunc(g.count || 1));
@@ -393,14 +395,15 @@
     const U = Math.max(0, Math.trunc(usableBlocks || 0));
     const R = Math.max(0, Math.trunc(admReq || 0));
     const S = Math.max(0, Math.trunc(shared || 0));
-    const mns = Math.max(0, Math.trunc(mnsPerRank || 0));
+    // 零私有开销用 null 表示没有有限的显存上限。
     const hPeak = Math.max(0, Math.trunc(lifetimeStats.peak_held || 0));
     const hEnd = Math.max(0, Math.trunc(lifetimeStats.end_held || 0));
     const hStart = Math.max(0, Math.trunc(lifetimeStats.start_held || 0));
 
     function calcRaw(h, lifetimeCapH) {
       if (h <= 0) {
-        return (U >= R + S) ? mns : 0;
+        if (U < R + S) return 0;
+        return lifetimeCapH > 0 ? (U - S) / lifetimeCapH : null;
       }
       if (U < R + S || U < h + S) return 0;
       const byAdm = 1 + (U - R - S) / h;
@@ -414,14 +417,14 @@
     // Wave-1 准入波峰：准入阶段已入场请求占 hStart，但全生命周期仍不能超过锯齿峰 ⌊(U-S)/hPeak⌋
     const rawWave1 = calcRaw(hStart, hPeak);
 
-    const capMns = (raw) => Math.max(0, mns > 0 ? Math.min(mns, Math.floor(raw)) : Math.floor(raw));
+    const integer = (raw) => raw === null ? null : Math.max(0, Math.floor(raw));
     return {
-      raw_sawtooth_safe: roundN(rawSafe, 4),
-      eff_sawtooth_safe: capMns(rawSafe),
-      raw_steady_end: roundN(rawSteady, 4),
-      eff_steady_end: capMns(rawSteady),
-      raw_admission_wave1: roundN(rawWave1, 4),
-      eff_admission_wave1: capMns(rawWave1),
+      raw_sawtooth_safe: rawSafe,
+      eff_sawtooth_safe: integer(rawSafe),
+      raw_steady_end: rawSteady,
+      eff_steady_end: integer(rawSteady),
+      raw_admission_wave1: rawWave1,
+      eff_admission_wave1: integer(rawWave1),
       peak_held: hPeak,
       end_held: hEnd,
       start_held: hStart,
@@ -465,7 +468,7 @@
         }
       }
       if (check1 > U) return false;
-      const held = evalGroupsHeldAt(groups, L, spec, asyncOn, 0).total;
+      const held = evalDecodeLifetimeStats(groups, 1, L - 1, spec, asyncOn, 0, mml).peak_held;
       return held <= U;
     }
 
@@ -491,7 +494,7 @@
       else if (g.kind === "swa") check1AtLo += cnt * swaAdmissionBlocks(lo, g.blockSize, g.window, inFlightCap, mml);
       else if (g.kind === "circular_state" || g.kind === "fixed_overhead") check1AtLo += cnt * Math.max(0, Math.trunc(g.blocks || 0));
     }
-    const heldAtLo = evalGroupsHeldAt(groups, lo, spec, asyncOn, 0).total;
+    const heldAtLo = evalDecodeLifetimeStats(groups, 1, lo - 1, spec, asyncOn, 0, mml).peak_held;
 
     return {
       max_tokens: lo,
@@ -655,18 +658,15 @@
     });
     const pAtMax = pMax > 0 ? pMetrics(pMax) : { adm: U + 1, held: U + 1 };
 
-    // D 节点: 满足 D_adm(L) <= U 且 decode held(L) <= U (无 SWA 准入峰挤压)
-    function dMetrics(L) {
-      const extL = (needTruncate && L > 1) ? (L - 1) : L;
-      const adm = evalDecodeRemoteAdmBlocks(groups, L, extL, 0).total;
-      const held = evalGroupsHeldAt(groups, L, spec, asyncOn, 0).total;
-      return { adm, held };
-    }
-    const dMax = binarySearchMaxSeq(upperBound, (L) => {
-      const m = dMetrics(L);
-      return m.adm <= U && m.held <= U;
-    });
-    const dAtMax = dMax > 0 ? dMetrics(dMax) : { adm: U + 1, held: U + 1 };
+    // D 从当前 prompt 接收一次远端 KV。二分的是到 L 为止的峰值，终态占用有锯齿，不能直接二分。
+    const start = Math.max(1, Math.trunc(o.inputLen || 1));
+    const ext = needTruncate && start > 1 ? start - 1 : start;
+    const adm = evalDecodeRemoteAdmBlocks(groups, start, ext, 0).total;
+    const peakAt = (L) => evalDecodeLifetimeStats(groups, start, L - start, spec, asyncOn, 0, mml).peak_held;
+    const canStart = start <= upperBound && adm <= U && peakAt(start) <= U;
+    const dMax = canStart ? start - 1 + binarySearchMaxSeq(upperBound - start + 1,
+      (span) => peakAt(start + span - 1) <= U) : 0;
+    const dAtMax = { adm, held: peakAt(dMax || start) };
 
     return {
       prefill: {
@@ -685,7 +685,7 @@
   }
 
   /** 采样 D 节点生成全过程（L_in → L_in + L_out）单请求 KV 块占用曲线（用于图表展示锯齿/阶梯趋势）。 */
-  function sampleDecodeLifetimeCurve(groups, prompt, output, spec, asyncOn, peakCtx) {
+  function sampleDecodeLifetimeCurve(groups, prompt, output, spec, asyncOn, peakCtx, maxLen) {
     if (!groups || !groups.length) return [];
     const p = Math.max(0, Math.trunc(prompt || 0));
     const o = Math.max(0, Math.trunc(output || 0));
@@ -715,7 +715,7 @@
     const sorted = Array.from(pts).sort((a, b) => a - b);
     return sorted.map((ctx) => ({
       ctx,
-      held: evalGroupsHeldAt(groups, ctx, spec, asyncOn, 0).total,
+      held: evalGroupsHeldAt(groups, ctx, spec, asyncOn, 0, maxLen).total,
       is_peak: ctx === pk,
     }));
   }
@@ -751,7 +751,7 @@
     const dAdm = dAdmInfo.total;
     const fullCtx = prompt + output;
     const life = (groups && groups.length && fullCtx > 0)
-      ? evalDecodeLifetimeStats(groups, prompt, output, spec, asyncOn, 0)
+      ? evalDecodeLifetimeStats(groups, prompt, output, spec, asyncOn, 0, mml)
       : { start_held: 0, end_held: 0, peak_held: 0, peak_context_len: fullCtx, sawtooth_delta: 0 };
     const dPeak = life.peak_held;
     let dKvRank = 0;
@@ -771,17 +771,17 @@
     const prompt = Math.max(0, Math.trunc(o.inputLen || 0));
     const mml = Math.max(0, Math.trunc(o.maxModelLen || 0));
     const buckets = [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576];
-    const cap = mml > 0 ? mml : 1048576;
+    const cap = mml > 0 ? Math.max(0, mml - (o.outputLen || 0)) : 1048576;
     const cands = new Set();
     for (const b of buckets) {
       if (b <= cap) cands.add(b);
     }
-    if (prompt > 0) cands.add(prompt);
+    if (prompt > 0 && prompt <= cap) cands.add(prompt);
     if (!cands.size && cap > 0) cands.add(cap);
     let sorted = Array.from(cands).sort((a, b) => a - b);
     if (sorted.length > 9) {
       const picked = new Set([sorted[0], sorted[sorted.length - 1]]);
-      if (prompt > 0) picked.add(prompt);
+      if (cands.has(prompt)) picked.add(prompt);
       for (let i = 1; i < 8; i++) {
         picked.add(sorted[Math.round(((sorted.length - 1) * i) / 8)]);
       }
@@ -837,7 +837,7 @@
     const tokenBudgetCapPerRank = mnbts > 0 ? Math.floor(mnbts / decodeStepTokenCost) : 0;
 
     const singleMaxPD = solveMaxSingleSeqLenPD(groups || [], U, o);
-    const lifetimeCurve = sampleDecodeLifetimeCurve(groups || [], prompt, output, spec, asyncOn, life.peak_context_len);
+    const lifetimeCurve = sampleDecodeLifetimeCurve(groups || [], prompt, output, spec, asyncOn, life.peak_context_len, o.maxModelLen);
     const lengthSweep = samplePDLengthSweep(groups || [], U, o);
 
     return {

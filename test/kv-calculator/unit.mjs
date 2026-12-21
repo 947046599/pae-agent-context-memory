@@ -223,6 +223,7 @@ eq(kr.indexBytes, 2 * (512 + 1024) * 68, "V4.1 A5 packed: 仅 owns_k=kv_source_l
 // Hybrid block size + GLM-DSA effBpt + layerSplit 回归验证
 load("js/engine/layout.js");
 load("js/engine/layout_glm.js");
+load("js/engine/layout_glm5_next.js");
 load("js/engine/profile.js");
 {
   const q27 = {
