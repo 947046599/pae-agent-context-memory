@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { normalizeCardArgs } from './card_arg.js';
 import {
   loadConversations, saveConversations, migrateLegacySession, newConversation, titleFromHistory, relativeTime,
+  removeConversation,
 } from './conversation_store.js';
 
 // SDK 默认把运行轨迹（含工具返回的算子名与耗时）上报到 OpenAI tracing，与「数据不出浏览器」冲突。
@@ -1406,12 +1407,16 @@ function ensureChatInputStyle() {
     '#chatMount .pae-hist-search:focus{border-color:var(--acc);}',
     '#chatMount .pae-hist-list{flex:1;min-height:0;overflow:auto;padding:0 8px 12px;}',
     '#chatMount .pae-hist-item{display:flex;width:100%;align-items:center;justify-content:space-between;gap:10px;',
-    '  padding:10px;border:0;border-bottom:1px solid var(--bd);background:transparent;text-align:left;cursor:pointer;border-radius:8px;}',
+    '  padding:10px;border-bottom:1px solid var(--bd);background:transparent;text-align:left;cursor:pointer;border-radius:8px;}',
     '#chatMount .pae-hist-item:hover,#chatMount .pae-hist-item.active{background:var(--bg2);}',
-    '#chatMount .pae-hist-main{min-width:0;display:flex;flex-direction:column;gap:2px;}',
+    '#chatMount .pae-hist-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;}',
     '#chatMount .pae-hist-title{font-size:13px;font-weight:600;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
     '#chatMount .pae-hist-sub{font-size:11.5px;color:var(--fg3);}',
     '#chatMount .pae-hist-time{flex:none;font-size:11.5px;color:var(--fg3);white-space:nowrap;}',
+    '#chatMount .pae-hist-del{flex:none;width:26px;height:26px;padding:0;display:inline-flex;align-items:center;justify-content:center;',
+    '  border-radius:7px;border:0;background:transparent;color:var(--fg3);cursor:pointer;}',
+    '#chatMount .pae-hist-del:hover{background:rgba(220,38,38,.1);color:#dc2626;}',
+    '#chatMount .pae-hist-del svg{width:15px;height:15px;display:block;}',
     '#chatMount .pae-hist-empty{padding:18px 10px;font-size:12.5px;color:var(--fg3);text-align:center;}',
   ].join('\n');
   document.head.appendChild(st);
@@ -1518,20 +1523,44 @@ function mount() {
     }
     const now = Date.now();
     for (const c of shown) {
-      const item = el('button', 'pae-hist-item' + (c.id === activeConvId ? ' active' : ''));
-      item.type = 'button';
+      const item = el('div', 'pae-hist-item' + (c.id === activeConvId ? ' active' : ''));
       item.title = c.title || '新对话';
       const main = el('span', 'pae-hist-main');
       main.appendChild(el('span', 'pae-hist-title', c.title || '新对话'));
       main.appendChild(el('span', 'pae-hist-sub', (c.history || []).length + ' 条消息 · ' + String(c.id).slice(0, 8)));
       item.appendChild(main);
       item.appendChild(el('span', 'pae-hist-time', relativeTime(c.updatedAt, now)));
+      const delBtn = el('button', 'pae-hist-del');
+      delBtn.type = 'button';
+      delBtn.title = '删除对话';
+      delBtn.setAttribute('aria-label', '删除对话');
+      delBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 11v6M14 11v6"/></svg>';
+      delBtn.onclick = (e) => { if (e && e.stopPropagation) e.stopPropagation(); deleteConversation(c.id); };
+      item.appendChild(delBtn);
       item.onclick = () => {
         showHistory(false);
         switchConversation(c.id);
       };
       histList.appendChild(item);
     }
+  }
+
+  function deleteConversation(id) {
+    if (busy) return;
+    const target = conversations.find((c) => c.id === id);
+    if (!target) return;
+    if (!window.confirm('删除对话「' + (target.title || '新对话') + '」？删除后不可恢复。')) return;
+    const deletingActive = id === activeConvId;
+    conversations = removeConversation({ activeId: activeConvId, conversations }, id).conversations;
+    if (!conversations.length) conversations.push(newConversation());
+    if (deletingActive) {
+      const recent = conversations.slice().sort((a, b) => b.updatedAt - a.updatedAt)[0];
+      openConversation(recent);
+      log.innerHTML = '';
+      renderHistory();
+    }
+    saveConversations(agentStore(), chatHistorySid, { activeId: activeConvId, conversations });
+    renderHistoryList();
   }
 
   function showHistory(open) {

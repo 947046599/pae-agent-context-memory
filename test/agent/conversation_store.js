@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   CONVERSATION_VERSION, MAX_CONVERSATIONS, conversationsKey, newConversation,
   titleFromHistory, loadConversations, saveConversations, migrateLegacySession, relativeTime,
+  removeConversation, clearConversations,
 } from '../../frontend/agent/src/conversation_store.js';
 import { sessionKey, SESSION_VERSION } from '../../frontend/agent/src/session_store.js';
 
@@ -125,5 +126,40 @@ assert.equal(saveConversations(quota, sidA, { activeId: 'c1', conversations: [co
 const broken = { getItem: () => { throw new Error('disabled'); }, setItem: () => {}, removeItem: () => {} };
 assert.equal(loadConversations(broken, sidA), null, '读取抛错返回 null');
 assert.equal(saveConversations(null, sidA, { activeId: 'c1', conversations: [conv1] }), false, '无存储返回 false');
+
+// 删除单条对话
+{
+  const a = { ...newConversation(1000), id: 'a', updatedAt: 1000 };
+  const b = { ...newConversation(1000), id: 'b', updatedAt: 3000 };
+  const c = { ...newConversation(1000), id: 'c', updatedAt: 2000 };
+
+  const r1 = removeConversation({ activeId: 'a', conversations: [a, b, c] }, 'c');
+  assert.deepEqual(r1.conversations.map((x) => x.id), ['a', 'b'], '删除非当前会话只移除目标');
+  assert.equal(r1.activeId, 'a', '删除非当前会话不改 activeId');
+
+  const r2 = removeConversation({ activeId: 'b', conversations: [a, b, c] }, 'b');
+  assert.equal(r2.activeId, 'c', '删除当前会话后回退到最近更新的一条');
+  assert.ok(!r2.conversations.some((x) => x.id === 'b'));
+
+  const r3 = removeConversation({ activeId: 'a', conversations: [a] }, 'a');
+  assert.equal(r3.conversations.length, 0, '删除最后一条后列表为空');
+  assert.equal(r3.activeId, '', '没有会话时 activeId 为空');
+
+  const r4 = removeConversation({ activeId: 'a', conversations: [a, b] }, 'not-exist');
+  assert.equal(r4.conversations.length, 2, '删不存在的 id 不改列表');
+  assert.equal(r4.activeId, 'a');
+  assert.deepEqual(removeConversation(null, 'x'), { activeId: '', conversations: [] }, '空入参安全');
+}
+
+// 清空本会话全部对话
+{
+  const s = fakeStorage();
+  saveConversations(s, sidA, { activeId: 'c1', conversations: [conv1, conv2] });
+  assert.equal(clearConversations(s, sidA), true);
+  assert.equal(loadConversations(s, sidA), null, '清空后读不到');
+  const noRemove = { getItem: () => null, setItem: () => {}, removeItem: () => { throw new Error('denied'); } };
+  assert.equal(clearConversations(noRemove, sidA), false, '清空抛错返回 false');
+  assert.equal(clearConversations(null, sidA), false, '无存储返回 false');
+}
 
 console.log('test/agent/conversation_store.js 通过');

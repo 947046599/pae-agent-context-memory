@@ -109,6 +109,27 @@ export function saveConversations(storage, sid, state) {
   }
 }
 
+export function removeConversation(state, id) {
+  const list = state && Array.isArray(state.conversations) ? state.conversations : [];
+  const conversations = list.filter((c) => c && c.id !== id);
+  let activeId = state && state.activeId ? state.activeId : '';
+  if (!conversations.some((c) => c.id === activeId)) {
+    const recent = conversations.slice().sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    activeId = recent ? recent.id : '';
+  }
+  return { activeId, conversations };
+}
+
+export function clearConversations(storage, sid) {
+  if (!storage) return false;
+  try {
+    storage.removeItem(conversationsKey(sid));
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 /** 旧版每个 sid 只存一条会话，这里把它包装成第一条对话并删除旧 key，避免重复迁移。 */
 export function migrateLegacySession(storage, sid) {
   const legacy = loadSession(storage, sid);
