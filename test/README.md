@@ -11,6 +11,7 @@ test/
   verify_web_fetch_url.py       web_fetch URL 校验（SSRF / allowlist，无网络）
   agent/
     card_arg.js                 助手工具参数归一（模型把可选卡参数写成 "null" 字符串）
+    session_store.js            助手会话按 sid 存取 sessionStorage（刷新可恢复、会话隔离、坏数据兜底）
   query/
     core.js                     查询总线 register / get / list（含 profiling.js 不得覆盖总线）
     group.js                    数据组 CRUD、切组隔离、旧挂载迁移
@@ -43,6 +44,7 @@ node test/query/core.js
 node test/query/group.js
 node test/query/servicelog_map.js
 node test/agent/card_arg.js
+node test/agent/session_store.js
 node test/workload-analysis/test.js
 node test/workload-analysis/fixture_rank.js
 node test/kv-calculator/unit.mjs

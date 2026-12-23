@@ -10,6 +10,7 @@ node test/query/core.js
 node test/query/group.js
 node test/query/servicelog_map.js
 node test/agent/card_arg.js
+node test/agent/session_store.js
 node test/workload-analysis/test.js
 node test/workload-analysis/fixture_rank.js
 node test/kv-calculator/unit.mjs

@@ -2,6 +2,7 @@ import { Agent, OpenAIChatCompletionsModel, run, setTracingDisabled, tool } from
 import OpenAI from 'openai';
 import { z } from 'zod';
 import { normalizeCardArgs } from './card_arg.js';
+import { clearSession, loadSession, saveSession } from './session_store.js';
 
 // SDK 默认把运行轨迹（含工具返回的算子名与耗时）上报到 OpenAI tracing，与「数据不出浏览器」冲突。
 setTracingDisabled(true);
@@ -124,14 +125,42 @@ function contextCaps() {
   };
 }
 
+function agentStore() {
+  try {
+    return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function resetSessionState() {
+  chatHistory = [];
+  fetchScratch = [];
+  fetchScratchSeq = 0;
+  for (const id of Object.keys(activeSkills)) delete activeSkills[id];
+}
+
+function persistSession() {
+  if (!chatHistorySid) return;
+  saveSession(agentStore(), chatHistorySid, {
+    history: chatHistory,
+    skills: Object.keys(activeSkills),
+    fetch: fetchScratch,
+  });
+}
+
+/** 会话 = 平台 sid（同一标签页刷新不变，新标签页即新会话）。切换时按 sid 从 sessionStorage 恢复，而不是清空。 */
 function syncSessionSid() {
   const s = sid();
-  if (s !== chatHistorySid) {
-    chatHistory = [];
-    fetchScratch = [];
-    fetchScratchSeq = 0;
-    chatHistorySid = s;
-  }
+  if (s === chatHistorySid) return;
+  chatHistorySid = s;
+  resetSessionState();
+  const saved = loadSession(agentStore(), s);
+  if (!saved) return;
+  chatHistory = saved.history;
+  fetchScratch = saved.fetch;
+  fetchScratchSeq = fetchScratch.reduce((max, e) => Math.max(max, e.id), 0);
+  for (const id of saved.skills) restoreSkill(id);
 }
 
 function chatHistoryChars(msgs) {
@@ -166,6 +195,7 @@ function appendChatTurn(userText, assistantText) {
   chatHistory.push({ role: 'user', content: String(userText || '') });
   chatHistory.push({ role: 'assistant', content: String(assistantText || '') });
   chatHistory = trimChatHistory(chatHistory, 0);
+  persistSession();
 }
 
 function storeFetchScratch(data) {
@@ -180,6 +210,7 @@ function storeFetchScratch(data) {
   };
   fetchScratch.push(entry);
   while (fetchScratch.length > FETCH_SCRATCH_MAX_ITEMS) fetchScratch.shift();
+  persistSession();
   return entry;
 }
 
@@ -507,6 +538,15 @@ function findSkill(id) {
   return catalog.find((c) => c.id === id) || null;
 }
 
+async function fetchSkillBody(id) {
+  try {
+    const r = await fetch(paeUrl('/skills/' + encodeURIComponent(id) + '/SKILL.md'));
+    const text = await r.text();
+    if (r.ok && text) return text;
+  } catch (e) { /* 走 catalog 兜底 */ }
+  return '';
+}
+
 async function activateSkill(skillId) {
   const id = String(skillId || '').trim();
   if (!id) return JSON.stringify({ error: '缺少 id' });
@@ -517,18 +557,35 @@ async function activateSkill(skillId) {
     skill.id = id;
     if (body) skill.body = body;
     activeSkills[id] = skill;
+    persistSession();
     return JSON.stringify({
       ok: true, id, name: skill.name || id, handler: skill.handler,
       tools: skill.tools || [], status: skill.status,
       body: String(skill.body || '').slice(0, SKILL_BODY_CAP),
     });
   }
-  try {
-    const r = await fetch(paeUrl('/skills/' + encodeURIComponent(id) + '/SKILL.md'));
-    const text = await r.text();
-    if (r.ok && text) return finishLocal(text);
-  } catch (e) { /* fall through */ }
+  const body = await fetchSkillBody(id);
+  if (body) return finishLocal(body);
   return finishLocal();
+}
+
+function refillSkillTools() {
+  for (const id of Object.keys(activeSkills)) {
+    const found = findSkill(id);
+    if (found) activeSkills[id] = { ...activeSkills[id], ...found, id };
+  }
+}
+
+/** 刷新后按已保存的 skill id 重新拉正文；catalog 尚未加载时沿用已有条目，加载后再补齐 tools。 */
+async function restoreSkill(skillId) {
+  const id = String(skillId || '').trim();
+  const body = await fetchSkillBody(id);
+  const found = findSkill(id);
+  if (!found && !body) return;
+  const skill = { ...(activeSkills[id] || {}), ...(found || {}) };
+  skill.id = id;
+  if (body) skill.body = body;
+  activeSkills[id] = skill;
 }
 
 function detectSkill(args) {
@@ -1287,6 +1344,11 @@ function ensureChatInputStyle() {
     '#chatMount .pae-chat-form textarea::-webkit-input-placeholder {',
     '  color:var(--placeholder)!important;opacity:1!important;-webkit-text-fill-color:var(--placeholder)!important;',
     '}',
+    '#chatMount .pae-chat-form .pae-chat-reset{',
+    '  flex:none;align-self:stretch;min-height:52px;padding:0 12px;border-radius:14px;font-size:13px;',
+    '  background:transparent;border:1px solid var(--bd);color:var(--input-fg);cursor:pointer;',
+    '}',
+    '#chatMount .pae-chat-form .pae-chat-reset:hover{border-color:var(--acc);color:var(--acc);}',
   ].join('\n');
   document.head.appendChild(st);
 }
@@ -1306,10 +1368,14 @@ function mount() {
   const box = document.createElement('textarea');
   box.placeholder = '例如：当前 chunk 最耗时的 10 个算子？';
   box.disabled = true;
+  const reset = el('button', 'pae-chat-reset', '新对话');
+  reset.type = 'button';
+  reset.title = '清空当前会话的对话历史';
   const send = el('button', 'primary', '发送');
   send.type = 'button';
   send.disabled = true;
   form.appendChild(box);
+  form.appendChild(reset);
   form.appendChild(send);
   wrap.appendChild(hint);
   wrap.appendChild(log);
@@ -1332,6 +1398,23 @@ function mount() {
     log.appendChild(m);
     log.scrollTop = log.scrollHeight;
     return m;
+  }
+
+  function renderHistory() {
+    const md = window.PA && window.PA.md;
+    for (const m of chatHistory) {
+      const node = add(m.role === 'user' ? 'user' : 'md', m.content);
+      if (m.role !== 'user' && md && md.render) node.innerHTML = md.render(m.content);
+    }
+  }
+
+  function resetChat() {
+    if (busy) return;
+    if (chatHistory.length && !window.confirm('清空当前会话的对话历史？此操作不可恢复。')) return;
+    clearSession(agentStore(), chatHistorySid);
+    resetSessionState();
+    log.innerHTML = '';
+    add('tool', '已开始新对话。');
   }
 
   function syncInput() {
@@ -1452,6 +1535,7 @@ function mount() {
   }
 
   send.onclick = () => { ask(); };
+  reset.onclick = () => { resetChat(); };
   box.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -1475,8 +1559,10 @@ function mount() {
       syncInput();
     },
   };
+  syncSessionSid();
+  renderHistory();
   checkCfg();
-  loadCatalog();
+  loadCatalog().then(refillSkillTools);
 }
 
 function start() {
