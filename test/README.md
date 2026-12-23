@@ -9,6 +9,8 @@ test/
   verify_frontend.py            Gradio 壳与静态挂载（/ /workload-analysis /kv-calculator /host-analysis /agent /query /skills）
   verify_static_cache.py        JS/CSS 内容 hash（?h=）与 immutable 缓存头
   verify_web_fetch_url.py       web_fetch URL 校验（SSRF / allowlist，无网络）
+  agent/
+    card_arg.js                 助手工具参数归一（模型把可选卡参数写成 "null" 字符串）
   query/
     core.js                     查询总线 register / get / list（含 profiling.js 不得覆盖总线）
     group.js                    数据组 CRUD、切组隔离、旧挂载迁移
@@ -40,6 +42,7 @@ test/
 node test/query/core.js
 node test/query/group.js
 node test/query/servicelog_map.js
+node test/agent/card_arg.js
 node test/workload-analysis/test.js
 node test/workload-analysis/fixture_rank.js
 node test/kv-calculator/unit.mjs

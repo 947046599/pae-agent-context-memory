@@ -1,6 +1,7 @@
 import { Agent, OpenAIChatCompletionsModel, run, setTracingDisabled, tool } from '@openai/agents';
 import OpenAI from 'openai';
 import { z } from 'zod';
+import { normalizeCardArgs } from './card_arg.js';
 
 // SDK 默认把运行轨迹（含工具返回的算子名与耗时）上报到 OpenAI tracing，与「数据不出浏览器」冲突。
 setTracingDisabled(true);
@@ -395,7 +396,7 @@ function j(fn, args) {
   const api = queryApi();
   if (!api) return JSON.stringify({ error: '当前数据组未挂载 Profiling' });
   try {
-    return JSON.stringify(fn.call(api, args || {}));
+    return JSON.stringify(fn.call(api, normalizeCardArgs(args)));
   } catch (err) {
     return JSON.stringify({ error: String(err && err.message ? err.message : err) });
   }
@@ -613,8 +614,9 @@ function systemWithSnap(snap) {
     + formatFetchScratchBlock(caps.fetch);
 }
 
-async function ensureQueryCards(api, args) {
-  if (!api || typeof api.ensureRank !== 'function' || !args) return;
+async function ensureQueryCards(api, rawArgs) {
+  if (!api || typeof api.ensureRank !== 'function' || !rawArgs) return;
+  const args = normalizeCardArgs(rawArgs);
   const specs = [];
   if (args.card) specs.push(args.card);
   if (args.a) specs.push(args.a);
@@ -727,7 +729,8 @@ function makeTools() {
         cards: z.array(z.string()).max(8).optional().nullable(),
         topN: z.number().int().min(1).max(20).optional().nullable(),
       }),
-      execute: async (args) => {
+      execute: async (rawArgs) => {
+        const args = normalizeCardArgs(rawArgs);
         const api = q();
         const specs = [];
         if (args.a) specs.push(args.a);
