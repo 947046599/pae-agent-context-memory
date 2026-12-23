@@ -11,6 +11,7 @@ import {
 } from './conversation_summary.js';
 import { contextCaps, SUMMARY_TRIGGER_RATIO } from './context_budget.js';
 import { createTurnGuard } from './tool_result_guard.js';
+import { snapshotPromptJson } from './snapshot_view.js';
 
 // SDK 默认把运行轨迹（含工具返回的算子名与耗时）上报到 OpenAI tracing，与「数据不出浏览器」冲突。
 setTracingDisabled(true);
@@ -595,17 +596,58 @@ function buildSnapshot() {
       for (let k = 1; k <= lim; k++) snap.chunkModules.push(slimMod(api.get_module_breakdown({ chunkK: k })));
       if (nChunk > lim) snap.chunkModulesOmitted = nChunk - lim;
     }
-    let s = JSON.stringify(snap);
-    const snapCap = contextCaps().snap;
-    while (s.length > snapCap && snap.hotOps && snap.hotOps.ops && snap.hotOps.ops.length > 3) {
-      snap.hotOps.ops.pop();
-      snap.hotOps.truncated = true;
-      s = JSON.stringify(snap);
-    }
-    if (s.length > snapCap) {
-      snap.snapshotTruncated = true;
-    }
   }
+  return snap;
+}
+
+const SNAPSHOT_TTL_MS = 5 * 60 * 1000;
+let snapshotCache = { key: '', snap: null, at: 0 };
+
+/** 便宜的指纹：数据组信息 + 概要里的模型/卡/选中范围/已加载卡。数据变了指纹才变。 */
+function snapshotSignature() {
+  const meta = groupSnap();
+  let ovSig = null;
+  const api = queryApi();
+  try {
+    if (meta.group_id && api && meta.members && meta.members.profiling) {
+      const o = api.get_overview({});
+      if (o && !o.error) {
+        ovSig = {
+          name: o.name || null,
+          model: o.model || null,
+          layers: o.layers || 0,
+          stages: o.stages || 0,
+          chunks: o.chunks || 0,
+          defaultCard: o.defaultCard ? o.defaultCard.key : null,
+          currentScope: o.currentScope || '',
+          selection: o.selection || null,
+          cards: (o.cards || []).map((c) => c.key + ':' + (c.loaded ? 1 : 0) + ':' + (c.commOnly ? 1 : 0)).join(','),
+          ranges: Array.isArray(o.ranges) ? o.ranges.length : 0,
+          phases: o.phases ? [o.phases.nPrefill, o.phases.nDecode] : null,
+        };
+      } else {
+        ovSig = o && o.error ? String(o.error) : null;
+      }
+    }
+  } catch (e) {
+    ovSig = null;
+  }
+  return JSON.stringify({
+    group_id: meta.group_id || null,
+    members: meta.members || null,
+    precision: meta.precision || null,
+    ov: ovSig,
+  });
+}
+
+function buildSnapshotCached() {
+  const key = snapshotSignature();
+  const now = Date.now();
+  if (snapshotCache.snap && snapshotCache.key === key && now - snapshotCache.at < SNAPSHOT_TTL_MS) {
+    return snapshotCache.snap;
+  }
+  const snap = buildSnapshot();
+  snapshotCache = { key, snap, at: now };
   return snap;
 }
 
@@ -745,10 +787,7 @@ function systemWithSnap(snap) {
     skillBudget -= chunk.length;
     if (skillBudget <= 0) break;
   }
-  let snapJson = JSON.stringify(snap);
-  if (snapJson.length > caps.snap) {
-    snapJson = snapJson.slice(0, Math.max(0, caps.snap - 20)) + '…[truncated]';
-  }
+  const snapJson = snapshotPromptJson(snap, caps.snap);
   return SYSTEM + extra
     + currentSummaryBlock()
     + '\n\n## 当前快照\n```json\n' + snapJson + '\n```'
@@ -887,7 +926,7 @@ function makeTools() {
           for (let i = 0; i < specs.length; i++) {
             try { await api.ensureRank(specs[i]); } catch (e) { /* 结果里带回错误 */ }
           }
-        }
+                }
         const payload = { topN: args.topN || 5 };
         if (args.a || args.b) {
           payload.a = args.a;
@@ -921,7 +960,7 @@ function makeTools() {
           for (let i = 0; i < specs.length; i++) {
             try { await api.ensureRank(specs[i]); } catch (e) { /* 结果里带回错误 */ }
           }
-        }
+                }
         if (!api || typeof api.compare_card_chunks !== 'function') {
           return JSON.stringify({ error: '当前数据组未挂载 Profiling' });
         }
@@ -956,7 +995,7 @@ function makeTools() {
           for (let i = 0; i < specs.length; i++) {
             try { await api.ensureRank(specs[i]); } catch (e) { /* 结果里带回错误 */ }
           }
-        }
+                }
         if (!api || typeof api.get_op_instances !== 'function') {
           return JSON.stringify({ error: '当前数据组未挂载 Profiling' });
         }
@@ -989,7 +1028,7 @@ function makeTools() {
           for (let i = 0; i < specs.length; i++) {
             try { await api.ensureRank(specs[i]); } catch (e) { /* 结果里带回错误 */ }
           }
-        }
+                }
         if (!api || typeof api.align_op !== 'function') {
           return JSON.stringify({ error: '当前数据组未挂载 Profiling' });
         }
@@ -1391,7 +1430,7 @@ function makeAgent() {
   });
   return new Agent({
     name: 'ProfilingAnalyst',
-    instructions: systemWithSnap(buildSnapshot()),
+    instructions: systemWithSnap(buildSnapshotCached()),
     model: new OpenAIChatCompletionsModel(client, 'profiling'),
     tools: makeTools(),
   });

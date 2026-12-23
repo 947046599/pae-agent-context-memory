@@ -99,7 +99,15 @@ export function compactToolResult(rawText, cap) {
   root._guard = meta();
   let text = JSON.stringify(root);
   if (text.length > limit) {
-    text = text.slice(0, Math.max(0, limit - 24)) + '\n…[结果过长，已截断]';
+    const full = text;
+    const preview = { truncated: true, originalChars: raw.length, note: '结果过大，仅保留开头片段；请缩小查询范围后再查。' };
+    let keep = Math.max(0, limit - 160);
+    text = JSON.stringify({ _guard: preview, preview: full.slice(0, keep) });
+    while (text.length > limit && keep > 0) {
+      keep = Math.floor(keep * 0.8);
+      text = JSON.stringify({ _guard: preview, preview: full.slice(0, keep) });
+    }
+    if (text.length > limit) text = JSON.stringify({ _guard: preview });
   }
   return { text, truncated: true, originalChars: raw.length, keptChars: text.length };
 }
