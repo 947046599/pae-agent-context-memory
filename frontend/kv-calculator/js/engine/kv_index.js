@@ -184,7 +184,7 @@
       //   packed (A5/fp8): SWA=544 B/tok, MLA=320 B/state, index=68 B/state, folded(candidate)=68 B/tok
       //   bf16 (非 packed): SWA=1024 B/tok, MLA=1024 B/state, index=130 B/state, folded=0
       if (isV41Cfg) {
-        const packed = kvB <= 1 && (!devFam || devFam === "A5");
+        const packed = devFam ? devFam === "A5" : kvB <= 1;
         const swaPerTok = packed ? (hd + Math.floor(hd / 32) * 2) : (hd * 2);
         const mlaPerState = packed ? (Math.floor(hd / 2) + Math.floor(hd / 16) * 2) : (hd * 2);
         const idxPerState = packed ? (Math.floor(ihd / 2) + Math.floor(ihd / 32)) : (ihd * 1 + 2);
@@ -379,12 +379,12 @@
       }
       const ihd = Math.trunc(num(sac.sparse_index_dim) || num(cfg.index_head_dim) || 128);
       const iheads = Math.trunc(num(cfg.index_num_key_heads) || 1);   // stored K heads
-      const kvBytes = sequences * tokens * layers * 2 * localKvHeads * hd * kvB;
+      const kvBytes = sequences * tokens * 2 * localKvHeads * hd * (sparseLayers * kvB + (layers - sparseLayers) * 2);
       const indexBytes = sequences * tokens * sparseLayers * iheads * ihd * idxB;
       const rows = [
         bytesRow("① KV Cache",
-          `sequences(${sequences}) × tokens(${fmtN(tokens)}) × num_hidden_layers(${layers}) × kv_copies(2)`
-          + ` × max(min_kv_heads_per_rank(1), kv_heads(${kvh}) ÷ TP(${tp}))(local_kv_heads(${localKvHeads})) × head_dim(${hd}) × kv_cache_bytes_per_element(${kvB} B)`,
+          `sequences(${sequences}) × tokens(${fmtN(tokens)}) × (sparse_layers(${sparseLayers}) × ${kvB} B + dense_layers(${layers - sparseLayers}) × 2 B) × kv_copies(2)`
+          + ` × max(min_kv_heads_per_rank(1), kv_heads(${kvh}) ÷ TP(${tp}))(local_kv_heads(${localKvHeads})) × head_dim(${hd})`,
           kvBytes),
         bytesRow("② Index Cache",
           `sequences(${sequences}) × tokens(${fmtN(tokens)}) × sparse_layers(${sparseLayers}) × index_k_heads(${iheads}) × index_head_dim(${ihd}) × index_cache_bytes_per_element(${idxB} B)`,
@@ -400,22 +400,27 @@
     const ropeDim = num(cfg.qk_rope_head_dim);
     if (kvRank && ropeDim) {
       // vllm-ascend 中 MLA latent 与 Indexer KV Cache 在 TP 间全量复制，不按 TP 切分
-      const mainPerTok = kvRank + ropeDim;
-      const kvBytes = sequences * tokens * layers * mainPerTok * kvB;
+      const ihd = num(cfg.index_head_dim);
+      const packed = Boolean(ihd && kvB === 1);
+      const dtype = o.indexerKvDtype || (Number(o.indexBytesPerElem) === 1 ? "fp8" : "auto");
+      const widths = ihd ? KVC.common.dsaWidths(kvRank, ropeDim, ihd, packed, dtype) : null;
+      const mainBytes = widths?.mainPerTok ?? (kvRank + ropeDim) * kvB;
+      const kvBytes = sequences * tokens * layers * mainBytes;
       const rows = [
-        textRow("① KV 每层每 token",
-          `(kv_lora_rank(${kvRank}) + qk_rope_head_dim(${ropeDim})) × kv_cache_bytes_per_element(${kvB} B)`,
-          `${fmtN(mainPerTok * kvB)} B`),
+        textRow("① KV 每层每 token", packed
+          ? `latent(${kvRank}) + RoPE(${ropeDim}) × 2 + scale(${kvRank / 128}) × 4`
+          : `(kv_lora_rank(${kvRank}) + qk_rope_head_dim(${ropeDim})) × ${kvB} B`,
+          `${fmtN(mainBytes)} B`),
         bytesRow("② KV Cache",
-          `sequences(${sequences}) × tokens(${fmtN(tokens)}) × num_hidden_layers(${layers}) × main_per_token_bytes(${fmtN(mainPerTok * kvB)} B)`,
+          `sequences(${sequences}) × tokens(${fmtN(tokens)}) × num_hidden_layers(${layers}) × main_per_token_bytes(${fmtN(mainBytes)} B)`,
           kvBytes),
       ];
       let indexBytes = 0;
-      const ihd = num(cfg.index_head_dim);
       if (ihd) {
         const plan = indexerFullLayers(cfg, layers);
         const iheads = Math.trunc(num(cfg.index_num_key_heads) || 1);
-        const idxScaleB = idxB === 1 ? Math.max(1, Math.floor(ihd / 128)) * 4 : 0;
+        const idxScaleB = widths.indexerScalePerTok;
+        const idxB = widths.indexerKPerTok / ihd;
         const idxPerTok = iheads * (ihd * idxB + idxScaleB);
         indexBytes = sequences * tokens * plan.count * idxPerTok;
         const shared = layers - plan.count;

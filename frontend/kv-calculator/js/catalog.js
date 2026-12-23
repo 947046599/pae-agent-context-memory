@@ -104,6 +104,12 @@
 
   // 目录精简 config 缺省的结构/MoE/Mamba 字段兜底（仅当真实 repoConfig 未提供该键时生效）
   const CATALOG_CONFIG_PATCHES = {
+    "Ling-2.5-1T": { layer_group_size: 8 },
+    "Ling-2.6-1T": { layer_group_size: 8 },
+    "Ling-3.0-flash": { layer_group_size: 6 },
+    "Ring-2.5-1T": { layer_group_size: 8 },
+    "Hy4-preview": { indexer_types: Array.from({ length: 78 }, (_, i) =>
+      i === 0 || i % 4 === 1 ? "full" : "shared") },
     "MiniMax-M3": {
       sparse_attention_config: {
         use_sparse_attention: true,

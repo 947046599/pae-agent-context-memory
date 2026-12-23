@@ -218,7 +218,7 @@
       const pAdm = zero ? 0 : (p ? p.admission_required_blocks : 0);
       const chk1 = zero ? 0 : (p ? p.check1_blocks : 0);
       const chk2 = zero ? 0 : (p ? p.check2_blocks : 0);
-      const mChunk = zero ? 0 : (p ? p.multi_chunk_peak_blocks : 0);
+      const mChunk = zero ? 0 : (p ? (p.multi_chunk_gate_blocks ?? p.multi_chunk_peak_blocks) : 0);
       const pHeld = zero ? 0 : (p ? p.resident_held_blocks : 0);
       const rd = (p && p.resident_detail) ? p.resident_detail : { full_blocks: 0, swa_blocks: 0, state_blocks: 0, overhead_blocks: 0 };
       const pFitRank = zero ? 0 : (p ? p.blocks_fit_per_rank : 0);
@@ -239,7 +239,7 @@
 
       rows.push(step(
         "P 节点准入峰值占用",
-        "取全序列准入（B_full）、首块分配（B_chunk1）与分块推进峰值（B_peak）中的最大值作为准入峰值。",
+        "取全序列准入（B_full）、首块分配（B_chunk1）与分块准入检查峰值（B_peak）中的最大值作为准入峰值。",
         [
           `B_{P,\\text{adm}} = \\max(B_{\\text{full}},\\, B_{\\text{chunk1}},\\, B_{\\text{peak}})`,
           `= \\max(${numTxt(chk1)},\\, ${numTxt(chk2)},\\, ${numTxt(mChunk)}) = ${numTxt(pAdm)}`,

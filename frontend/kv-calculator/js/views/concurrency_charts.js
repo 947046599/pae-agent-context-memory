@@ -264,7 +264,7 @@
     const p = (!zero && pd && pd.prefill) ? pd.prefill : null;
     const chk1 = p ? (Number(p.check1_blocks) || 0) : 0;
     const chk2 = p ? (Number(p.check2_blocks) || 0) : 0;
-    const mChunk = p ? (Number(p.multi_chunk_peak_blocks) || 0) : 0;
+    const mChunk = p ? (Number(p.multi_chunk_gate_blocks ?? p.multi_chunk_peak_blocks) || 0) : 0;
     const pAdm = p ? (Number(p.admission_required_blocks) || 0) : 0;
     const pHeld = p ? (Number(p.resident_held_blocks) || 0) : 0;
     const rd = (p && p.resident_detail) ? p.resident_detail : { full_blocks: pHeld, swa_blocks: 0, state_blocks: 0, overhead_blocks: 0 };
@@ -287,7 +287,7 @@
     const bars = [
       { label: "全序列准入", val: chk1, isAdm: !zero && pAdm > 0 && chk1 === pAdm, kind: "adm" },
       { label: "首块分配", val: chk2, isAdm: !zero && pAdm > 0 && chk2 === pAdm, kind: "adm" },
-      { label: "分块峰值", val: mChunk, isAdm: !zero && pAdm > 0 && mChunk === pAdm, kind: "adm" },
+      { label: "分块准入", val: mChunk, isAdm: !zero && pAdm > 0 && mChunk === pAdm, kind: "adm" },
       { label: "常驻block", val: pHeld, isAdm: false, kind: "res" },
     ];
     const barW = 46;

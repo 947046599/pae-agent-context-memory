@@ -48,11 +48,12 @@
   }
 
 
+  function usesPackedCache(family, dtype) {
+    return family ? String(family).toUpperCase() === "A5" : String(dtype).toLowerCase() !== "bf16";
+  }
+
   /** V4.1 页大小；block 32/64/128。state 页固定 32×1024×4。
-   *  uses_a5_packed_cache(): 仅 A5 且非 bf16 走 packed (FP4/FP8 + scale 打包);
-   *  A2/A3 或显式 bf16 → 非 packed 分支 (vllm-ascend/models/deepseek_v41/cache_config.py:37-40)。
-   *
-   *  非 packed(A2/A3 或 bf16)不是把 packed 尺寸翻倍,源码每个 make_* 有自己的 else 分支:
+   *  uses_a5_packed_cache() 由硬件决定。A2/A3 各缓存分支分别计算。
    *    make_mla_cache_spec    else: dtype=bf16(2 B), head_size 保持 512, scale_dim=0
    *    make_index_cache_spec  else: dtype=int8(1 B), scale_dim=1, scale_dtype=fp16(2 B),
    *                                 head_size 保持 128
@@ -62,11 +63,7 @@
    *  与 kv_cache_interface.py:162/312 的 real_page_size_bytes。 */
   function v41Pages(blockSize, kvCacheDtype, deviceFamily) {
     const bs = (blockSize === 32 || blockSize === 64 || blockSize === 128) ? blockSize : 128;
-    const dtype = String(kvCacheDtype || "auto").toLowerCase();
-    const fam = String(deviceFamily || "").toUpperCase();
-    // 仅 A5 支持 DSV41_PACKED_CACHE；A2/A3 即使 kv_cache_dtype="auto"/"fp8" 也走非 packed BF16 分支。
-    // 未传 deviceFamily 时向后兼容旧单测（仅看 dtype === "bf16"）。
-    const nonPacked = dtype === "bf16" || (Boolean(fam) && fam !== "A5");
+    const nonPacked = !usesPackedCache(deviceFamily, kvCacheDtype);
     if (nonPacked) {
       return {
         block: bs,
@@ -195,7 +192,7 @@
     const tuples = slots.length || 4;
     const tupleCap = slots.reduce((a, s) => Math.max(a, s.capacity), 0);
     const pool = slots.reduce((a, s) => a + s.capacity, 0);
-    const hasStateGroup = slots.some((s) => s.has_state);
+    const hasStateGroup = profile._pp_state_group ?? slots.some((s) => s.has_state);
 
     // 在飞 token 窗口 = async depth × max_num_batched_tokens。
     // async scheduling 开 = 2 个 batch 在飞;关 = 1。这直接决定:
@@ -209,7 +206,7 @@
     const steady = cdiv(Math.min(seqLen + 2 * spec, maxModelLen || Infinity), bs);
     const transient = cdiv(promptTokens + spec, bs);
     const inFlight = asyncDepth * mnbts;
-    const swaGroups = swaGroupCount(profile, spec);
+    const swaGroups = profile._pp_swa_groups ?? swaGroupCount(profile, spec);
     // DSpark drafting additional slots = K - 1 (vllm/config/speculative.py:1865); MTP = 0
     const specMethod = String(opts.specMethod || "").toLowerCase();
     const hasDsparkCfg = Boolean(dget(profile, "dspark_markov_rank", null)
@@ -263,7 +260,7 @@
       : { multi_chunk_peak: prefillChunk, decode1_peak: runningHeld };
     const admissionRequired = Math.max(admissionGateBlocks, prefillChunk, chunkInfo.multi_chunk_peak || 0);
     const admissionAtMax = cdiv(Math.max(1, maxModelLen), bs) + stateBlocks
-      + swaGroups * Math.min(cdiv(Math.max(1, maxModelLen), bs), swaCap(maxModelLen));
+      + swaGroups * swaCap(maxModelLen);
 
     return {
       is_v41: true,
@@ -314,8 +311,7 @@
       spec_tokens: spec,
       max_num_batched_tokens: mnbts,
       sliding_window: window,
-      uses_a5_packed_cache: !(String(kvCacheDtype || "auto").toLowerCase() === "bf16"
-        || (Boolean(deviceFamily) && String(deviceFamily).toUpperCase() !== "A5")),
+      uses_a5_packed_cache: usesPackedCache(deviceFamily, kvCacheDtype),
       steady_dims: { mla_block: bs, swa_block: bs, window },
     };
   }

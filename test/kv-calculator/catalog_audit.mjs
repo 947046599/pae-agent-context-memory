@@ -156,8 +156,8 @@ console.log("== 关键模型专项门禁 ==");
     model_config: hy4.model_config, checkpoint_weight_gb_per_npu: 40,
   }, {});
   ok(Boolean(hy4Res.glm_dsa_structural && hy4Res.glm_dsa_structural.is_glm_dsa), "Hy4-preview 走 DSA-MLA 分支");
-  eq(hy4Res.glm_dsa_structural.indexer_counts.full, 78, "Hy4-preview 78 层 full indexer");
-  eq(hy4Res.kv_bytes_per_token, 78 * (576 * 2 + 128 * 2), "Hy4-preview BPT = 78×(1152+256) = 109,824 B");
+  eq(hy4Res.glm_dsa_structural.indexer_counts.full, 21, "Hy4-preview 21 层 full indexer");
+  eq(hy4Res.kv_bytes_per_token, 78 * 576 * 2 + 21 * 128 * 2, "Hy4-preview BPT = 78×1152 + 21×256 = 95,232 B");
 
   // Ling-2.5/2.6 & Ring-2.5 (BailingMoeV2_5): 无 conv1d 状态 (ck=0); Ling-3.0 (BailingMoeV3): KDA (ck=4)
   for (const bName of ["Ling-2.5-1T", "Ling-2.6-1T", "Ring-2.5-1T"]) {

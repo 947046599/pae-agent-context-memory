@@ -45,7 +45,8 @@
     const mtp = spec && (p.mtp_num_layers ?? p.num_nextn_predict_layers) ? 1 : 0;
     const full = layers.length - linear + mtp;
     const logical = full * (mla + 2 * p.index_head_dim / p.index_kpool);
-    const groupSizes = Array.from({ length: groups }, (_, i) => Math.ceil((linear - i) / groups));
+    if (p._pp_state_sizes) groups = p._pp_state_sizes.length;
+    const groupSizes = p._pp_state_sizes || Array.from({ length: groups }, (_, i) => Math.ceil((linear - i) / groups));
     const slots = Math.max(full, ...groupSizes);
     return { c8, mla, linear, groups, full, mtp, logical, groupSizes, slots };
   }
@@ -74,20 +75,21 @@
     const tail = 2 * (r + spec) * dim * 4;
     const small = Math.max(index, tail);
     // MLA 与压缩索引共用一组，未完成池的 tail 始终私有且只占一个块。
-    const fixed = Number(full > 0) + groups * (1 + spec);
+    const fullGroups = Number(full > 0 || Boolean(p._pp_state_sizes));
+    const fixed = fullGroups + groups * (1 + spec);
     return {
       block_size: block, bytes_per_block: slots * main + full * small,
       mla_layers: full, mtp_layers: mtp, kda_layers: linear, kda_groups: groupSizes,
       mla_bytes_per_token: mla, logical_bytes_per_token: logical, kda_state_bytes: state,
       index_page_bytes: index, tail_page_bytes: tail, main_page_bytes: main, small_page_bytes: small,
-      main_slots: slots, small_slots: full, full_groups: Number(full > 0),
+      main_slots: slots, small_slots: full, full_groups: fullGroups,
       overhead_runtime: fixed, overhead_blocks: fixed + (mode === "align" ? groups : 0),
     };
   }
 
   function schedulerGroups(l, spec) {
     const groups = [];
-    if (l.mla_layers) {
+    if (l.full_groups) {
       groups.push({ id: "mla_kpool", kind: "full", blockSize: l.block_size, count: 1 });
       groups.push({ id: "tail", kind: "circular_state", blocks: 1, count: 1 });
     }

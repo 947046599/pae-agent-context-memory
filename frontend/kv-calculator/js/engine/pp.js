@@ -1,7 +1,7 @@
 /* pp.js — 移植自 kv-cache-analyse/scripts/kvcap/pp.py
    PP 分stage:层切片视图 + 每 stage 权重分解。
    vLLM 语义:world = dp × tp × pp;逐级连续层切片(显式分区或均衡缺省,
-   余数进前级);emb 首级、lm_head+MTP 末级;并发 = min(各 stage) × dp。 */
+   余数从倒数第二级向前分配);emb 首级、lm_head+MTP 末级;并发 = min(各 stage) × dp。 */
 ;(function (global) {
   "use strict";
   const KVC = (global.KVC = global.KVC || {});
@@ -12,7 +12,8 @@
     if (pp <= 1 || totalLayers <= 0) return [totalLayers];
     const base = Math.floor(totalLayers / pp), rem = totalLayers % pp;
     const out = [];
-    for (let i = 0; i < pp; i++) out.push(base + (i < rem ? 1 : 0));
+    for (let i = 0; i < pp; i++) out.push(base);
+    for (let i = 0; i < rem; i++) out[pp - 2 - i]++;
     return out;
   }
 
@@ -45,6 +46,14 @@
     const globalLayers = Math.trunc(dget(profile, "num_hidden_layers", null) || 0);
     const draftLayers = (Array.isArray(compress) && globalLayers > 0 && compress.length > globalLayers)
       ? compress.length - globalLayers : 0;
+    // V1 forms strided global groups and then projects their members to each worker.
+    const draft = profile.runtime_spec_tokens ? (profile.mtp_num_layers || 0) : 0;
+    const globalFull = profile.num_kv_layers + draft;
+    const stateGroups = profile.num_linear_groups || 0;
+    const swDraft = draft ? (profile.mtp_sliding_layers || 0) : 0;
+    const swTotal = (profile.sliding_attention_layers || 0) + swDraft;
+    const fullTotal = globalFull - swTotal;
+    const [swSize] = KVC.profile.computeHybridLayout(fullTotal, swTotal);
     const views = [];
     let start = 0;
     for (let idx = 0; idx < partition.length; idx++) {
@@ -67,7 +76,7 @@
         view.num_kv_layers = sl.length - nonKv;
         view.num_linear_attn_layers = nonKv;
         view.num_kv_layers_source = "layer_types";
-        if (sliding > 0) {
+        if (sliding > 0 || swSize) {
           view.sliding_attention_layers = sliding;
           view.full_attention_layers = view.num_kv_layers - sliding;
           if (!last) view.mtp_sliding_layers = 0;
@@ -79,7 +88,7 @@
       } else if (dget(profile, "num_linear_attn_layers", null) > 0) {
         const totalL = Math.trunc(dget(profile, "num_hidden_layers", null) || 0);
         const mt = String(dget(profile, "model_type", null) || "").toLowerCase();
-        const gs = mt === "bailing_hybrid" ? 5 : 4;
+        const gs = Number(profile.layer_group_size || profile.full_attention_interval || (mt === "bailing_hybrid" ? 5 : 4));
         const grouped = (mt === "bailing_hybrid" || mt === "kimi_linear")
           ? Math.floor(totalL / gs) * gs : totalL;
         let nonKv = 0;
@@ -116,14 +125,26 @@
       if (!last) view.mtp_num_layers = 0;
       // draft 层(compress_ratios 尾部条目)只挂在末级
       view._pp_draft_layers = last ? draftLayers : 0;
-      if (view.num_linear_attn_layers || view.model_type === "glm5_next_text") {
-        const fullCount = (view.num_kv_layers || 0) + (view.mtp_num_layers || 0);
-        const [gs, ng, waste] = view.model_type === "glm5_next_text"
-          ? KVC.glm5Next.hybridLayout(view, profile.runtime_spec_tokens || 0)
-          : KVC.profile.computeHybridLayout(fullCount, view.num_linear_attn_layers);
-        view.kv_group_size = gs;
-        view.num_linear_groups = ng;
-        view.kv_padding_waste = KVC.util.roundN(waste, 4);
+      if (profile.msa_sparse_freq) {
+        view.msa_sparse_freq = profile.msa_sparse_freq.slice(start, end);
+        view.msa_sparse_layers = view.msa_sparse_freq.filter(Number).length;
+      }
+      if (stateGroups) {
+        const before = (layerTypes || []).slice(0, start)
+          .filter(t => KVC.profile.NON_KV_LAYER_TYPES.has(t)).length;
+        const sizes = Array(stateGroups).fill(0);
+        for (let i = 0; i < view.num_linear_attn_layers; i++) sizes[(before + i) % stateGroups]++;
+        const fullCount = view.num_kv_layers + (last ? draft : 0);
+        view._pp_state_sizes = sizes;
+        view.has_linear_attention = true;
+        view.kv_group_size = Math.max(fullCount, ...sizes);
+        view.num_linear_groups = stateGroups;
+        view.kv_padding_waste = view.num_linear_attn_layers
+          ? (view.kv_group_size * stateGroups - view.num_linear_attn_layers) / view.num_linear_attn_layers : 0;
+      }
+      if (swSize) {
+        view._pp_swa = { full: Math.ceil(fullTotal / swSize), sliding: Math.ceil(swTotal / swSize) };
+        view.full_attention_layers = view.num_kv_layers - (view.sliding_attention_layers || 0);
       }
       view._pp_stage = {
         index: idx, start, end, first, last,

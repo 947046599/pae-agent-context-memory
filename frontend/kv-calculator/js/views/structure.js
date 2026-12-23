@@ -121,6 +121,8 @@
       mainLayers: Math.trunc(Number(cfg.num_hidden_layers) || 0),
       enableMtp: Number(kv.num_speculative_tokens) > 0,
       // attention 分片规则按模型族查表（checkpoint.js ATTENTION_SUBMODULE）
+      numExperts: cfg.n_routed_experts || cfg.num_experts || cfg.num_local_experts || cfg.moe_num_experts,
+      enableEp: c.runtime_meta?.enable_expert_parallel ?? c.enable_expert_parallel ?? (global.document?.getElementById("f-ep")?.value !== "0"),
       modelType: String(cfg.model_type || ""),
       numKeyValueHeads: cfg.num_key_value_heads, numAttentionHeads: cfg.num_attention_heads,
       isMla: Boolean(cfg.kv_lora_rank || cfg.compress_ratios),

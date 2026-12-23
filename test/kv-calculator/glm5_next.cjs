@@ -94,9 +94,12 @@ for (const [tp, s, dt, state, size, bytes, n] of [
     const r = combo(i);
     // Enumerate the distinct physical block IDs for each step including speculative lookahead.
     let peak = 0;
-    for (let ctx = len; ctx <= len + 17; ctx++) {
+    for (let ctx = len; ctx <= len + 17 - Number(s === 0); ctx++) {
       const ids = new Set(["tail"]);
       for (let g = 0; g < 3; g++) for (let j = 0; j <= s; j++) ids.add("kda" + g + "/" + j);
+      if (ctx > len && Math.ceil(ctx / size) > Math.ceil(Math.max(len, ctx - 2 - s) / size)) {
+        for (let g = 0; g < 3; g++) ids.add("previous" + g);
+      }
       for (let t = 0; t < ctx + 2 * s; t++) ids.add(Math.floor(t / size));
       peak = Math.max(peak, ids.size);
     }
@@ -104,7 +107,7 @@ for (const [tp, s, dt, state, size, bytes, n] of [
     assertBoundary(r, dt + s + "/" + len);
   }
   for (const count of [0, 1, 2, 20, 80]) {
-    const tiny = combo({ ...i, kv_cache_memory_gb: count * bytes / 2 ** 30 });
+    const tiny = combo({ ...i, kv_cache_memory_gb: (count || 0.5) * bytes / 2 ** 30 });
     assertBoundary(tiny, dt + "/tiny/" + count);
   }
 }
@@ -130,7 +133,7 @@ pp.serving.pp_layer_partition = [3, 42];
 pp.pp_stage_weights_gb = [5, 20];
 const stages = combo(pp).pp_stages;
 assert.equal(stages[0].glm5_next_layout.mla_layers, 0);
-assert.equal(stages[0].glm5_next_layout.overhead_runtime, 12);
+assert.equal(stages[0].glm5_next_layout.overhead_runtime, 13);
 assert.ok(stages[0].vision_activation_bytes > 0);
 assert.equal(stages[1].vision_activation_bytes, 0);
 assert.equal(stages[1].glm5_next_layout.mtp_layers, 1);

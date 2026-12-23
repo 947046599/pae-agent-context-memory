@@ -41,9 +41,13 @@
         { value: "int8", label: "int8" },
         { value: "bf16", label: "bf16" },
       ],
-      title: "auto:A5 用 fp8 压缩页表,A2/A3 用 bf16;显式 bf16 时 A5 切 A5_BF16 页表" },
+      title: "V4.1 的 packed 布局取决于设备能力。V4 在 A5 上显式选择 bf16 时使用 BF16 页表。" },
+    { key: "indexer_kv_dtype", label: "DSA 索引精度", type: "select",
+      options: ["auto", "int8", "fp8", "mxfp4"] },
     { key: "device_type", label: "芯片选择", type: "select", options: ["A2", "A3", "950PR", "950DT"] },
-    { key: "npu_hbm_gb", label: "芯片显存 (GiB)", type: "number", min: 1, step: 1 },
+    { key: "npu_hbm_gb", label: "芯片显存 (GiB)", type: "number", min: 1, step: 0.01,
+      title: "默认填写标称容量。填写运行时可见总显存时，请勾选下方选项以免重复扣除系统预留。" },
+    { key: "hbm_is_visible", label: "已扣除系统预留", type: "check" },
     { key: "input_len", label: "输入长度 (tokens)", type: "number", min: 1, step: 1 },
     { key: "output_len", label: "输出长度 (tokens)", type: "number", min: 0, step: 1 },
     { key: "kv_cache_memory_gb", label: "KV Cache Memory(GiB)", type: "number", min: 0, step: 0.1,
@@ -84,12 +88,12 @@
   // 表单分组:模型配置 / 芯片设置 / 并行策略 / 服务参数 / 负载参数 / 运行时
   const byKey = (arr, keys) => keys.map((k) => arr.find((f) => f.key === k)).filter(Boolean);
   const MODEL_FIELDS = byKey(BASIC_FIELDS, []);
-  const DEVICE_FIELDS = byKey(BASIC_FIELDS, ["device_type", "npu_hbm_gb"]);
+  const DEVICE_FIELDS = byKey(BASIC_FIELDS, ["device_type", "npu_hbm_gb", "hbm_is_visible"]);
   const LOAD_FIELDS = byKey(BASIC_FIELDS, ["input_len", "output_len", "chat_mode", "thinking_mode"]);
   const PARALLEL_FIELDS = byKey(SERVING_FIELDS, ["tp", "ep", "dp"]);
   // 运行时:KV Cache Memory 手动值 / NPU graph 张数 / CANN+PTA+算子预估
   const KVRT_FIELDS = byKey(BASIC_FIELDS, ["kv_cache_memory_gb", "aclgraph_count", "cann_gb"]);
-  const KV_DTYPE_FIELD = byKey(BASIC_FIELDS, ["kv_cache_dtype"]);
+  const KV_DTYPE_FIELD = byKey(BASIC_FIELDS, ["kv_cache_dtype", "indexer_kv_dtype"]);
   const RUNTIME_FIELDS = byKey(SERVING_FIELDS, ["max_model_len",
     "max_num_batched_tokens", "gpu_memory_utilization"])
     .concat(byKey(SERVING_FIELDS, ["block_size", "spec_type", "num_speculative_tokens"]))
@@ -345,9 +349,12 @@
   function syncKvDtype() {
     const node = el("f-kv_cache_dtype");
     const flash = state.currentModel?.name === "GLM-5.3-Flash";
+    const lightning = state.currentModel && KVC.common.hasLightningIndexer(modelInnerConfig(state.currentModel));
+    el("fw-indexer_kv_dtype").style.display = lightning ? "" : "none";
+    el("f-indexer_kv_dtype").disabled = !lightning;
     el("f-input_len").title = flash ? "请输入文字和图像 token 总数，模板开销另计" : "";
     for (const item of Array.from(node.options || [])) {
-      if (item.value === "int8") item.hidden = item.disabled = !flash;
+      if (item.value === "int8") item.hidden = item.disabled = !(flash || lightning);
     }
     if (!state.manualKvDtype) {
       node.value = C.defaultKvDtype(el("f-device_type").value, state.currentVariant);
@@ -357,6 +364,7 @@
   function syncChipHbm() {
     syncKvDtype();
     state.manualHbm = false;
+    el("f-hbm_is_visible").checked = false;
     const node = el("f-npu_hbm_gb");
     if (node) {
       const v = chipHbmGb(el("f-device_type").value);
@@ -426,6 +434,8 @@
     const serving = d.serving || {};
     // 量化格式 / 专家量化跟着权重仓库走(见 applyVariantInfo),不再有输入框
     state.manualKvDtype = false;
+    el("f-indexer_kv_dtype").value = d.indexer_kv_dtype ?? serving.indexer_kv_dtype
+      ?? (d.enable_sparse_li_c8 ? "int8" : "auto");
     el("f-device_type").value = deviceDisplay(d.device_type);
     syncChipHbm();   // 芯片显存默认跟随该芯片
     el("f-input_len").value = d.input_len !== undefined && d.input_len !== null ? d.input_len : "";
@@ -603,6 +613,7 @@
       ep: isMoeForm ? (serving.ep || (serving.dp || 1) * (serving.tp || 1)) : 1,
       isMoe: isMoeForm,
       enableEp: isMoeForm && serving.enable_expert_parallel !== false,
+      osGB: el("f-hbm_is_visible").checked ? 0 : undefined,
       deviceType: el("f-device_type").value,
       mnbts: serving.max_num_batched_tokens || 8192,
       graphCount: graphCountForm,
@@ -627,6 +638,7 @@
       device_type: el("f-device_type").value,
       npu_hbm_override_gb: numFromForm("npu_hbm_gb"),
       manual_hbm: Boolean(state.manualHbm),
+      hbm_is_visible: el("f-hbm_is_visible").checked,
       weight_repo: variantKey(state.currentVariant),
       manual_kv_dtype: Boolean(state.manualKvDtype),
       num_npus: Math.ceil(world / diesPerCard),
@@ -647,8 +659,7 @@
       enable_prefix_caching: enablePrefix,
       enable_sparse_sfa_c8: D.normalizeDeviceFamily(el("f-device_type").value) !== "A5"
         && Boolean(base.enable_sparse_sfa_c8),
-      enable_sparse_li_c8: D.normalizeDeviceFamily(el("f-device_type").value) !== "A5"
-        && Boolean(base.enable_sparse_li_c8),
+      indexer_kv_dtype: el("f-indexer_kv_dtype").disabled ? undefined : el("f-indexer_kv_dtype").value,
       model_config: C ? C.activeModelConfig(m, state) : ((m && m.model_config) || null),
       // 目录权重仓库的实测总量(GiB,全模型):引擎按自身分片比例缩放每卡权重
       weight_full_gb: (state.currentVariant && state.currentVariant.weightBytes)
@@ -730,7 +741,7 @@
     const epNo = epForm === 0;                       // EP=0:不开专家并行
     const ep = !isMoe ? 0 : (epNo ? 0 : Math.max(1, Math.trunc(c.ep || 1)));
     const tpMeta = Math.max(1, Math.trunc(c.tp || 1));
-    const localExperts = experts ? Math.round(experts / (epNo ? tpMeta : ep)) : 0;
+    const localExperts = experts ? (epNo ? experts : Math.ceil(experts / Math.max(1, ep))) : 0;
     const items = [
       ["Hidden size", cfg.hidden_size != null ? Number(cfg.hidden_size).toLocaleString("en-US") : "—"],
       ["层数", cfg.num_hidden_layers != null ? String(cfg.num_hidden_layers) : "—"],
@@ -950,8 +961,9 @@
       }
     } else {
       const check = result.combinations[0].runtime_meta.feasibility;
-      el("error-bar").hidden = check.feasible;
-      el("error-bar").textContent = check.feasible ? "" : "仅供理论试算 · " + check.reasons.join("。");
+      const messages = [...check.reasons, ...(result.combinations[0].runtime_meta.warnings || [])];
+      el("error-bar").hidden = !messages.length;
+      el("error-bar").textContent = messages.length ? "仅供理论试算 · " + messages.join("。") : "";
       renderResultViews(result);
       KVC.structure.renderWeightSplit(result);
     }
@@ -976,6 +988,7 @@
         tp: tp,
         dp: dp,
         ep: ep,
+        enable_expert_parallel: epVal !== 0,
       }],
     };
   }
@@ -1006,6 +1019,8 @@
       isMoe: KVC.util.isMoeConfig(cfg),
       mainLayers: Math.trunc(Number(cfg.num_hidden_layers) || 0),
       enableMtp: specTokens > 0,
+      numExperts: cfg.n_routed_experts || cfg.num_experts || cfg.num_local_experts || cfg.moe_num_experts,
+      enableEp: o.enableEp ?? (numFromForm("ep") !== 0),
       modelType: String(cfg.model_type || ""),
       dsaCp: o.enable_dsa_cp !== undefined ? Boolean(o.enable_dsa_cp) : state.enableDsaCp !== false,
       useSequenceParallelMoe: o.use_sequence_parallel_moe !== undefined
@@ -1190,16 +1205,24 @@
         state.dpAuto = false;
       }
     }
+    if (data.hbm_is_visible != null) el("f-hbm_is_visible").checked = Boolean(data.hbm_is_visible);
     if (data.npu_hbm_override_gb != null) {
       state.manualHbm = true;
       el("f-npu_hbm_gb").value = String(data.npu_hbm_override_gb);
     }
     if (data.kv_cache_memory_gb != null) el("f-kv_cache_memory_gb").value = String(data.kv_cache_memory_gb);
     if (data.max_model_len != null) state.manualLength = true;
+    if (data.indexer_kv_dtype != null) {
+      const indexer = el("f-indexer_kv_dtype");
+      if (indexer.disabled || !Array.from(indexer.options).some(o => o.value === data.indexer_kv_dtype)) {
+        throw new Error("当前模型不支持索引精度 " + data.indexer_kv_dtype);
+      }
+      indexer.value = data.indexer_kv_dtype;
+    }
     if (data.kv_cache_dtype != null) {
       const dtype = String(data.kv_cache_dtype);
       if (!["auto", "bf16", "fp8", "int8"].includes(dtype)
-          || (dtype === "int8" && state.currentModel?.name !== "GLM-5.3-Flash")) {
+          || (dtype === "int8" && state.currentModel?.name !== "GLM-5.3-Flash" && el("f-indexer_kv_dtype").disabled)) {
         throw new Error("不支持的 KV 精度 " + dtype);
       }
       state.manualKvDtype = true;

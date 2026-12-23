@@ -44,7 +44,7 @@ function reference(k, tp, b) {
   } else {
     if (type === "kimi_linear")
       f = k.linear_attn_config.full_attn_layers.length;
-    if (type === "bailing_hybrid") f = L - 4 * Math.floor(L / 5);
+    if (type === "bailing_hybrid") f = Math.floor(L / k.layer_group_size) + L % k.layer_group_size;
     if (type === "qwen3_next" || type.startsWith("qwen3_5"))
       f = k.layer_types?.filter((s) => s === "full_attention").length || L / 4;
     if (f < L) {
@@ -52,7 +52,7 @@ function reference(k, tp, b) {
       trunc = 1;
     }
     if (k.kv_lora_rank) {
-      const idx = k.index_head_dim ? (k.index_topk_freq === 4 ? 21 : L) : 0;
+      const idx = k.index_head_dim ? (k.indexer_types?.filter(x => x === 'full').length ?? (k.index_topk_freq === 4 ? 21 : L)) : 0;
       bytes =
         2 *
         b *
@@ -80,10 +80,14 @@ function reference(k, tp, b) {
     return total;
   }
   const prompt = 4096 - trunc,
-    adm = held(prompt, 0) + extra,
+    // align 会在最后一个块边界切分，续批时旧状态尚未释放，Ascend 额外检查一页。
+    adm = held(prompt, 0) + (prompt > b && prompt % b ? 2 * extra : 0),
     resident = held(prompt, prompt);
   let peak = resident;
-  for (let n = 4096; n <= 5120; n++) peak = Math.max(peak, held(n, n - 2));
+  for (let n = 4096; n < 5120; n++) {
+    const crosses = ceil(n / b) > ceil(Math.max(4096, n - 2) / b);
+    peak = Math.max(peak, held(n, n - 2) + (crosses ? extra : 0));
+  }
   return {
     bytes,
     blocks,
@@ -109,6 +113,39 @@ const q = {
 const base = combo(q);
 assert.equal(brief(base).effective, 227);
 assert.equal(base.kv_cache_size, 1165056);
+// check_stop 在采样后执行，最后一个 token 无需再做前向。
+assert.equal(brief(combo({ ...q, output_len: 1025 })).D, 227);
+assert.equal(brief(combo({ ...q, output_len: 1026 })).D, 221);
+assert.deepEqual(K.pp.defaultPartition(61, 4), [15, 15, 16, 15]);
+const mini = run({ ...input(get("MiniMax-M3")), kv_cache_dtype: "fp8" });
+const miniRank = mini.combinations[0];
+assert.equal(mini.kv_bytes_per_token, miniRank.kv_bytes_per_token);
+assert.equal(miniRank.bytes_per_block, 128 * (57 * (2 * 128 + 128) + 3 * 2 * 128 * 2));
+const visible = combo({ ...q, npu_hbm_override_gb: 60, hbm_is_visible: true });
+assert.equal(visible.os_reserved_gb, 0);
+assert.ok(combo({ ...q, npu_hbm_override_gb: 60 }).os_reserved_gb > 0);
+for (const [name, peak, concurrency] of [["Qwen3.5-9B", 20, 341], ["GLM-5.3-Flash", 15, 172]]) {
+  const i = input(get(name));
+  const c = combo({ ...i, input_len: 4096, kv_cache_memory_gb: 20 });
+  assert.equal(c.pd_concurrency.decode.peak_held_blocks, peak, name);
+  assert.equal(brief(c).D, concurrency, name);
+}
+// SlidingWindowSpec.max_memory_usage_bytes 在窗口边界保留一个额外块。
+for (const [name, old, needed] of [
+  ["Step-3.5-Flash", 256, 259], ["Step-3.7-Flash", 256, 259],
+  ["DeepSeek-V4.1-Flash", 705, 715], ["DeepSeek-V4.1-Flash-1017", 705, 715],
+]) {
+  const i = input(get(name));
+  i.input_len = 4096;
+  i.serving.max_model_len = 8192;
+  const page = combo(i).bytes_per_block / 2 ** 30;
+  for (const blocks of [old, needed - 1, needed]) {
+    const f = combo({ ...i, kv_cache_memory_gb: page * blocks }).runtime_meta.feasibility;
+    assert.equal(f.required_blocks, needed, name);
+    assert.equal(f.startup_fit, blocks === needed, name);
+  }
+}
+
 assert.equal(base.runtime_meta.rank_page_bytes_per_token, 18432);
 assert.throws(
   () => combo({ ...q, serving: { ...q.serving, max_model_len: 4096 } }),
@@ -134,8 +171,10 @@ const sharedInput = {
   defaults: { prefix_cache_hit_rates: [1, 0] },
 };
 const onePageGiB = base.bytes_per_block / 2 ** 30;
+assert.equal(combo({ ...sharedInput, kv_cache_memory_gb: 0 }).num_blocks,
+  combo({ ...sharedInput, kv_cache_memory_gb: null }).num_blocks);
 for (const blocks of [0, 1, 32, 33]) {
-  const tiny = combo({ ...sharedInput, kv_cache_memory_gb: blocks * onePageGiB });
+  const tiny = combo({ ...sharedInput, kv_cache_memory_gb: (blocks || 0.5) * onePageGiB });
   const [cold, hot] = tiny.effective_concurrency.sweep;
   assert.equal(cold.hit_rate, 0);
   assert.equal(cold.effective_concurrency, blocks === 33 ? 1 : 0);
@@ -235,6 +274,15 @@ assert.deepEqual(
   [25, 592000, 36275, 130, 181],
 );
 const glm = input(get("GLM-5.2"));
+for (const [indexer, kBytes, scale] of [["auto", 256, 0], ["int8", 128, 2], ["fp8", 128, 4], ["mxfp4", 64, 4]]) {
+  const flags = indexer === "int8" ? { enable_sparse_li_c8: true } : { indexer_kv_dtype: indexer };
+  const layout = K.evaluate.evaluateFromConfig({ ...glm, ...flags, device_type: "950DT", kv_cache_dtype: "fp8" }).glm_dsa_structural;
+  assert.deepEqual([layout.main_per_token_bytes, layout.indexer_k_per_token_bytes, layout.indexer_scale_per_token_bytes],
+    [656, kBytes, scale]);
+}
+const int8Main = run({ ...glm, device_type: "A2", quantization: "w8a8", kv_cache_dtype: "int8" });
+assert.equal(int8Main.glm_dsa_structural.main_per_token_bytes, 656);
+assert.equal(int8Main.glm_dsa_structural.indexer_k_per_token_bytes, 256);
 Object.assign(glm.serving, { num_speculative_tokens: 3, max_model_len: 16384 });
 assert.equal(
   combo({ ...glm, input_len: 15360, kv_cache_memory_gb: 20 }).pd_concurrency
@@ -243,6 +291,25 @@ assert.equal(
 );
 
 const solver = K.poolSolver;
+const aligned = [
+  { kind: "full", blockSize: 640 },
+  { kind: "fixed_overhead", blockSize: 640, blocks: 4, alignGroups: 3 },
+];
+// Scheduler._mamba_block_aligned_split + AscendMambaManager 的冷启动与续批。
+for (const [budget, tokens, chunks, allocated, gate] of [
+  [512, 512, 1, 5, 5], [512, 513, 2, 5, 8], [512, 641, 3, 9, 12],
+  [512, 1280, 4, 9, 12], [8192, 1280, 1, 6, 6], [8192, 1281, 2, 10, 13],
+]) {
+  const a = solver.evalAdmissionAndChunkPeak(aligned, tokens, 0, { mnbts: budget, admOverheadDelta: 3 });
+  assert.deepEqual([a.chunks, a.multi_chunk_peak, a.required], [chunks, allocated, gate]);
+}
+for (const truncate of [false, true]) {
+  const pd = solver.solveMaxSingleSeqLenPD(aligned, 6, {
+    mnbts: 8192, maxModelLen: 3000, admOverheadDelta: 3, needTruncate: truncate,
+  });
+  assert.equal(pd.prefill.max_tokens, 1280 + Number(truncate));
+}
+
 const groups = solver.buildV41Groups(128, 128, 11, true);
 const opts = {
   inputLen: 16384,
@@ -303,6 +370,11 @@ const shard = (tensors, extra = {}) =>
     ...extra,
   });
 const total = (out) => out.rows.reduce((s, r) => s + r.per_bytes, 0);
+const expertTensor = [{ name: "model.layers.0.mlp.experts.0.up_proj.weight", dtype: "INT8",
+  shape: [128, 1024], bytes: 128 * 1024 }];
+assert.equal(total(shard(expertTensor, { ep: 24, numExperts: 128 })), 6 * 1024);
+assert.equal(total(shard([{ name: "mlp1.1.weight", dtype: "BF16", shape: [32, 64], bytes: 4096 }],
+  { modelType: "internvl_chat" })), 4096);
 const sliced = shard(weights, { ppPartition: [16, 32] });
 assert.equal(total(sliced), 48 * 2 ** 20);
 assert.deepEqual(sliced.stageBytes, [16 * 2 ** 20, 32 * 2 ** 20]);

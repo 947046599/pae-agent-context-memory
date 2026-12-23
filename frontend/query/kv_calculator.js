@@ -33,7 +33,7 @@
     for (const k of ["num_npus", "input_len", "output_len", "npu_hbm_override_gb", "kv_cache_memory_gb"]) {
       if (args[k] != null) input[k] = Number(args[k]);
     }
-    for (const k of ["kv_cache_dtype", "shared_kv_backing", "enable_dsa_cp", "pp_stage_weights_gb"]) {
+    for (const k of ["kv_cache_dtype", "indexer_kv_dtype", "hbm_is_visible", "enable_chunked_prefill", "shared_kv_backing", "enable_dsa_cp", "pp_stage_weights_gb"]) {
       if (args[k] != null) input[k] = args[k];
     }
     for (const k of ["tp", "max_model_len", "max_num_seqs", "max_num_batched_tokens",
@@ -70,7 +70,7 @@
       const world = input.num_npus * dev.diesPerCard(input.device_type);
       const dp = serving.dp ?? world / (tp * pp);
       const ep = serving.ep || (serving.enable_expert_parallel === false ? tp : dp * tp);
-      const opts = {tp, ep, pp, partition: serving.pp_layer_partition,
+      const opts = {tp, ep, pp, enableEp: serving.enable_expert_parallel !== false, partition: serving.pp_layer_partition,
         num_speculative_tokens: serving.num_speculative_tokens, enable_dsa_cp: input.enable_dsa_cp};
       const weights = app.resliceCachedWeights ? app.resliceCachedWeights(opts)
         : {total: app.resliceCachedWeightGb(opts)};
@@ -108,10 +108,12 @@
       ok: true,
       caliber: "estimate",
       feasibility: c.runtime_meta?.feasibility,
+      warnings: c.runtime_meta?.warnings || [],
       assumptions: {
         model: input && input.model,
         weight_repo: input?.weight_repo,
         kv_cache_dtype: c.runtime_meta?.kv_cache_dtype || input?.kv_cache_dtype || "auto",
+        indexer_kv_dtype: c.runtime_meta?.indexer_kv_dtype,
         quantization: input && input.quantization,
         device_type: input && input.device_type,
         num_npus: input && input.num_npus,

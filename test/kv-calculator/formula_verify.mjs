@@ -163,14 +163,14 @@ console.log("3. GLM-DSA index_topk_freq & FP8 scale & MTP Indexer:");
   const cntPat = KVC.common.countDsaIndexerLayers({ index_topk_pattern: "FFSSFFSS" }, 8);
   eq(cntPat.full, 4, "index_topk_pattern FFSSFFSS → 4 full 层");
 
-  // FP8 plain (no c8 flags) must include 4B FP32 scale per 128-dim block (matches common.js)
+  // Ascend 量化 latent 每 128 维保存一个 FP32 scale，主缓存与索引精度独立。
   const layFp8 = KVC.layoutGlm.glmDsaLayout({
     model_type: "glm_moe_dsa", kv_lora_rank: 512, qk_rope_head_dim: 64,
     index_head_dim: 128, num_hidden_layers: 10, mtp_num_layers: 1,
   }, defaults, 128, 17408, { kvCacheDtype: "fp8", runtimeSpecTokens: 2 });
-  eq(layFp8.indexer_scale_per_token_bytes, 4, "GLM-DSA FP8 plain 包含 4B FP32 scale");
-  eq(layFp8.effective_bytes_per_token, 11 * (576 * 1 + 128 * 1 + 4),
-    "GLM-DSA FP8 + MTP(spec=2): 10 主层 + 1 MTP 均含 Indexer+scale");
+  eq(layFp8.main_per_token_bytes, 512 + 64 * 2 + 4 * 4, "C8 主缓存保留 RoPE 和 FP32 scale");
+  eq(layFp8.indexer_scale_per_token_bytes, 0, "默认索引不跟随主缓存量化");
+  eq(layFp8.effective_bytes_per_token, 11 * (656 + 256), "FP8 主缓存与 BF16 索引独立计费");
 }
 
 // 4. MiniMax-M3 MSA 复制索引（不除以 TP）
@@ -297,8 +297,8 @@ console.log("8. V4.1 A2/A3 + pool_solver 边界 + PP 偏移 + Dense/VL 激活:")
   eq(rA2Auto.v41_layout.uses_a5_packed_cache, false, "V4.1 A2 uses_a5_packed_cache = false");
   eq(rA5Auto.bytes_per_block, 462848, "V4.1 950DT w8a8 auto → A5 packed 页 462,848 B");
   eq(rA5Auto.v41_layout.uses_a5_packed_cache, true, "V4.1 950DT auto uses_a5_packed_cache = true");
-  eq(rA5Bf16.bytes_per_block, 540928, "V4.1 950DT bf16 → 非 packed BF16 页 540,928 B");
-  eq(rA5Bf16.v41_layout.uses_a5_packed_cache, false, "V4.1 950DT bf16 uses_a5_packed_cache = false");
+  eq(rA5Bf16.bytes_per_block, 462848, "V4.1 950DT 强制 packed");
+  eq(rA5Bf16.v41_layout.uses_a5_packed_cache, true, "V4.1 950DT bf16 uses_a5_packed_cache = true");
 
   // 8.2 pool_solver 超长 prompt (500k) + 小 mnbts (192) → chunks=2605, 不再在 1024 截断
   const groupsSwa = PS.buildV41Groups(128, 128, 10, true);

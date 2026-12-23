@@ -59,7 +59,7 @@
    *  因此这里不能只在 V4 分支用。 */
   function kvDtypeBytes(kvCacheDtype, defaultBytes) {
     const t = String(kvCacheDtype || "auto").toLowerCase();
-    if (t === "fp8" || t === "fp8_e4m3" || t === "fp8_e5m2") return 1;
+    if (t === "int8" || t === "fp8" || t === "fp8_e4m3" || t === "fp8_e5m2") return 1;
     if (t === "bf16" || t === "bfloat16" || t === "fp16" || t === "float16") return 2;
     return defaultBytes;
   }
@@ -77,6 +77,11 @@
       return true;
     }
     return false;
+  }
+
+  function hasLightningIndexer(cfg) {
+    return Boolean(cfg?.kv_lora_rank && cfg.index_head_dim && cfg.model_type !== "glm5_next_text"
+      && !cfg.compress_ratios && isDsaMlaProfile(cfg));
   }
 
   /** 统计 DSA 独立 full indexer 层数，优先顺序与 vllm/model_executor/models/deepseek_v2.py:1141-1152 一致：
@@ -128,6 +133,19 @@
    *  × kv_heads × head_dim × dtype。linear/mamba 层持有固定 per-request state,
    *  另走 block overhead 口径。
    *  kvCacheDtype: --kv-cache-dtype 的解析结果,对所有模型生效。 */
+  // vllm_ascend/attention/utils.py and worker/model_runner_v1.py.
+  function dsaWidths(latent, rope, dim, packed, indexDtype = "auto") {
+    if (packed && latent % 128) throw new Error("SFA C8 要求 kv_lora_rank 能被 128 整除");
+    const mainPerTok = packed ? latent + 2 * rope + 4 * (latent / 128) : 2 * (latent + rope);
+    const widths = { auto: [2 * dim, 0], bf16: [2 * dim, 0], fp8: [dim, 4],
+      int8: [dim, 2], mxfp4: [dim / 2, dim / 32] };
+    if (!Array.isArray(widths[indexDtype]) || (indexDtype === "mxfp4" && dim % 32)) {
+      throw new Error("不支持的索引精度或维度 " + indexDtype + " / " + dim);
+    }
+    const [indexerKPerTok, indexerScalePerTok] = widths[indexDtype];
+    return { mainPerTok, indexerKPerTok, indexerScalePerTok: dim ? indexerScalePerTok : 0 };
+  }
+
   function kvBytesPerToken(profile, model, defaults, runtimeSpecTokens, kvCacheDtype) {
     if (runtimeSpecTokens === undefined) runtimeSpecTokens = 0;
     if (profile.model_type === "glm5_next_text") {
@@ -150,7 +168,7 @@
           ? Math.trunc(dget(profile, "mtp_num_layers", null) || 0) : 0;
         const layers = nL + mtp;
         if (layers > 0) {
-          const main = layers * (kvLora + ropeDim) * dtypeB;
+          let main = layers * (kvLora + ropeDim) * dtypeB;
           // DSA indexer:index_head_dim × index_num_key_heads × dtype,只在 full indexer 层 (+ MTP 层)
           const idxDim = num(dget(profile, "index_head_dim", null));
           const idxHeads = Math.trunc(num(dget(profile, "index_num_key_heads", null)) || 1);
@@ -160,9 +178,10 @@
             const cnt = countDsaIndexerLayers(profile, nL);
             // deepseek_v2.py:1164: MTP 层总是构造独立 Indexer
             idxLayers = cnt.full + mtp;
-            // DeepseekV32IndexerCache: fp8(1B) pairs with 4B fp32 scale per 128-dim block
-            const scaleB = dtypeB === 1 ? Math.max(1, Math.floor(idxDim / 128)) * 4 : 0;
-            idx = idxLayers * idxHeads * (idxDim * dtypeB + scaleB);
+            // Ascend 默认使用模型精度保存索引。
+            const widths = dsaWidths(kvLora, ropeDim, idxDim, dtypeB === 1);
+            main = layers * widths.mainPerTok;
+            idx = idxLayers * idxHeads * (widths.indexerKPerTok + widths.indexerScalePerTok);
           }
           return {
             bpt: main + idx,
@@ -183,6 +202,11 @@
       let bpt = 2 * Math.trunc(effLayers) * Math.trunc(kvHeads) * Math.trunc(headDim) * dtypeB;
       // hybrid(linear/mamba)的 page 对齐因子 TP 相关,由 evaluate_combo 内
       // resolve_hybrid_block_size 逐组合推导;此处返回 RAW 值。
+      if ((profile.msa_sparse_freq || profile.msa_sparse_layers) && dtypeB === 1) {
+        // MiniMax-M3 retains the dense GQA layers in the model dtype.
+        const dense = Math.max(0, baseLayers - profile.msa_sparse_layers);
+        bpt += 2 * dense * kvHeads * headDim;
+      }
       const factor = parseFloat(dget(defaults, "kv_page_alignment_factor", null) || 1.0);
       bpt *= factor;
       let src;
@@ -317,7 +341,8 @@
     };
   }
 
-  KVC.common = { GIB, DEVICE_HBM_GB, loadMemoryDefaults, normalizeModelKey, kvBytesPerToken,
-    kvDtypeBytes, isDsaMlaProfile, countDsaIndexerLayers, resolveKvHeads, isVlConfig,
+  KVC.common = {
+    dsaWidths, GIB, DEVICE_HBM_GB, loadMemoryDefaults, normalizeModelKey, kvBytesPerToken,
+    kvDtypeBytes, isDsaMlaProfile, hasLightningIndexer, countDsaIndexerLayers, resolveKvHeads, isVlConfig,
     classifyArchitecture, CHAT_TEMPLATE_TOKENS, chatTemplateTokens };
 })(globalThis);

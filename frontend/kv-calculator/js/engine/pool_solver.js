@@ -90,7 +90,7 @@
       { id: "g2_swa", kind: "swa", blockSize: sd.swa_block, window: sd.window, count: 2 },
       { id: "g4_c4_state", kind: "swa", blockSize: sd.c4_block, window: sd.c4_window, count: 1 },
       { id: "g5_c128_state", kind: "swa", blockSize: sd.c128_block, window: sd.c128_window, count: 1 },
-    ];
+    ].map((g, i) => ({ ...g, count: sd.partitions?.[i] ?? g.count })).filter(g => g.count);
   }
 
   function buildV41Groups(blockSize, window, swaGroups, hasStateGroup) {
@@ -125,7 +125,7 @@
   }
 
   /** 计算给定逻辑上下文长度 ctx 下全部组的私有持有块数与共享前缀块数。 */
-  function evalGroupsHeldAt(groups, ctx, specTokens, asyncOn, sharedPrefixLen, maxLen) {
+  function evalGroupsHeldAt(groups, ctx, specTokens, asyncOn, sharedPrefixLen, maxLen, prompt = 0) {
     const c = Math.max(0, Math.trunc(ctx || 0));
     const shLen = Math.max(0, Math.trunc(sharedPrefixLen || 0));
     const needSlot = needSlotTokens(c, specTokens, maxLen);
@@ -144,21 +144,33 @@
         total += cnt * h;
       } else if (g.kind === "circular_state" || g.kind === "fixed_overhead") {
         total += cnt * Math.max(0, Math.trunc(g.blocks || 0));
+        // MambaManager keeps the previous state until the new block has committed.
+        if (g.alignGroups && c > prompt) {
+          const boundary = Math.floor((c - 1) / g.blockSize) * g.blockSize;
+          if (boundary > 0 && boundary >= prompt && processedTokens(c, specTokens, asyncOn) <= boundary) {
+            total += g.alignGroups;
+          }
+        }
       }
     }
     return { total: total, shared: shared };
   }
 
   /** 精确求解解码生命周期 [L_start, L_end] 的起始持有、终态持有与周期锯齿最大峰值（O(lcm) 精确解，无近似）。 */
+  // A sampled final token is returned without another forward pass (no drafts).
+  function forwardLength(input, output, spec) {
+    return Math.max(1, input + output - Number(output > 0 && !spec));
+  }
+
   function evalDecodeLifetimeStats(groups, inputLen, outputLen, specTokens, asyncOn, sharedPrefixLen, maxLen) {
     const il = Math.max(0, Math.trunc(inputLen || 0));
     const ol = Math.max(0, Math.trunc(outputLen || 0));
     const startLen = Math.max(1, il);
     // 达到分配上限后只能回收，不再产生更高峰值。周期搜索止于上限拐点。
-    const endLen = Math.max(1, il + ol);
+    const endLen = forwardLength(il, ol, specTokens);
     const peakEnd = maxLen > 0 ? Math.max(startLen, Math.min(endLen, maxLen - 2 * specTokens)) : endLen;
-    const startRes = evalGroupsHeldAt(groups, startLen, specTokens, asyncOn, sharedPrefixLen, maxLen);
-    const endRes = evalGroupsHeldAt(groups, endLen, specTokens, asyncOn, sharedPrefixLen, maxLen);
+    const startRes = evalGroupsHeldAt(groups, startLen, specTokens, asyncOn, sharedPrefixLen, maxLen, il);
+    const endRes = evalGroupsHeldAt(groups, endLen, specTokens, asyncOn, sharedPrefixLen, maxLen, il);
 
     let hasSwa = false;
     let period = 1;
@@ -171,6 +183,19 @@
       }
     }
 
+    // The most recent transition dominates earlier ones for equal-width full + state groups.
+    const aligned = groups.find(g => g.alignGroups);
+    if (aligned && !hasSwa) {
+      const crossing = Math.floor((endLen - 1) / aligned.blockSize) * aligned.blockSize + 1;
+      const crossed = crossing > il && crossing <= endLen
+        ? evalGroupsHeldAt(groups, crossing, specTokens, asyncOn, sharedPrefixLen, maxLen, il).total : 0;
+      const peak = Math.max(startRes.total, endRes.total, crossed);
+      return {
+        start_len: startLen, end_len: endLen, start_held: startRes.total, end_held: endRes.total,
+        peak_held: peak, peak_context_len: crossed === peak ? crossing : endLen,
+        sawtooth_delta: peak - endRes.total, shared: endRes.shared,
+      };
+    }
     if (!hasSwa || ol <= 0) {
       return {
         start_len: startLen,
@@ -190,7 +215,7 @@
     let peakLen = endLen;
     const scanRange = (lo, hi) => {
       for (let L = lo; L <= hi; L++) {
-        const h = evalGroupsHeldAt(groups, L, specTokens, asyncOn, sharedPrefixLen, maxLen).total;
+        const h = evalGroupsHeldAt(groups, L, specTokens, asyncOn, sharedPrefixLen, maxLen, il).total;
         if (h > peak) {
           peak = h;
           peakLen = L;
@@ -238,7 +263,7 @@
 
     if (fullPrompt <= 0) {
       return {
-        check1: 0, check2: 0, multi_chunk_peak: 0, decode1_peak: 0,
+        check1: 0, check2: 0, multi_chunk_peak: 0, multi_chunk_gate: 0, decode1_peak: 0,
         required: 0, shared: 0, chunks: 0,
       };
     }
@@ -260,7 +285,9 @@
     const cachedTokens = hasFullGroup ? minCachedTokens : 0;
 
     // Check ①: full_sequence_must_fit (kv_cache_manager.py:508-524)
-    let check1 = admOverheadDelta;
+    const aligned = groups.find(g => g.alignGroups);
+    const initialExtra = aligned && !shLen ? 0 : admOverheadDelta;
+    let check1 = initialExtra;
     for (const g of groups) {
       const cnt = Math.max(1, Math.trunc(g.count || 1));
       if (g.kind === "full") {
@@ -277,9 +304,13 @@
     // Check ②: 首 Chunk 分配 (mnbts - draftSlots) + spec
     const privPrompt = Math.max(0, fullPrompt - cachedTokens);
     const idleBudget = mnbts > 0 ? Math.max(1, mnbts - draftSlots) : privPrompt;
-    const chunk1Main = Math.min(privPrompt, idleBudget);
+    let chunk1Main = Math.min(privPrompt, idleBudget);
+    const stateBlock = aligned?.blockSize || 0;
+    if (stateBlock && !spec && chunk1Main >= stateBlock) {
+      chunk1Main -= chunk1Main % stateBlock;
+    }
     const chunk1Need = mml > 0 ? Math.min(Math.max(0, mml - cachedTokens), chunk1Main + spec) : chunk1Main + spec;
-    let check2 = admOverheadDelta;
+    let check2 = initialExtra;
     for (const g of groups) {
       const cnt = Math.max(1, Math.trunc(g.count || 1));
       if (g.kind === "full" || g.kind === "swa") {
@@ -291,21 +322,41 @@
 
     // 多 Chunk 逐步推进（scheduler.py:808: 每运行 Decode 占用 1 + spec + draftSlots）
     const decodeSlotCost = 1 + spec + draftSlots;
-    const stepBudget = mnbts > 0
+    let stepBudget = mnbts > 0
       ? Math.max(1, mnbts - draftSlots - runningDecodes * decodeSlotCost)
       : privPrompt;
-    const totalChunks = fullPrompt > cachedTokens
-      ? cdiv(fullPrompt - cachedTokens, stepBudget) : 0;
+    // Scheduler._mamba_block_aligned_split stops at the last cacheable boundary.
+    const splitAlign = stateBlock && !spec && stepBudget >= stateBlock;
+    if (splitAlign) stepBudget -= stepBudget % stateBlock;
+    const tail = splitAlign ? privPrompt % stateBlock : 0;
+    // A sub-block prefill budget must stop at every state boundary. For example,
+    // block=640 and budget=512 split 1280 tokens into 512,128,512,128.
+    const subBlock = stateBlock && !spec && stepBudget < stateBlock && stepBudget > 0;
+    const perBlock = subBlock ? cdiv(stateBlock, stepBudget) : 0;
+    const totalChunks = subBlock
+      ? Math.floor(privPrompt / stateBlock) * perBlock + cdiv(privPrompt % stateBlock, stepBudget)
+      : privPrompt ? cdiv(privPrompt - tail, stepBudget) + Number(tail > 0) : 0;
+    function chunkEnd(k) {
+      if (k <= 0) return cachedTokens;
+      if (k >= totalChunks) return fullPrompt;
+      return cachedTokens + (subBlock
+        ? Math.floor(k / perBlock) * stateBlock + (k % perBlock) * stepBudget
+        : Math.min(privPrompt - tail, k * stepBudget));
+    }
+    let allocationPeak = 0;
     function evalChunkAt(k) {
-      const computed = cachedTokens + (k - 1) * stepBudget;
-      const step = (k < totalChunks) ? stepBudget : (fullPrompt - computed);
-      const prevStep = (k === 1) ? 0 : stepBudget;
+      const computed = chunkEnd(k - 1);
+      const step = chunkEnd(k) - computed;
+      const prevStep = computed - chunkEnd(k - 2);
       const isLast = (k === totalChunks);
       const needRaw = computed + step + (isLast ? spec : 0);
       const need = mml > 0 ? Math.min(mml, needRaw) : needRaw;
       const proc = asyncOn ? Math.max(0, computed - prevStep) : computed;
 
-      let stepBlocks = admOverheadDelta;
+      // AscendMambaManager adds one check-only block per group on continuation.
+      let stepBlocks = aligned && !spec
+        ? (k === 1 ? initialExtra : aligned.alignGroups * (1 + Number(computed % stateBlock === 0)))
+        : admOverheadDelta;
       for (const g of groups) {
         const cnt = Math.max(1, Math.trunc(g.count || 1));
         if (g.kind === "full") {
@@ -322,13 +373,15 @@
           stepBlocks += cnt * Math.max(0, Math.trunc(g.blocks || 0));
         }
       }
+      const checkOnly = k > 1 && aligned && !spec ? aligned.alignGroups : 0;
+      allocationPeak = Math.max(allocationPeak, stepBlocks - checkOnly);
       return stepBlocks;
     }
 
     let multiChunkPeak = 0;
     const chunks = totalChunks;
     const lastChunkLen = totalChunks > 0
-      ? (fullPrompt - (cachedTokens + (totalChunks - 1) * stepBudget)) : 0;
+      ? fullPrompt - chunkEnd(totalChunks - 1) : 0;
     if (totalChunks <= 4096) {
       for (let k = 1; k <= totalChunks; k++) {
         const b = evalChunkAt(k);
@@ -382,7 +435,8 @@
     return {
       check1: check1,
       check2: check2,
-      multi_chunk_peak: multiChunkPeak,
+      multi_chunk_peak: allocationPeak,
+      multi_chunk_gate: multiChunkPeak,
       decode1_peak: decode1Peak,
       required: Math.max(check1, check2, multiChunkPeak),
       shared: shared,
@@ -454,46 +508,24 @@
     }
     const upperBound = mml > 0 ? mml : Math.min(16777216, U * maxBs);
 
-    function fits(L) {
-      if (L <= 0) return true;
+    const aligned = groups.find(g => g.alignGroups);
+    function admission(L) {
+      if (aligned) return evalAdmissionAndChunkPeak(groups, L, 0, o).required;
       let check1 = admOverheadDelta;
       for (const g of groups) {
         const cnt = Math.max(1, Math.trunc(g.count || 1));
-        if (g.kind === "full") {
-          check1 += cnt * cdiv(L, Math.max(1, Math.trunc(g.blockSize || 1)));
-        } else if (g.kind === "swa") {
-          check1 += cnt * swaAdmissionBlocks(L, g.blockSize, g.window, inFlightCap, mml);
-        } else if (g.kind === "circular_state" || g.kind === "fixed_overhead") {
-          check1 += cnt * Math.max(0, Math.trunc(g.blocks || 0));
-        }
+        if (g.kind === "full") check1 += cnt * cdiv(L, Math.max(1, Math.trunc(g.blockSize || 1)));
+        else if (g.kind === "swa") check1 += cnt * swaAdmissionBlocks(L, g.blockSize, g.window, inFlightCap, mml);
+        else if (g.kind === "circular_state" || g.kind === "fixed_overhead") check1 += cnt * Math.max(0, Math.trunc(g.blocks || 0));
       }
-      if (check1 > U) return false;
-      const held = evalDecodeLifetimeStats(groups, 1, L - 1, spec, asyncOn, 0, mml).peak_held;
-      return held <= U;
+      return check1;
     }
-
-    if (!fits(1)) {
-      return { max_tokens: 0, check1_blocks: U + 1, held_blocks: U + 1, capped_by_max_model_len: false };
+    function fits(L) {
+      return admission(L) <= U && evalDecodeLifetimeStats(groups, 1, L - 1, spec, asyncOn, 0, mml).peak_held <= U;
     }
-    let lo = 1;
-    let hi = upperBound;
-    if (fits(hi)) {
-      lo = hi;
-    } else {
-      while (lo < hi) {
-        const mid = Math.floor((lo + hi + 1) / 2);
-        if (fits(mid)) lo = mid;
-        else hi = mid - 1;
-      }
-    }
-
-    let check1AtLo = admOverheadDelta;
-    for (const g of groups) {
-      const cnt = Math.max(1, Math.trunc(g.count || 1));
-      if (g.kind === "full") check1AtLo += cnt * cdiv(lo, Math.max(1, Math.trunc(g.blockSize || 1)));
-      else if (g.kind === "swa") check1AtLo += cnt * swaAdmissionBlocks(lo, g.blockSize, g.window, inFlightCap, mml);
-      else if (g.kind === "circular_state" || g.kind === "fixed_overhead") check1AtLo += cnt * Math.max(0, Math.trunc(g.blocks || 0));
-    }
+    const lo = maxPrefillLength(upperBound, groups, spec, false, fits);
+    if (!lo) return { max_tokens: 0, check1_blocks: U + 1, held_blocks: U + 1, capped_by_max_model_len: false };
+    const check1AtLo = admission(lo);
     const heldAtLo = evalDecodeLifetimeStats(groups, 1, lo - 1, spec, asyncOn, 0, mml).peak_held;
 
     return {
@@ -618,6 +650,18 @@
     return lo;
   }
 
+  // align 在整块末尾可省去尾批，整块与带尾批的准入开销分别单调。
+  // 先搜索可行的最大整块，再检查紧接着的尾段。P 节点可能截去最后一个输入 token。
+  function maxPrefillLength(limit, groups, spec, truncate, fits) {
+    const block = !spec && groups.find(g => g.alignGroups)?.blockSize;
+    if (!block) return binarySearchMaxSeq(limit, fits);
+    const shift = Number(truncate);
+    const count = binarySearchMaxSeq(Math.floor((limit - shift) / block), k => fits(k * block + shift));
+    const base = count ? count * block + shift : 0;
+    const end = Math.min(limit, (count + 1) * block + shift - 1);
+    return base + binarySearchMaxSeq(end - base, offset => fits(base + offset));
+  }
+
   /** 分别二分求解 PD 分离模式下 P 节点与 D 节点的单请求「可容纳最长 token」。 */
   function solveMaxSingleSeqLenPD(groups, usableBlocks, opts) {
     const U = Math.max(0, Math.trunc(usableBlocks || 0));
@@ -652,7 +696,8 @@
       const held = evalPrefillResidentBlocks(groups, effL, 0).total;
       return { adm, held };
     }
-    const pMax = binarySearchMaxSeq(upperBound, (L) => {
+    // A block-aligned last chunk may need fewer pages than a split tail.
+    const pMax = maxPrefillLength(upperBound, groups, spec, needTruncate, (L) => {
       const m = pMetrics(L);
       return m.adm <= U && m.held <= U;
     });
@@ -691,7 +736,7 @@
     const o = Math.max(0, Math.trunc(output || 0));
     if (p + o <= 0) return [];
     const startCtx = Math.max(1, p);
-    const endCtx = startCtx + o;
+    const endCtx = forwardLength(startCtx, o, spec);
     let minBs = 128;
     for (const g of groups) {
       if ((g.kind === "full" || g.kind === "swa") && g.blockSize > 0) {
@@ -701,7 +746,7 @@
     const pts = new Set([startCtx, endCtx]);
     const nGrid = o > 0 ? 24 : 0;
     for (let i = 1; i < nGrid; i++) {
-      pts.add(startCtx + Math.round((o * i) / nGrid));
+      pts.add(startCtx + Math.round(((endCtx - startCtx) * i) / nGrid));
     }
     const pk = Math.trunc(peakCtx || 0);
     if (pk >= startCtx && pk <= endCtx) {
@@ -715,7 +760,7 @@
     const sorted = Array.from(pts).sort((a, b) => a - b);
     return sorted.map((ctx) => ({
       ctx,
-      held: evalGroupsHeldAt(groups, ctx, spec, asyncOn, 0, maxLen).total,
+      held: evalGroupsHeldAt(groups, ctx, spec, asyncOn, 0, maxLen, p).total,
       is_peak: ctx === pk,
     }));
   }
@@ -848,6 +893,7 @@
         check1_blocks: pAdmInfo.check1,
         check2_blocks: pAdmInfo.check2,
         multi_chunk_peak_blocks: pAdmInfo.multi_chunk_peak,
+        multi_chunk_gate_blocks: pAdmInfo.multi_chunk_gate,
         admission_required_blocks: pAdm,
         resident_held_blocks: pHeld,
         resident_detail: {
@@ -856,7 +902,7 @@
           state_blocks: pRes.state_blocks,
           overhead_blocks: pRes.overhead_blocks,
         },
-        chunks_per_request: chunksPerReq,
+        chunks_per_request: pAdmInfo.chunks ?? chunksPerReq,
         step_budget: stepBudget,
         single_step_batch_cap: singleStepBatchCap,
         blocks_fit_per_rank: pFitRank,

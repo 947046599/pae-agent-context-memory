@@ -585,6 +585,7 @@
       if (sparseLayers > 0) {
         _msaMeta = {
           msa_sparse_layers: sparseLayers,
+          msa_sparse_freq: freq?.slice(0, layers),
           msa_index_head_dim: Math.trunc(_sac.sparse_index_dim || dget(inner, "index_head_dim", null) || 128),
           msa_index_num_key_heads: Math.trunc(dget(inner, "index_num_key_heads", null) || 1),
         };
@@ -741,6 +742,20 @@
         ? Boolean(inner.tie_word_embeddings) : null,
       layer_types: (function () {
         const lt = dget(inner, "layer_types", null);
+        if (!Array.isArray(lt) && hasLinearAttention) {
+          // Preserve the global order; PP stages can start in the middle of a run.
+          const types = Array(layers).fill("linear_attention");
+          if (Array.isArray(_lac?.full_attn_layers)) {
+            for (const id of _lac.full_attn_layers) types[id - 1] = "full_attention";
+          } else {
+            const period = Number(inner.layer_group_size || inner.full_attention_interval || (_isBailingHybrid ? 5 : 4));
+            const grouped = _isBailingHybrid ? Math.floor(layers / period) * period : layers;
+            for (let i = 0; i < layers; i++) {
+              if (i >= grouped || (i + 1) % period === 0) types[i] = "full_attention";
+            }
+          }
+          return types;
+        }
         if (!Array.isArray(lt)) return null;
         const out = [];
         for (const t of lt) out.push(String(t));

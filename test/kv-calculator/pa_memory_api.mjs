@@ -244,13 +244,14 @@ console.log("2. host_memory KV + Index Cache 展示校验:");
   // 高 KV 场景与 PD 分离双 Sheet 切换 + KPI 联动校验
   const qwenM = byName.get("Qwen3-32B");
   KVC.app = { state: { currentModel: qwenM, zeroMode: false } };
-  const highKvRes = KVC.evaluate.evaluateFromConfig({
+  const highInput = {
     model: qwenM.name, quantization: "bf16", device_type: "A2", num_npus: 4,
     input_len: 1024, output_len: 4096, chat_template: "none",
-    kv_cache_memory_gb: 48,
+    kv_cache_memory_gb: 41,
     serving: { dp: 2, tp: 2, max_model_len: 32768, max_num_batched_tokens: 8192, block_size: 128, num_speculative_tokens: 0 },
     model_config: qwenM.model_config, checkpoint_weight_gb_per_npu: 16,
-  }, {});
+  };
+  const highKvRes = KVC.evaluate.evaluateFromConfig(highInput, {});
   const highC = highKvRes.combinations[0];
   const pdHigh = highC.pd_concurrency;
   ok(Boolean(pdHigh && pdHigh.prefill && pdHigh.decode), "Qwen3-32B 产出 pd_concurrency.prefill / decode");
@@ -281,6 +282,10 @@ console.log("2. host_memory KV + Index Cache 展示校验:");
 
   // 默认激活 P 节点 Sheet
   KVC.hostMemory.setActiveTab("prefill");
+  const overflow = KVC.evaluate.evaluateFromConfig({ ...highInput, kv_cache_memory_gb: 48 }, {});
+  eq(overflow.combinations[0].runtime_meta.feasibility.physical_fit, false, "手动 KV 预算导致显存不足");
+  KVC.kpi.render(overflow);
+  eq((fakeEl("kpi-tiles").innerHTML.match(/class="kpi-value">—/g) || []).length, 2, "不可行时 P/D 隐藏并发数");
   KVC.kpi.render(highKvRes);
   KVC.hostMemory.render(highKvRes);
   const kpiP = fakeEl("kpi-tiles").innerHTML;

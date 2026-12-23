@@ -303,7 +303,7 @@
 
   function classifyTensor(name) {
     // visual.downsample 中的 "ple." 不是 PLE 条件记忆表。
-    if (/(?:^|\.)visual\.downsample\./i.test(name)) return "vision";
+    if (/(?:^|\.)(?:visual\.downsample|mlp1|vision_model\.embeddings)\./i.test(name)) return "vision";
     // Engram(n-gram 条件记忆表):
     //   - CPU offload 的超大 embedding 表(ple.* / engram.*embed* / engram.*table* / *_codes / *_scales)计入 host 内存,per_bytes=0
     //   - NPU 常驻的投影/门控参数(engram.wkv / q_weight / k_weight / short_conv / norm)留在显存(replicated)
@@ -572,6 +572,8 @@
     const name = t.name;
     if (mod === "vision") {
       if (opts.visionMode === "off") return ["off", Infinity];
+      // InternVL's projector and patch/position embeddings are ordinary torch modules.
+      if (/(?:^|\.)(?:mlp1|vision_model\.embeddings)\./i.test(name)) return ["replicated", 1];
       if (/^glm5_next(_text)?$/.test(opts.modelType) && /(?:norm\d*|downsample)\./.test(name)) return ["replicated", 1];
       if (opts.visionMode === "replicated" ||
           /(?:^|\.)(?:pos_embed|position_embedding|patch_embed|norm\d*|layernorm\d*|ln_\d+)\./i.test(name) ||
@@ -611,6 +613,8 @@
     const dsaCp = Boolean(opts.dsaCp);
     const useSequenceParallelMoe = Boolean(opts.useSequenceParallelMoe);
     const attnSharding = opts.attnSharding ? String(opts.attnSharding) : "";
+    const experts = Math.trunc(opts.numExperts || 0);
+    const localExperts = Math.ceil(experts / ep);
     const groups = new Map();
     const partition = opts.ppPartition;
     const stageBytes = partition ? partition.map(() => 0) : null;
@@ -632,6 +636,12 @@
       let divisor = divisorForKind(shardKind, tp, ep);
       const override = projectionShard(t, mod, opts, tp, shardKind);
       if (override) [shardKind, divisor] = override;
+      // expert_map_manager assigns the remainder to lower EP ranks. Budget the
+      // largest local expert count for equal-size routed experts, including scales.
+      if (shardKind === "ep" && opts.enableEp !== false && experts > 0 && experts % ep) {
+        shardKind = "ep_max";
+        divisor = experts / localExperts;
+      }
       const display = shortName(t.name.replace(/\.\d+(?=\.|$)/g, ".*")).replace(PARAM_SUFFIX, "");
       const key = [category, display, shardKind, divisor].join("|");
       let g = groups.get(key);
@@ -723,6 +733,7 @@
           else if (g.shardKind === "kv") shard = "÷KV头" + g.divisor;
           else if (g.shardKind === "qkv") shard = "Q÷TP" + tp + "，K/V÷" + opts.numKeyValueHeads;
           else if (g.shardKind === "off") shard = "未加载视觉塔";
+          else if (g.shardKind === "ep_max") shard = "最多 " + localExperts + "/" + experts + " 专家";
           else if (g.shardKind === "ep") shard = ep > 1 ? "÷EP" + ep : "全量";
           else shard = "÷TP" + tp;
           row.shard = shard;

@@ -34,7 +34,7 @@
     }
     const c = kv.combinations[0];
     const bpt = c.runtime_meta?.rank_page_bytes_per_token ?? kv.kv_bytes_per_token;
-    const pd = c.pd_concurrency;
+    const pd = c.runtime_meta?.feasibility?.feasible === false ? null : c.pd_concurrency;
     renderTiles(F.fmtTokens(c.kv_cache_size), F.fmtBytes(bpt),
       pd?.prefill?.total_concurrency, pd?.decode?.total_concurrency);
   }

@@ -189,14 +189,14 @@ const glmCfg = {
 };
 let kr = KI.compute(glmCfg, { tokens: T, sequences: S, tp: 8, modelName: "GLM-5.2" });
 eq(kr.family, "dsa_mla", "GLM 走 DSA/MLA");
-eq(kr.kvBytes, S * T * 78 * 576, "GLM KV = 8×131072×78×576 (MLA 不除以 TP)");
-eq(kr.indexBytes, S * T * 21 * (128 + 4), "GLM Index = 8×131072×21×(128+4)");
-eq(kr.total, S * T * (78 * 576 + 21 * 132), "GLM KV + Index 合计");
+eq(kr.kvBytes, S * T * 78 * 656, "GLM KV = 8×131072×78×656 (MLA 不除以 TP)");
+eq(kr.indexBytes, S * T * 21 * 256, "GLM Index = 8×131072×21×256");
+eq(kr.total, S * T * (78 * 656 + 21 * 256), "GLM KV + Index 合计");
 // 无 indexer_types 时按全 full(与 layout_glm.py 一致)
 kr = KI.compute({ num_hidden_layers: 61, kv_lora_rank: 512, qk_rope_head_dim: 64,
   index_head_dim: 128 }, { tokens: T, sequences: S, tp: 8, modelName: "DeepSeek-V3.2" });
 eq(kr.family, "dsa_mla", "DSV3.2 走 DSA/MLA");
-eq(kr.indexBytes, S * T * 61 * (128 + 4), "DSV3.2 index 层数 = 全部层(含 fp8 scale)");
+eq(kr.indexBytes, S * T * 61 * 256, "DSV3.2 index 层数 = 全部层(默认 BF16)");
 // 纯 MLA(无 index_head_dim)
 kr = KI.compute({ num_hidden_layers: 61, kv_lora_rank: 512, qk_rope_head_dim: 64 },
   { tokens: T, sequences: S, tp: 8, modelName: "DeepSeek-V3" });
@@ -258,7 +258,7 @@ kr = KI.compute({ num_hidden_layers: 60, num_key_value_heads: 4, head_dim: 128,
     sparse_attention_freq: [0, 0, 0].concat(Array(57).fill(1)) } },
   { tokens: T, sequences: S, tp: 8, modelName: "MiniMax-M3" });
 eq(kr.family, "minimax_msa", "MiniMax M3 走 MSA");
-eq(kr.kvBytes, S * T * 60 * 2 * 1 * 128, "M3 KV");
+eq(kr.kvBytes, S * T * (57 + 3 * 2) * 2 * 1 * 128, "M3 KV 密集层保留 BF16");
 eq(kr.indexBytes, S * T * 57 * 128, "M3 index = 57 个 sparse 层");
 // standard GQA
 kr = KI.compute({ num_hidden_layers: 64, num_key_value_heads: 8, head_dim: 128 },

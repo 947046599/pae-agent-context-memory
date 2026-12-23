@@ -10,19 +10,9 @@
     const maxModelLen = opts.maxModelLen !== undefined ? opts.maxModelLen : null;
     const runtimeSpecTokens = opts.runtimeSpecTokens || 0;
     if (profile?.model_type === "glm5_next_text") return null;
-    const enableSparseSfaC8 = opts.enableSparseSfaC8 || false;
-    const enableSparseLiC8 = opts.enableSparseLiC8 || false;
-    const deviceFamily = opts.deviceFamily !== undefined ? opts.deviceFamily : null;
-    const kvCacheDtype = opts.kvCacheDtype !== undefined ? opts.kvCacheDtype : "auto";
-
-    // A5 (Ascend950):sparse c8 + DSA-CP 不支持 —— 照抄 vllm-ascend platform.py 报错语义。
-    if (String(deviceFamily || "").toUpperCase() === "A5" && (enableSparseSfaC8 || enableSparseLiC8)) {
-      throw new Error(
-        "enable_sparse_sfa_c8/enable_sparse_li_c8 are not supported on A5 "
-        + "(Ascend950): vllm-ascend platform.py:726 raises on sparse C8 + DCP; "
-        + "A5 uses the fused CKV quant sparse attention path, which this tool "
-        + "does not model. Remove the c8 flags or run on A2/A3.");
-    }
+    const kvCacheDtype = String(opts.kvCacheDtype || "auto").toLowerCase();
+    const packed = Boolean(opts.enableSparseSfaC8) || ["int8", "fp8"].includes(kvCacheDtype);
+    const indexDtype = opts.indexerKvDtype || (opts.enableSparseLiC8 ? "int8" : "auto");
     const indexHeadDim = Math.trunc(dget(profile, "index_head_dim", null) || 0);
     const isDsaModel = KVC.common && KVC.common.isDsaMlaProfile
       ? KVC.common.isDsaMlaProfile(profile)
@@ -47,37 +37,10 @@
     const mtpLayers = runtimeSpecTokens > 0
       ? Math.trunc(dget(profile, "mtp_num_layers", null) || 0) : 0;
 
-    // KV 缓存精度:--kv-cache-dtype 对所有模型生效(fp8 时 KV 元素减半)。
-    const baseDtypeB = Math.trunc(dget(defaults, "kv_dtype_bytes_default", 2));
-    const dtypeB = KVC.common.kvDtypeBytes
-      ? KVC.common.kvDtypeBytes(kvCacheDtype, baseDtypeB)
-      : baseDtypeB;
-    const c8KDtypeB = 1;    // int8 (A2)
-    const c8ScaleDtypeB = 2; // fp16 (A2)
-    const replicatedIndexerSize = 1;
-
+    // AscendSFAIndexerCacheSpec uses the model dtype for auto, even with packed main KV.
+    const { mainPerTok, indexerKPerTok, indexerScalePerTok } = KVC.common.dsaWidths(
+      kvLoraRank, qkRopeHeadDim, indexHeadDim, packed, indexDtype);
     const block = Math.trunc(blockSize);
-
-    // 每层 page_size_bytes(block × 1 head × per-token dims)。k=kv_lora_rank,v=qk_rope。
-    let mainPerTok = (kvLoraRank + qkRopeHeadDim) * dtypeB;
-    let indexerKPerTok = indexHeadDim * replicatedIndexerSize * c8KDtypeB;
-    let indexerScalePerTok = replicatedIndexerSize * c8ScaleDtypeB;
-
-    if (enableSparseSfaC8) {
-      mainPerTok = (kvLoraRank + qkRopeHeadDim) * c8KDtypeB;
-      const idxDtypeB = enableSparseLiC8 ? c8KDtypeB : dtypeB;
-      indexerKPerTok = indexHeadDim * replicatedIndexerSize * idxDtypeB;
-      indexerScalePerTok = (enableSparseLiC8 && indexHeadDim > 0)
-        ? replicatedIndexerSize * c8ScaleDtypeB
-        : (idxDtypeB === 1 && indexHeadDim > 0
-          ? replicatedIndexerSize * Math.max(1, Math.floor(indexHeadDim / 128)) * 4 : 0);
-    } else if (!enableSparseLiC8) {
-      // plain(无 c8):indexer K = 主 dtype;fp8(1B) 时按 DeepseekV32IndexerCache 配 4B fp32 scale / 128-dim block。
-      indexerKPerTok = indexHeadDim * replicatedIndexerSize * dtypeB;
-      indexerScalePerTok = (dtypeB === 1 && indexHeadDim > 0)
-        ? replicatedIndexerSize * Math.max(1, Math.floor(indexHeadDim / 128)) * 4 : 0;
-    }
-
     const fullPage = block * (mainPerTok + indexerKPerTok + indexerScalePerTok);
     const sharedPage = block * mainPerTok;
     // vllm/model_executor/models/deepseek_v2.py:1164:
@@ -111,8 +74,9 @@
       typical_length: seqLen,
       num_blocks_per_request: nbprAdmission,
       typical_num_blocks_per_request: nbprTypical,
-      c8_mode: enableSparseSfaC8 ? "sfa+li" : (enableSparseLiC8 ? "li" : "none"),
-      dtypes: { main: dtypeB, indexer_k: c8KDtypeB, indexer_scale: c8ScaleDtypeB },
+      c8_mode: packed ? (indexDtype === "auto" ? "sfa" : "sfa+li") : (indexDtype === "auto" ? "none" : "li"),
+      dtypes: { main: packed ? 1 : 2, indexer_k: indexerKPerTok / (indexHeadDim || 1),
+        indexer_scale: indexerScalePerTok, indexer: indexDtype },
     };
   }
 

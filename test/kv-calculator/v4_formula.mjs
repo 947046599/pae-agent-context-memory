@@ -186,12 +186,11 @@ console.log("DeepSeek-V4.1-Flash-1017(DP8/TP1/EP8/16k+1k/util0.6) 结构口径:"
     kv_cache_memory_gb: 2.83, kv_cache_dtype: "bf16",
   }), {}).combinations[0];
   eq(dtAuto.bytes_per_block, 462848, "V4.1 auto/fp8 → packed 页 462,848 B");
-  // 非 packed 分支: indexer 走 int8+fp16 scale(130 B/token)，
-  // 且 deepseek_v41/indexer.py:97 仅在 uses_a5_packed_cache() 时创建 k_cache_folded → bf16 下 folded=0。
-  eq(dtBf16.bytes_per_block, 540928, "V4.1 bf16 → 非 packed 页 540,928 B（无 folded）");
+  // uses_a5_packed_cache() 按硬件判断，显式 bf16 也保留 folded cache。
+  eq(dtBf16.bytes_per_block, 462848, "V4.1 A5 bf16 仍使用 packed 页");
   eq(dtBf16.v41_layout.tuple_slots.map((s) => s.capacity).join(","),
-    "131072,131072,131072,147712", "V4.1 bf16 → slot3 = mla1(131,072)+idx1(16,640)+folded(0)");
-  eq(dtBf16.num_blocks < dtAuto.num_blocks, true, "V4.1 bf16 页更大 → num_blocks 更少");
+    "131072,131072,131072,69632", "V4.1 A5 packed slot 宽度");
+  eq(dtBf16.num_blocks, dtAuto.num_blocks, "V4.1 A5 同预算同块数");
 
   // async scheduling:对所有分支都改在飞批次深度
   const asyncOn = KVC.evaluate.evaluateFromConfig(Object.assign({}, input, {
@@ -773,7 +772,7 @@ console.log("跨家族并发精度与混合架构校验:");
     serving: { tp: 8, max_model_len: 32768, block_size: 16, num_speculative_tokens: 0 },
     model_config: qwen3.model_config, checkpoint_weight_gb_per_npu: 10,
   }, {}).combinations[0];
-  eq(q3Bs16.block_size, 16, "非 Mamba 模型尊重显式 serving.block_size=16");
+  eq(q3Bs16.block_size, 128, "Ascend refresh_block_size 覆盖 16");
 
   // 5) Kimi-K3 / Ling-2.5-1T / Ling-3.0-flash: MLA+KDA 混合层切分、kv_bytes_per_token 与 block_size
   //    spec=0 时 MTP 不建 KV：Ling-3.0-flash 10 full + 32 linear → ceil(32/10) = 4 组
@@ -816,11 +815,9 @@ console.log("跨家族并发精度与混合架构校验:");
   // 有效长上下文每 token KV 仅含 12 个 full 层 (49,152 B)，全层静态 45 层保留在 all_layers_kv_bytes_per_token (184,320 B)
   eq(rS35.kv_bytes_per_token, 12 * 2 * 8 * 128 * 2, "Step-3.5-Flash 有效长上下文 kv_bytes_per_token = 12 full 层 (49,152 B)");
   eq(cS35.all_layers_kv_bytes_per_token, 45 * 2 * 8 * 128 * 2, "Step-3.5-Flash 全层静态 KV = 45 层 (184,320 B)");
-  eq(cS35.block_size, 16, "Step-3.5-Flash 尊重 serving.block_size=16");
-  eq(cS35.bytes_per_block, 16 * 12 * 512, "Step-3.5-Flash bytes_per_block = bs(16)×group(12)×512");
-  // SWA(512) 每组仅持有 cdiv(17408,16) - floor((17408-1-512)/16) = 1088 - 1055 = 33 块，3 组 = 99
-  // Full 组持有 1088 块 → total steady = 1187 (非全层 4080 块)
-  eq(cS35.effective_concurrency.sweep[0].steady_blocks, 1187, "Step-3.5-Flash SWA 回收后 steady_blocks = 1,187");
+  eq(cS35.block_size, 128, "Step-3.5-Flash 默认启用 chunked prefill 的有效块长");
+  eq(cS35.bytes_per_block, 128 * 12 * 512, "Step-3.5-Flash 每块 12 个 full 层");
+  eq(cS35.effective_concurrency.sweep[0].steady_blocks, 136 + 3 * 5, "Step-3.5-Flash SWA 回收后 steady_blocks");
 
   const step5 = findModel("Step-5-Preview");
   const rS5 = KVC.evaluate.evaluateFromConfig({
