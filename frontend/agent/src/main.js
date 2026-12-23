@@ -9,6 +9,7 @@ import {
 import {
   adjustSummaryCovered, buildSummaryPrompt, parseSummaryText,
 } from './conversation_summary.js';
+import { contextCaps, SUMMARY_TRIGGER_RATIO } from './context_budget.js';
 
 // SDK 默认把运行轨迹（含工具返回的算子名与耗时）上报到 OpenAI tracing，与「数据不出浏览器」冲突。
 setTracingDisabled(true);
@@ -21,14 +22,6 @@ function paeUrl(path) {
 const MAX_TURNS = 16;
 const SNAP_HOT = 8;
 const SKILL_BODY_CAP = 4000;
-/**
- * 可变上下文总预算（字符）：快照 + Skill 正文 + 对话历史 + fetch 暂存。
- * 只改 CONTEXT_BUDGET 即可整体缩放；下方比例决定切分。SYSTEM 固定开销另算。
- */
-const CONTEXT_BUDGET = 48 * 1024;
-const BUDGET_RATIO = { snap: 0.30, skill: 0.15, history: 0.30, fetch: 0.25 };
-/** 历史字符数超过 history 预算的这个比例时，生成/更新对话摘要 */
-const SUMMARY_TRIGGER_RATIO = 0.6;
 /** 有新消息达到这个条数才重新摘要一次 */
 const SUMMARY_MIN_UNCOVERED = 4;
 /** read_fetch 单页默认字符数 */
@@ -128,15 +121,6 @@ let fetchScratchSeq = 0;
 let conversations = [];
 let activeConvId = '';
 const skillCache = {};
-
-function contextCaps() {
-  return {
-    snap: Math.floor(CONTEXT_BUDGET * BUDGET_RATIO.snap),
-    skill: Math.floor(CONTEXT_BUDGET * BUDGET_RATIO.skill),
-    history: Math.floor(CONTEXT_BUDGET * BUDGET_RATIO.history),
-    fetch: Math.floor(CONTEXT_BUDGET * BUDGET_RATIO.fetch),
-  };
-}
 
 function agentStore() {
   try {
