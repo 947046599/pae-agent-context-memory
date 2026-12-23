@@ -6,6 +6,9 @@ import {
   loadConversations, saveConversations, migrateLegacySession, newConversation, titleFromHistory, relativeTime,
   removeConversation,
 } from './conversation_store.js';
+import {
+  adjustSummaryCovered, buildSummaryPrompt, parseSummaryText,
+} from './conversation_summary.js';
 
 // SDK 默认把运行轨迹（含工具返回的算子名与耗时）上报到 OpenAI tracing，与「数据不出浏览器」冲突。
 setTracingDisabled(true);
@@ -24,6 +27,10 @@ const SKILL_BODY_CAP = 4000;
  */
 const CONTEXT_BUDGET = 48 * 1024;
 const BUDGET_RATIO = { snap: 0.30, skill: 0.15, history: 0.30, fetch: 0.25 };
+/** 历史字符数超过 history 预算的这个比例时，生成/更新对话摘要 */
+const SUMMARY_TRIGGER_RATIO = 0.6;
+/** 有新消息达到这个条数才重新摘要一次 */
+const SUMMARY_MIN_UNCOVERED = 4;
 /** read_fetch 单页默认字符数 */
 const FETCH_PAGE_CHARS = 4000;
 /** session 内最多保留几篇抓取全文 */
@@ -227,8 +234,54 @@ function chatHistoryToInput(msgs) {
 function appendChatTurn(userText, assistantText) {
   chatHistory.push({ role: 'user', content: String(userText || '') });
   chatHistory.push({ role: 'assistant', content: String(assistantText || '') });
+  const before = chatHistory.length;
   chatHistory = trimChatHistory(chatHistory, 0);
+  adjustSummaryOnTrim(before - chatHistory.length);
   persistSession();
+}
+
+function adjustSummaryOnTrim(dropped) {
+  if (!dropped) return;
+  const conv = currentConversation();
+  if (!conv || !conv.summary) return;
+  conv.summary = adjustSummaryCovered(conv.summary, dropped);
+}
+
+function currentSummaryBlock() {
+  const conv = currentConversation();
+  const s = conv && conv.summary;
+  if (!s) return '';
+  const brief = { topic: s.topic, conclusions: s.conclusions, context: s.context, openQuestions: s.openQuestions };
+  return '\n\n## 本对话早前内容摘要（较早的历史消息被裁剪后以此为准；与最近原文冲突时以原文为准）\n```json\n'
+    + JSON.stringify(brief) + '\n```';
+}
+
+/** 历史达到阈值时把较早的对话压成结构化摘要；失败不影响本轮回答，下次再试。 */
+async function maybeSummarize() {
+  const conv = currentConversation();
+  if (!conv) return;
+  if (chatHistoryChars(chatHistory) < Math.floor(contextCaps().history * SUMMARY_TRIGGER_RATIO)) return;
+  const covered = conv.summary ? conv.summary.covered || 0 : 0;
+  if (conv.summary && chatHistory.length - covered < SUMMARY_MIN_UNCOVERED) return;
+  try {
+    const prompt = buildSummaryPrompt(conv.summary, chatHistory);
+    const client = new OpenAI({
+      apiKey: 'browser',
+      baseURL: apiBase(),
+      dangerouslyAllowBrowser: true,
+      defaultHeaders: { 'X-PAE-Session': chatHistorySid },
+    });
+    const resp = await client.chat.completions.create({ model: 'profiling', messages: prompt.messages });
+    const raw = resp && resp.choices && resp.choices[0] && resp.choices[0].message && resp.choices[0].message.content;
+    const parsed = parseSummaryText(raw);
+    if (!parsed) return;
+    const target = conversations.find((c) => c.id === conv.id);
+    if (!target) return;
+    target.summary = { ...parsed, covered: chatHistory.length, updatedAt: Date.now() };
+    persistSession();
+  } catch (e) {
+    // 摘要失败不影响对话；保留旧摘要，下次达到条件再试
+  }
 }
 
 function storeFetchScratch(data) {
@@ -707,6 +760,7 @@ function systemWithSnap(snap) {
     snapJson = snapJson.slice(0, Math.max(0, caps.snap - 20)) + '…[truncated]';
   }
   return SYSTEM + extra
+    + currentSummaryBlock()
     + '\n\n## 当前快照\n```json\n' + snapJson + '\n```'
     + formatFetchScratchBlock(caps.fetch);
 }
@@ -1702,6 +1756,7 @@ function mount() {
       const md = window.PA && window.PA.md;
       if (md && md.render) pending.innerHTML = md.render(out);
       else pending.textContent = out;
+      await maybeSummarize();
     } catch (err) {
       cancelPaint();
       pending.className = 'pae-chat-msg err';

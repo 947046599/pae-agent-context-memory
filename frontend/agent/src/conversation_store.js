@@ -1,4 +1,5 @@
 import { clearSession, loadSession, sanitizeState } from './session_store.js';
+import { normalizeSummary } from './conversation_summary.js';
 
 export const CONVERSATION_VERSION = 1;
 export const MAX_CONVERSATIONS = 30;
@@ -34,7 +35,7 @@ export function titleFromHistory(history) {
 
 export function newConversation(now) {
   const t = now == null ? Date.now() : now;
-  return { id: makeConversationId(), title: '新对话', createdAt: t, updatedAt: t, history: [], skills: [], fetch: [] };
+  return { id: makeConversationId(), title: '新对话', createdAt: t, updatedAt: t, history: [], skills: [], fetch: [], summary: null };
 }
 
 export function relativeTime(ts, now) {
@@ -65,7 +66,7 @@ function repairList(list, now) {
     const created = Number.isFinite(+raw.createdAt) ? +raw.createdAt : now;
     const updated = Number.isFinite(+raw.updatedAt) ? +raw.updatedAt : created;
     const title = text(raw.title).replace(/\s+/g, ' ').trim().slice(0, 60) || '新对话';
-    out.push({ id, title, createdAt: created, updatedAt: updated, ...state });
+    out.push({ id, title, createdAt: created, updatedAt: updated, ...state, summary: normalizeSummary(raw.summary) });
   }
   out.sort((a, b) => b.updatedAt - a.updatedAt);
   return out.slice(0, MAX_CONVERSATIONS);
