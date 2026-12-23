@@ -16,6 +16,7 @@ node test/agent/conversation_summary.js
 node test/agent/context_budget.js
 node test/agent/tool_result_guard.js
 node test/agent/snapshot_view.js
+node test/agent/system_prompt.js
 node test/workload-analysis/test.js
 node test/workload-analysis/fixture_rank.js
 node test/kv-calculator/unit.mjs
