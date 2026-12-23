@@ -37,6 +37,21 @@ export function newConversation(now) {
   return { id: makeConversationId(), title: '新对话', createdAt: t, updatedAt: t, history: [], skills: [], fetch: [] };
 }
 
+export function relativeTime(ts, now) {
+  const t = Number.isFinite(+ts) ? +ts : 0;
+  const n = now == null ? Date.now() : now;
+  const diff = Math.max(0, n - t);
+  if (diff < 60 * 1000) return '刚刚';
+  const min = Math.floor(diff / 60000);
+  if (min < 60) return min + ' 分钟前';
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return hr + ' 小时前';
+  const day = Math.floor(hr / 24);
+  if (day < 30) return day + ' 天前';
+  const d = new Date(t);
+  return (d.getMonth() + 1) + '月' + d.getDate() + '日';
+}
+
 // 标题目录与列表都按 updatedAt 倒序；activeId 失效时回退到最近更新的一条。
 function repairList(list, now) {
   const seen = new Set();

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {
   CONVERSATION_VERSION, MAX_CONVERSATIONS, conversationsKey, newConversation,
-  titleFromHistory, loadConversations, saveConversations, migrateLegacySession,
+  titleFromHistory, loadConversations, saveConversations, migrateLegacySession, relativeTime,
 } from '../../frontend/agent/src/conversation_store.js';
 import { sessionKey, SESSION_VERSION } from '../../frontend/agent/src/session_store.js';
 
@@ -24,6 +24,18 @@ assert.equal(titleFromHistory([{ role: 'assistant', content: 'x' }]), '新对话
 assert.equal(titleFromHistory([{ role: 'user', content: '  当前 chunk   最耗时的算子？ ' }]), '当前 chunk 最耗时的算子？');
 assert.equal(titleFromHistory([{ role: 'user', content: '很'.repeat(60) }]).length, 29, '超长标题截断为 28 字加省略号');
 assert.ok(titleFromHistory([{ role: 'user', content: '很'.repeat(60) }]).endsWith('…'));
+
+// 历史列表里的相对时间
+const T = 1700000000000;
+assert.equal(relativeTime(T, T + 5000), '刚刚');
+assert.equal(relativeTime(T, T + 60000), '1 分钟前');
+assert.equal(relativeTime(T, T + 59 * 60000), '59 分钟前');
+assert.equal(relativeTime(T, T + 3600000), '1 小时前');
+assert.equal(relativeTime(T, T + 23 * 3600000), '23 小时前');
+assert.equal(relativeTime(T, T + 24 * 3600000), '1 天前');
+assert.equal(relativeTime(T, T + 29 * 86400000), '29 天前');
+assert.match(relativeTime(T, T + 40 * 86400000), /^\d+月\d+日$/, '超过 30 天显示日期');
+assert.equal(relativeTime(T, T - 1000), '刚刚', '时钟漂移不显示负数');
 
 // 新建
 const c0 = newConversation(1000);

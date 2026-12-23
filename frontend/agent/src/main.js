@@ -3,7 +3,7 @@ import OpenAI from 'openai';
 import { z } from 'zod';
 import { normalizeCardArgs } from './card_arg.js';
 import {
-  loadConversations, saveConversations, migrateLegacySession, newConversation, titleFromHistory,
+  loadConversations, saveConversations, migrateLegacySession, newConversation, titleFromHistory, relativeTime,
 } from './conversation_store.js';
 
 // SDK 默认把运行轨迹（含工具返回的算子名与耗时）上报到 OpenAI tracing，与「数据不出浏览器」冲突。
@@ -1383,20 +1383,36 @@ function ensureChatInputStyle() {
     '#chatMount .pae-chat-form textarea::-webkit-input-placeholder {',
     '  color:var(--placeholder)!important;opacity:1!important;-webkit-text-fill-color:var(--placeholder)!important;',
     '}',
-    '#chatMount .pae-chat-convbar{',
-    '  flex:none;display:flex;gap:8px;align-items:center;padding:8px 12px 0;',
+    '.chat-head .pae-head-actions{display:flex;align-items:center;gap:4px;flex:none;}',
+    '.chat-head .pae-head-btn{',
+    '  flex:none;width:30px;height:30px;padding:0;display:inline-flex;align-items:center;justify-content:center;',
+    '  border-radius:9px;border:1px solid transparent;background:transparent;color:var(--fg2);cursor:pointer;',
     '}',
-    '#chatMount .pae-chat-convsel{',
-    '  flex:1;min-width:0;height:34px;padding:0 10px;border-radius:10px;font-size:13px;',
-    '  background:var(--bg0);color:var(--input-fg);border:1px solid var(--bd);outline:none;',
-    '}',
-    '#chatMount .pae-chat-convsel:focus{border-color:var(--acc);}',
-    '#chatMount .pae-chat-new{',
-    '  flex:none;height:34px;padding:0 12px;border-radius:10px;font-size:13px;white-space:nowrap;',
-    '  background:transparent;border:1px solid var(--bd);color:var(--input-fg);cursor:pointer;',
-    '}',
-    '#chatMount .pae-chat-new:hover{border-color:var(--acc);color:var(--acc);}',
-    '#chatMount .pae-chat-new:disabled,#chatMount .pae-chat-convsel:disabled{opacity:.5;cursor:not-allowed;}',
+    '.chat-head .pae-head-btn:hover{background:var(--bg2);color:var(--fg);border-color:var(--bd);}',
+    '.chat-head .pae-head-btn:disabled{opacity:.45;cursor:not-allowed;}',
+    '.chat-head .pae-head-btn svg{width:16px;height:16px;display:block;}',
+    '#chatMount .pae-chat-history{display:none;flex:1;min-height:0;flex-direction:column;}',
+    '#chatMount .pae-chat.hist-open .pae-chat-history{display:flex;}',
+    '#chatMount .pae-chat.hist-open .pae-chat-hint,',
+    '#chatMount .pae-chat.hist-open .pae-chat-log,',
+    '#chatMount .pae-chat.hist-open .pae-chat-form{display:none;}',
+    '#chatMount .pae-hist-bar{padding:10px 12px 0;flex:none;}',
+    '#chatMount .pae-hist-back{background:transparent;border:0;color:var(--fg2);font-size:13px;cursor:pointer;padding:4px 6px;border-radius:8px;}',
+    '#chatMount .pae-hist-back:hover{background:var(--bg2);color:var(--fg);}',
+    '#chatMount .pae-hist-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;padding:8px 12px;}',
+    '#chatMount .pae-hist-meta{font-size:12px;color:var(--fg3);}',
+    '#chatMount .pae-hist-search{flex:1;min-width:140px;height:32px;padding:0 10px;border-radius:10px;font-size:12.5px;',
+    '  background:var(--bg0);color:var(--input-fg);border:1px solid var(--bd);outline:none;}',
+    '#chatMount .pae-hist-search:focus{border-color:var(--acc);}',
+    '#chatMount .pae-hist-list{flex:1;min-height:0;overflow:auto;padding:0 8px 12px;}',
+    '#chatMount .pae-hist-item{display:flex;width:100%;align-items:center;justify-content:space-between;gap:10px;',
+    '  padding:10px;border:0;border-bottom:1px solid var(--bd);background:transparent;text-align:left;cursor:pointer;border-radius:8px;}',
+    '#chatMount .pae-hist-item:hover,#chatMount .pae-hist-item.active{background:var(--bg2);}',
+    '#chatMount .pae-hist-main{min-width:0;display:flex;flex-direction:column;gap:2px;}',
+    '#chatMount .pae-hist-title{font-size:13px;font-weight:600;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+    '#chatMount .pae-hist-sub{font-size:11.5px;color:var(--fg3);}',
+    '#chatMount .pae-hist-time{flex:none;font-size:11.5px;color:var(--fg3);white-space:nowrap;}',
+    '#chatMount .pae-hist-empty{padding:18px 10px;font-size:12.5px;color:var(--fg3);text-align:center;}',
   ].join('\n');
   document.head.appendChild(st);
 }
@@ -1416,24 +1432,51 @@ function mount() {
   const box = document.createElement('textarea');
   box.placeholder = '例如：当前 chunk 最耗时的 10 个算子？';
   box.disabled = true;
-  const convbar = el('div', 'pae-chat-convbar');
-  const convSel = document.createElement('select');
-  convSel.className = 'pae-chat-convsel';
-  convSel.title = '切换对话';
-  const newBtn = el('button', 'pae-chat-new', '＋ 新对话');
+  const newBtn = el('button', 'pae-head-btn pae-head-new');
   newBtn.type = 'button';
-  newBtn.title = '新建一条空白对话';
-  convbar.appendChild(convSel);
-  convbar.appendChild(newBtn);
+  newBtn.title = '新对话';
+  newBtn.setAttribute('aria-label', '新对话');
+  newBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>';
+  const histBtn = el('button', 'pae-head-btn pae-head-hist');
+  histBtn.type = 'button';
+  histBtn.title = '历史记录';
+  histBtn.setAttribute('aria-label', '历史记录');
+  histBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M12 7v5l3 2"/></svg>';
+  const chatHead = document.querySelector('#chat .chat-head');
+  if (chatHead && !chatHead.querySelector('.pae-head-actions')) {
+    const actions = el('div', 'pae-head-actions');
+    actions.appendChild(newBtn);
+    actions.appendChild(histBtn);
+    const hideBtn = chatHead.querySelector('#btnChatHide');
+    if (hideBtn) actions.appendChild(hideBtn);
+    chatHead.appendChild(actions);
+  }
+  const histPanel = el('div', 'pae-chat-history');
+  const histBar = el('div', 'pae-hist-bar');
+  const histBack = el('button', 'pae-hist-back', '← 返回');
+  histBack.type = 'button';
+  histBar.appendChild(histBack);
+  const histHead = el('div', 'pae-hist-head');
+  const histMeta = el('div', 'pae-hist-meta');
+  const histSearch = document.createElement('input');
+  histSearch.type = 'search';
+  histSearch.className = 'pae-hist-search';
+  histSearch.placeholder = '搜索会话标题...';
+  histHead.appendChild(histMeta);
+  histHead.appendChild(histSearch);
+  const histList = el('div', 'pae-hist-list');
+  histPanel.appendChild(histBar);
+  histPanel.appendChild(histHead);
+  histPanel.appendChild(histList);
   const send = el('button', 'primary', '发送');
   send.type = 'button';
   send.disabled = true;
   form.appendChild(box);
   form.appendChild(send);
   wrap.appendChild(hint);
-  wrap.appendChild(convbar);
   wrap.appendChild(log);
   wrap.appendChild(form);
+  wrap.appendChild(histPanel);
   host.appendChild(wrap);
 
   let ready = false;
@@ -1462,33 +1505,53 @@ function mount() {
     }
   }
 
-  function renderConvList() {
+  function renderHistoryList() {
     const sorted = conversations.slice().sort((a, b) => b.updatedAt - a.updatedAt);
-    convSel.innerHTML = '';
-    for (const c of sorted) {
-      const opt = document.createElement('option');
-      opt.value = c.id;
-      opt.textContent = c.title || '新对话';
-      convSel.appendChild(opt);
+    const total = sorted.reduce((n, c) => n + (c.history || []).length, 0);
+    histMeta.textContent = '共 ' + sorted.length + ' 个会话 · ' + total + ' 条消息';
+    const q = String(histSearch.value || '').trim().toLowerCase();
+    const shown = q ? sorted.filter((c) => (c.title || '').toLowerCase().includes(q)) : sorted;
+    histList.innerHTML = '';
+    if (!shown.length) {
+      histList.appendChild(el('div', 'pae-hist-empty', q ? '没有匹配的会话' : '没有历史对话'));
+      return;
     }
-    convSel.value = activeConvId;
+    const now = Date.now();
+    for (const c of shown) {
+      const item = el('button', 'pae-hist-item' + (c.id === activeConvId ? ' active' : ''));
+      item.type = 'button';
+      item.title = c.title || '新对话';
+      const main = el('span', 'pae-hist-main');
+      main.appendChild(el('span', 'pae-hist-title', c.title || '新对话'));
+      main.appendChild(el('span', 'pae-hist-sub', (c.history || []).length + ' 条消息 · ' + String(c.id).slice(0, 8)));
+      item.appendChild(main);
+      item.appendChild(el('span', 'pae-hist-time', relativeTime(c.updatedAt, now)));
+      item.onclick = () => {
+        showHistory(false);
+        switchConversation(c.id);
+      };
+      histList.appendChild(item);
+    }
+  }
+
+  function showHistory(open) {
+    const on = !!open;
+    wrap.classList.toggle('hist-open', on);
+    if (on) {
+      histSearch.value = '';
+      renderHistoryList();
+      histSearch.focus();
+    }
   }
 
   function switchConversation(id) {
-    if (!id || id === activeConvId || busy) {
-      convSel.value = activeConvId;
-      return;
-    }
+    if (!id || id === activeConvId || busy) return;
     persistSession();
     const target = conversations.find((c) => c.id === id);
-    if (!target) {
-      renderConvList();
-      return;
-    }
+    if (!target) return;
     openConversation(target);
     log.innerHTML = '';
     renderHistory();
-    renderConvList();
   }
 
   function newChat() {
@@ -1497,8 +1560,8 @@ function mount() {
     const conv = newConversation();
     conversations.push(conv);
     openConversation(conv);
+    showHistory(false);
     log.innerHTML = '';
-    renderConvList();
     persistSession();
   }
 
@@ -1507,8 +1570,8 @@ function mount() {
     const on = ack && configured !== false && !busy;
     box.disabled = !on;
     send.disabled = !on;
-    convSel.disabled = busy;
     newBtn.disabled = busy;
+    histBtn.disabled = busy;
     if (!ack) {
       hint.textContent = '须知晓外网分析风险后才能使用。提问会把 Profiling 算子名、耗时等聚合结果发给外网大模型。';
     } else if (configured === false) {
@@ -1606,7 +1669,6 @@ function mount() {
       if (stream.error) throw stream.error;
       const out = String(stream.finalOutput || acc || '').trim() || '（没有生成回答）';
       appendChatTurn(text, out);
-      renderConvList();
       pending.className = 'pae-chat-msg md';
       const md = window.PA && window.PA.md;
       if (md && md.render) pending.innerHTML = md.render(out);
@@ -1623,8 +1685,10 @@ function mount() {
   }
 
   send.onclick = () => { ask(); };
-  convSel.onchange = () => { switchConversation(convSel.value); };
+  histBtn.onclick = () => { showHistory(true); };
   newBtn.onclick = () => { newChat(); };
+  histBack.onclick = () => { showHistory(false); };
+  histSearch.addEventListener('input', () => { renderHistoryList(); });
   box.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -1650,7 +1714,6 @@ function mount() {
   };
   syncSessionSid();
   renderHistory();
-  renderConvList();
   checkCfg();
   loadCatalog().then(refillSkillTools);
 }
