@@ -2,7 +2,9 @@ import { Agent, OpenAIChatCompletionsModel, run, setTracingDisabled, tool } from
 import OpenAI from 'openai';
 import { z } from 'zod';
 import { normalizeCardArgs } from './card_arg.js';
-import { clearSession, loadSession, saveSession } from './session_store.js';
+import {
+  loadConversations, saveConversations, migrateLegacySession, newConversation, titleFromHistory,
+} from './conversation_store.js';
 
 // SDK 默认把运行轨迹（含工具返回的算子名与耗时）上报到 OpenAI tracing，与「数据不出浏览器」冲突。
 setTracingDisabled(true);
@@ -115,6 +117,9 @@ let chatHistorySid = '';
 /** @type {{ id: number, url: string, final_url: string, text: string }[]} */
 let fetchScratch = [];
 let fetchScratchSeq = 0;
+let conversations = [];
+let activeConvId = '';
+const skillCache = {};
 
 function contextCaps() {
   return {
@@ -140,27 +145,54 @@ function resetSessionState() {
   for (const id of Object.keys(activeSkills)) delete activeSkills[id];
 }
 
-function persistSession() {
-  if (!chatHistorySid) return;
-  saveSession(agentStore(), chatHistorySid, {
-    history: chatHistory,
-    skills: Object.keys(activeSkills),
-    fetch: fetchScratch,
-  });
+function currentConversation() {
+  return conversations.find((c) => c.id === activeConvId) || null;
 }
 
-/** 会话 = 平台 sid（同一标签页刷新不变，新标签页即新会话）。切换时按 sid 从 sessionStorage 恢复，而不是清空。 */
+function loadConversationState(conv) {
+  if (!conv) return;
+  chatHistory = (conv.history || []).map((m) => ({ role: m.role, content: m.content }));
+  fetchScratch = (conv.fetch || []).map((e) => ({ ...e }));
+  fetchScratchSeq = fetchScratch.reduce((max, e) => Math.max(max, e.id), 0);
+  for (const id of conv.skills || []) restoreSkill(id);
+}
+
+function openConversation(conv) {
+  activeConvId = conv ? conv.id : '';
+  resetSessionState();
+  loadConversationState(conv);
+}
+
+function persistSession() {
+  if (!chatHistorySid || !activeConvId) return;
+  const conv = currentConversation();
+  if (!conv) return;
+  conv.history = chatHistory.map((m) => ({ role: m.role, content: m.content }));
+  conv.skills = Object.keys(activeSkills);
+  conv.fetch = fetchScratch.map((e) => ({ ...e }));
+  conv.title = titleFromHistory(conv.history);
+  conv.updatedAt = Date.now();
+  saveConversations(agentStore(), chatHistorySid, { activeId: activeConvId, conversations });
+}
+
+/** 会话 = 平台 sid（同一标签页刷新不变，新标签页即新会话）；每个 sid 下有多条对话，按 activeId 恢复当前这条。 */
 function syncSessionSid() {
   const s = sid();
   if (s === chatHistorySid) return;
   chatHistorySid = s;
   resetSessionState();
-  const saved = loadSession(agentStore(), s);
-  if (!saved) return;
-  chatHistory = saved.history;
-  fetchScratch = saved.fetch;
-  fetchScratchSeq = fetchScratch.reduce((max, e) => Math.max(max, e.id), 0);
-  for (const id of saved.skills) restoreSkill(id);
+  const store = agentStore();
+  const saved = loadConversations(store, s) || migrateLegacySession(store, s);
+  conversations = saved ? saved.conversations : [];
+  if (!conversations.length) {
+    const conv = newConversation();
+    conversations = [conv];
+    activeConvId = conv.id;
+    return;
+  }
+  const wanted = saved.activeId;
+  activeConvId = conversations.some((c) => c.id === wanted) ? wanted : conversations[0].id;
+  loadConversationState(currentConversation());
 }
 
 function chatHistoryChars(msgs) {
@@ -557,6 +589,7 @@ async function activateSkill(skillId) {
     skill.id = id;
     if (body) skill.body = body;
     activeSkills[id] = skill;
+    skillCache[id] = { ...skill };
     persistSession();
     return JSON.stringify({
       ok: true, id, name: skill.name || id, handler: skill.handler,
@@ -576,16 +609,22 @@ function refillSkillTools() {
   }
 }
 
-/** 刷新后按已保存的 skill id 重新拉正文；catalog 尚未加载时沿用已有条目，加载后再补齐 tools。 */
+/** 切对话或刷新后按保存的 skill id 恢复：本页已拉过正文就用缓存，否则重新拉；catalog 未加载时先留正文，加载后补齐 tools。 */
 async function restoreSkill(skillId) {
   const id = String(skillId || '').trim();
-  const body = await fetchSkillBody(id);
   const found = findSkill(id);
+  const cached = skillCache[id];
+  if (cached && cached.body) {
+    activeSkills[id] = { ...cached, ...(found || {}), id };
+    return;
+  }
+  const body = await fetchSkillBody(id);
   if (!found && !body) return;
   const skill = { ...(activeSkills[id] || {}), ...(found || {}) };
   skill.id = id;
   if (body) skill.body = body;
   activeSkills[id] = skill;
+  if (skill.body) skillCache[id] = { ...skill };
 }
 
 function detectSkill(args) {
@@ -1344,11 +1383,20 @@ function ensureChatInputStyle() {
     '#chatMount .pae-chat-form textarea::-webkit-input-placeholder {',
     '  color:var(--placeholder)!important;opacity:1!important;-webkit-text-fill-color:var(--placeholder)!important;',
     '}',
-    '#chatMount .pae-chat-form .pae-chat-reset{',
-    '  flex:none;align-self:stretch;min-height:52px;padding:0 12px;border-radius:14px;font-size:13px;',
+    '#chatMount .pae-chat-convbar{',
+    '  flex:none;display:flex;gap:8px;align-items:center;padding:8px 12px 0;',
+    '}',
+    '#chatMount .pae-chat-convsel{',
+    '  flex:1;min-width:0;height:34px;padding:0 10px;border-radius:10px;font-size:13px;',
+    '  background:var(--bg0);color:var(--input-fg);border:1px solid var(--bd);outline:none;',
+    '}',
+    '#chatMount .pae-chat-convsel:focus{border-color:var(--acc);}',
+    '#chatMount .pae-chat-new{',
+    '  flex:none;height:34px;padding:0 12px;border-radius:10px;font-size:13px;white-space:nowrap;',
     '  background:transparent;border:1px solid var(--bd);color:var(--input-fg);cursor:pointer;',
     '}',
-    '#chatMount .pae-chat-form .pae-chat-reset:hover{border-color:var(--acc);color:var(--acc);}',
+    '#chatMount .pae-chat-new:hover{border-color:var(--acc);color:var(--acc);}',
+    '#chatMount .pae-chat-new:disabled,#chatMount .pae-chat-convsel:disabled{opacity:.5;cursor:not-allowed;}',
   ].join('\n');
   document.head.appendChild(st);
 }
@@ -1368,16 +1416,22 @@ function mount() {
   const box = document.createElement('textarea');
   box.placeholder = '例如：当前 chunk 最耗时的 10 个算子？';
   box.disabled = true;
-  const reset = el('button', 'pae-chat-reset', '新对话');
-  reset.type = 'button';
-  reset.title = '清空当前会话的对话历史';
+  const convbar = el('div', 'pae-chat-convbar');
+  const convSel = document.createElement('select');
+  convSel.className = 'pae-chat-convsel';
+  convSel.title = '切换对话';
+  const newBtn = el('button', 'pae-chat-new', '＋ 新对话');
+  newBtn.type = 'button';
+  newBtn.title = '新建一条空白对话';
+  convbar.appendChild(convSel);
+  convbar.appendChild(newBtn);
   const send = el('button', 'primary', '发送');
   send.type = 'button';
   send.disabled = true;
   form.appendChild(box);
-  form.appendChild(reset);
   form.appendChild(send);
   wrap.appendChild(hint);
+  wrap.appendChild(convbar);
   wrap.appendChild(log);
   wrap.appendChild(form);
   host.appendChild(wrap);
@@ -1408,13 +1462,44 @@ function mount() {
     }
   }
 
-  function resetChat() {
-    if (busy) return;
-    if (chatHistory.length && !window.confirm('清空当前会话的对话历史？此操作不可恢复。')) return;
-    clearSession(agentStore(), chatHistorySid);
-    resetSessionState();
+  function renderConvList() {
+    const sorted = conversations.slice().sort((a, b) => b.updatedAt - a.updatedAt);
+    convSel.innerHTML = '';
+    for (const c of sorted) {
+      const opt = document.createElement('option');
+      opt.value = c.id;
+      opt.textContent = c.title || '新对话';
+      convSel.appendChild(opt);
+    }
+    convSel.value = activeConvId;
+  }
+
+  function switchConversation(id) {
+    if (!id || id === activeConvId || busy) {
+      convSel.value = activeConvId;
+      return;
+    }
+    persistSession();
+    const target = conversations.find((c) => c.id === id);
+    if (!target) {
+      renderConvList();
+      return;
+    }
+    openConversation(target);
     log.innerHTML = '';
-    add('tool', '已开始新对话。');
+    renderHistory();
+    renderConvList();
+  }
+
+  function newChat() {
+    if (busy) return;
+    persistSession();
+    const conv = newConversation();
+    conversations.push(conv);
+    openConversation(conv);
+    log.innerHTML = '';
+    renderConvList();
+    persistSession();
   }
 
   function syncInput() {
@@ -1422,6 +1507,8 @@ function mount() {
     const on = ack && configured !== false && !busy;
     box.disabled = !on;
     send.disabled = !on;
+    convSel.disabled = busy;
+    newBtn.disabled = busy;
     if (!ack) {
       hint.textContent = '须知晓外网分析风险后才能使用。提问会把 Profiling 算子名、耗时等聚合结果发给外网大模型。';
     } else if (configured === false) {
@@ -1519,6 +1606,7 @@ function mount() {
       if (stream.error) throw stream.error;
       const out = String(stream.finalOutput || acc || '').trim() || '（没有生成回答）';
       appendChatTurn(text, out);
+      renderConvList();
       pending.className = 'pae-chat-msg md';
       const md = window.PA && window.PA.md;
       if (md && md.render) pending.innerHTML = md.render(out);
@@ -1535,7 +1623,8 @@ function mount() {
   }
 
   send.onclick = () => { ask(); };
-  reset.onclick = () => { resetChat(); };
+  convSel.onchange = () => { switchConversation(convSel.value); };
+  newBtn.onclick = () => { newChat(); };
   box.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -1561,6 +1650,7 @@ function mount() {
   };
   syncSessionSid();
   renderHistory();
+  renderConvList();
   checkCfg();
   loadCatalog().then(refillSkillTools);
 }

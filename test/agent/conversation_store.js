@@ -1,0 +1,117 @@
+// 多对话存储：按 sid 隔离，每条对话独立保存历史 / Skill / 抓取暂存，并可从旧的单会话数据迁移。
+import assert from 'node:assert/strict';
+import {
+  CONVERSATION_VERSION, MAX_CONVERSATIONS, conversationsKey, newConversation,
+  titleFromHistory, loadConversations, saveConversations, migrateLegacySession,
+} from '../../frontend/agent/src/conversation_store.js';
+import { sessionKey, SESSION_VERSION } from '../../frontend/agent/src/session_store.js';
+
+function fakeStorage() {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+    _map: map,
+  };
+}
+
+const sidA = 'a'.repeat(32), sidB = 'b'.repeat(32);
+
+// 标题：取第一条用户消息，压空白、截断
+assert.equal(titleFromHistory([]), '新对话');
+assert.equal(titleFromHistory([{ role: 'assistant', content: 'x' }]), '新对话');
+assert.equal(titleFromHistory([{ role: 'user', content: '  当前 chunk   最耗时的算子？ ' }]), '当前 chunk 最耗时的算子？');
+assert.equal(titleFromHistory([{ role: 'user', content: '很'.repeat(60) }]).length, 29, '超长标题截断为 28 字加省略号');
+assert.ok(titleFromHistory([{ role: 'user', content: '很'.repeat(60) }]).endsWith('…'));
+
+// 新建
+const c0 = newConversation(1000);
+assert.ok(c0.id && c0.id.length >= 8, '新对话有 id');
+assert.equal(c0.title, '新对话');
+assert.deepEqual(c0.history, []);
+assert.deepEqual(c0.skills, []);
+assert.deepEqual(c0.fetch, []);
+assert.equal(c0.createdAt, 1000);
+assert.equal(c0.updatedAt, 1000);
+assert.notEqual(newConversation().id, newConversation().id, 'id 不重复');
+
+// 存读往返 + sid 隔离
+const store = fakeStorage();
+assert.equal(loadConversations(store, sidA), null, '没存过返回 null');
+const conv1 = { ...newConversation(1000), id: 'c1', title: '热算子', history: [{ role: 'user', content: '热算子？' }, { role: 'assistant', content: 'aclnn_Matmul' }], skills: ['profiling-query'], fetch: [{ id: 1, url: 'https://x', final_url: 'https://x', text: 'abc' }], updatedAt: 2000 };
+const conv2 = { ...newConversation(1000), id: 'c2', title: '显存', updatedAt: 3000 };
+assert.equal(saveConversations(store, sidA, { activeId: 'c1', conversations: [conv1, conv2] }), true);
+const loadedA = loadConversations(store, sidA);
+assert.equal(loadedA.activeId, 'c1');
+assert.equal(loadedA.conversations.length, 2);
+assert.equal(loadedA.conversations.find((c) => c.id === 'c1').history[1].content, 'aclnn_Matmul');
+assert.deepEqual(loadedA.conversations.find((c) => c.id === 'c1').skills, ['profiling-query']);
+assert.equal(loadedA.conversations.find((c) => c.id === 'c1').fetch[0].text, 'abc');
+assert.equal(loadConversations(store, sidB), null, '另一个会话看不到 A 的对话列表');
+
+// activeId 失效时回退到最近更新的一条
+saveConversations(store, sidA, { activeId: 'missing', conversations: [conv1, conv2] });
+assert.equal(loadConversations(store, sidA).activeId, 'c2');
+
+// 数量上限：最多 MAX_CONVERSATIONS 条，保留最近更新的
+const many = [];
+for (let i = 0; i < MAX_CONVERSATIONS + 6; i++) many.push({ ...newConversation(1000), id: 'm' + i, title: 't' + i, updatedAt: 1000 + i });
+saveConversations(store, sidA, { activeId: 'm0', conversations: many });
+const capped = loadConversations(store, sidA);
+assert.equal(capped.conversations.length, MAX_CONVERSATIONS);
+assert.ok(!capped.conversations.some((c) => c.id === 'm0'), '最旧的被淘汰');
+assert.ok(capped.conversations.some((c) => c.id === 'm' + (MAX_CONVERSATIONS + 5)), '最新的保留');
+assert.equal(capped.activeId, 'm' + (MAX_CONVERSATIONS + 5), 'activeId 被淘汰时回退到最近一条');
+
+// 坏数据修复
+store.setItem(conversationsKey(sidA), '{oops');
+assert.equal(loadConversations(store, sidA), null, '坏 JSON 返回 null');
+store.setItem(conversationsKey(sidA), JSON.stringify({ v: 999, conversations: [] }));
+assert.equal(loadConversations(store, sidA), null, '版本不符返回 null');
+store.setItem(conversationsKey(sidA), JSON.stringify({
+  v: CONVERSATION_VERSION, activeId: 'ok',
+  conversations: [
+    { id: 'ok', title: '', history: [{ role: 'user', content: 123 }, { role: 'system', content: 'skip' }, { role: 'assistant', content: '' }], skills: 'x', fetch: [{ id: 'a' }] },
+    { id: 'ok', title: '重复 id', history: [] },
+    { title: '没有 id', history: [] },
+    null,
+    { id: 'k2', title: '第二条', history: [{ role: 'user', content: '你好' }] },
+  ],
+}));
+const repaired = loadConversations(store, sidA);
+assert.equal(repaired.conversations.length, 2, '无 id / 重复 id / null 被剔除');
+const ok = repaired.conversations.find((c) => c.id === 'ok');
+assert.equal(ok.title, '新对话', '空标题回退默认');
+assert.deepEqual(ok.history, [{ role: 'user', content: '123' }], '历史清洗规则与单会话一致');
+assert.deepEqual(ok.skills, [], 'skills 非数组回退为空');
+assert.deepEqual(ok.fetch, [], 'fetch 无正文条目被剔除');
+
+// 旧单会话数据迁移
+const legacy = fakeStorage();
+legacy.setItem(sessionKey(sidA), JSON.stringify({
+  v: SESSION_VERSION,
+  history: [{ role: 'user', content: '旧问题' }, { role: 'assistant', content: '旧回答' }],
+  skills: ['kv-calculator'],
+  fetch: [{ id: 2, url: 'https://y', final_url: 'https://y', text: 'legacy text' }],
+}));
+const migrated = migrateLegacySession(legacy, sidA);
+assert.equal(migrated.conversations.length, 1, '旧数据迁移成一条对话');
+assert.equal(migrated.conversations[0].title, '旧问题', '用第一条用户消息做标题');
+assert.equal(migrated.conversations[0].history.length, 2);
+assert.deepEqual(migrated.conversations[0].skills, ['kv-calculator']);
+assert.equal(migrated.conversations[0].fetch[0].text, 'legacy text');
+assert.equal(migrated.activeId, migrated.conversations[0].id);
+assert.equal(legacy.getItem(sessionKey(sidA)), null, '迁移后清掉旧 key，避免重复迁移');
+assert.ok(loadConversations(legacy, sidA), '迁移结果已写入对话列表');
+assert.equal(migrateLegacySession(legacy, sidA), null, '已迁移过再调用返回 null');
+assert.equal(migrateLegacySession(legacy, sidB), null, '没有旧数据返回 null');
+
+// 存储异常
+const quota = { getItem: () => null, setItem: () => { throw new Error('QuotaExceededError'); }, removeItem: () => {} };
+assert.equal(saveConversations(quota, sidA, { activeId: 'c1', conversations: [conv1] }), false, '写入失败返回 false');
+const broken = { getItem: () => { throw new Error('disabled'); }, setItem: () => {}, removeItem: () => {} };
+assert.equal(loadConversations(broken, sidA), null, '读取抛错返回 null');
+assert.equal(saveConversations(null, sidA, { activeId: 'c1', conversations: [conv1] }), false, '无存储返回 false');
+
+console.log('test/agent/conversation_store.js 通过');

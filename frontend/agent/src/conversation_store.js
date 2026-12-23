@@ -1,0 +1,119 @@
+import { clearSession, loadSession, sanitizeState } from './session_store.js';
+
+export const CONVERSATION_VERSION = 1;
+export const MAX_CONVERSATIONS = 30;
+const CONV_KEY_PREFIX = 'paeAgent:conversations:';
+const TITLE_MAX = 28;
+
+export function conversationsKey(sid) {
+  return CONV_KEY_PREFIX + String(sid || '');
+}
+
+function text(value) {
+  return value == null ? '' : String(value);
+}
+
+export function makeConversationId() {
+  const bytes = new Uint8Array(8);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export function titleFromHistory(history) {
+  if (Array.isArray(history)) {
+    for (const m of history) {
+      if (!m || m.role !== 'user') continue;
+      const s = text(m.content).replace(/\s+/g, ' ').trim();
+      if (!s) continue;
+      return s.length > TITLE_MAX ? s.slice(0, TITLE_MAX) + '…' : s;
+    }
+  }
+  return '新对话';
+}
+
+export function newConversation(now) {
+  const t = now == null ? Date.now() : now;
+  return { id: makeConversationId(), title: '新对话', createdAt: t, updatedAt: t, history: [], skills: [], fetch: [] };
+}
+
+// 标题目录与列表都按 updatedAt 倒序；activeId 失效时回退到最近更新的一条。
+function repairList(list, now) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue;
+    const id = text(raw.id).trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const state = sanitizeState(raw);
+    const created = Number.isFinite(+raw.createdAt) ? +raw.createdAt : now;
+    const updated = Number.isFinite(+raw.updatedAt) ? +raw.updatedAt : created;
+    const title = text(raw.title).replace(/\s+/g, ' ').trim().slice(0, 60) || '新对话';
+    out.push({ id, title, createdAt: created, updatedAt: updated, ...state });
+  }
+  out.sort((a, b) => b.updatedAt - a.updatedAt);
+  return out.slice(0, MAX_CONVERSATIONS);
+}
+
+export function loadConversations(storage, sid) {
+  if (!storage) return null;
+  let raw;
+  try {
+    raw = storage.getItem(conversationsKey(sid));
+  } catch (e) {
+    return null;
+  }
+  if (!raw) return null;
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch (e) {
+    return null;
+  }
+  if (!data || data.v !== CONVERSATION_VERSION || !Array.isArray(data.conversations)) return null;
+  const conversations = repairList(data.conversations, Date.now());
+  if (!conversations.length) return null;
+  const wanted = text(data.activeId);
+  const activeId = conversations.some((c) => c.id === wanted) ? wanted : conversations[0].id;
+  return { activeId, conversations };
+}
+
+export function saveConversations(storage, sid, state) {
+  if (!storage) return false;
+  const conversations = repairList(Array.isArray(state && state.conversations) ? state.conversations : [], Date.now());
+  if (!conversations.length) return false;
+  const wanted = text(state && state.activeId);
+  const activeId = conversations.some((c) => c.id === wanted) ? wanted : conversations[0].id;
+  try {
+    storage.setItem(conversationsKey(sid), JSON.stringify({ v: CONVERSATION_VERSION, activeId, conversations }));
+    return true;
+  } catch (e) {
+    // 存储配额不足或被禁用：放弃持久化，本轮对话仍可继续。
+    return false;
+  }
+}
+
+/** 旧版每个 sid 只存一条会话，这里把它包装成第一条对话并删除旧 key，避免重复迁移。 */
+export function migrateLegacySession(storage, sid) {
+  const legacy = loadSession(storage, sid);
+  if (!legacy) return null;
+  const hasContent = legacy.history.length || legacy.skills.length || legacy.fetch.length;
+  if (!hasContent) {
+    clearSession(storage, sid);
+    return null;
+  }
+  const now = Date.now();
+  const conv = {
+    id: makeConversationId(),
+    title: titleFromHistory(legacy.history),
+    createdAt: now,
+    updatedAt: now,
+    history: legacy.history,
+    skills: legacy.skills,
+    fetch: legacy.fetch,
+  };
+  if (!saveConversations(storage, sid, { activeId: conv.id, conversations: [conv] })) return null;
+  clearSession(storage, sid);
+  return { activeId: conv.id, conversations: [conv] };
+}

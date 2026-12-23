@@ -76,6 +76,14 @@ export function saveSession(storage, sid, state) {
   }
 }
 
+export function sanitizeState(state) {
+  return {
+    history: repairHistory(state && state.history),
+    skills: repairSkills(state && state.skills),
+    fetch: repairFetch(state && state.fetch),
+  };
+}
+
 export function clearSession(storage, sid) {
   if (!storage) return false;
   try {

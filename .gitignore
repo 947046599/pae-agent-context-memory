@@ -19,3 +19,4 @@ outputs/
 kv-cache-size-calculator.zip
 frontend/agent/node_modules/
 frontend/agent/dist/
+.run/
