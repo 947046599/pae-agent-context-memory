@@ -12,6 +12,9 @@ import {
 import { contextCaps, SUMMARY_TRIGGER_RATIO } from './context_budget.js';
 import { createTurnGuard } from './tool_result_guard.js';
 import { snapshotPromptJson } from './snapshot_view.js';
+import {
+  decideBudgetAction, estimateStaticTokens, planSummarySplit, toolsSchemaText,
+} from './context_guard.js';
 
 // SDK 默认把运行轨迹（含工具返回的算子名与耗时）上报到 OpenAI tracing，与「数据不出浏览器」冲突。
 setTracingDisabled(true);
@@ -26,6 +29,10 @@ const SNAP_HOT = 8;
 const SKILL_BODY_CAP = 4000;
 /** 有新消息达到这个条数才重新摘要一次 */
 const SUMMARY_MIN_UNCOVERED = 4;
+/** 摘要压缩时保留最近几条原文 */
+const SUMMARY_KEEP_TAIL_MESSAGES = 4;
+/** 发送前超触发线时最多做几轮摘要压缩 */
+const SUMMARY_MAX_ROUNDS = 2;
 /** read_fetch 单页默认字符数 */
 const FETCH_PAGE_CHARS = 4000;
 /** session 内最多保留几篇抓取全文 */
@@ -263,6 +270,68 @@ async function maybeSummarize() {
   } catch (e) {
     // 摘要失败不影响对话；保留旧摘要，下次达到条件再试
   }
+}
+
+function estimateTurnStaticTokens(questionText) {
+  const systemText = systemWithSnap(buildSnapshotCached());
+  const toolSchemaText = toolsSchemaText(makeTools());
+  return estimateStaticTokens({ systemText, toolSchemaText, history: chatHistory, question: questionText });
+}
+
+/** 把较早的历史压成摘要并从对话里删掉，只保留最近 4 条原文。 */
+async function compactHistoryWithSummary() {
+  const conv = currentConversation();
+  if (!conv) return false;
+  const split = planSummarySplit(chatHistory, SUMMARY_KEEP_TAIL_MESSAGES);
+  if (!split) return false;
+  const toSummarize = chatHistory.slice(0, split.cut);
+  try {
+    const prompt = buildSummaryPrompt(conv.summary, toSummarize);
+    const client = new OpenAI({
+      apiKey: 'browser',
+      baseURL: apiBase(),
+      dangerouslyAllowBrowser: true,
+      defaultHeaders: { 'X-PAE-Session': chatHistorySid },
+    });
+    const resp = await client.chat.completions.create({ model: 'profiling', messages: prompt.messages });
+    const raw = resp && resp.choices && resp.choices[0] && resp.choices[0].message && resp.choices[0].message.content;
+    const parsed = parseSummaryText(raw);
+    if (!parsed) return false;
+    conv.summary = { ...parsed, covered: 0, updatedAt: Date.now() };
+    chatHistory = chatHistory.slice(split.cut);
+    persistSession();
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+/** 发送前总账闸门：超 150K 先摘要压缩；压不动退回优先级裁剪；超硬线才拦截。 */
+async function ensureTurnFitsBudget(questionText, onCompacting) {
+  for (let round = 0; round < SUMMARY_MAX_ROUNDS; round++) {
+    const tokens = estimateTurnStaticTokens(questionText);
+    if (decideBudgetAction(tokens) !== 'summarize') break;
+    if (onCompacting) onCompacting();
+    const compacted = await compactHistoryWithSummary();
+    if (!compacted) break;
+  }
+  let tokens = estimateTurnStaticTokens(questionText);
+  let dropped = 0;
+  if (decideBudgetAction(tokens) === 'summarize') {
+    if (fetchScratch.length) {
+      fetchScratch = [];
+      fetchScratchSeq = 0;
+      tokens = estimateTurnStaticTokens(questionText);
+    }
+    while (decideBudgetAction(tokens) === 'summarize' && chatHistory.length >= 2) {
+      chatHistory = chatHistory.slice(2);
+      dropped += 2;
+      tokens = estimateTurnStaticTokens(questionText);
+    }
+    if (dropped) adjustSummaryOnTrim(dropped);
+  }
+  persistSession();
+  return decideBudgetAction(tokens) !== 'block';
 }
 
 function storeFetchScratch(data) {
@@ -1726,6 +1795,18 @@ function mount() {
     try {
       syncSessionSid();
       toolTurnGuard.reset();
+      const fits = await ensureTurnFitsBudget(text, () => {
+        pending.className = 'pae-chat-msg tool';
+        pending.textContent = '上下文较长，正在压缩成摘要…';
+        log.scrollTop = log.scrollHeight;
+      });
+      if (!fits) {
+        pending.className = 'pae-chat-msg err';
+        pending.textContent = '当前对话的上下文已超过长度上限，请新开一条对话或删掉部分旧对话后再试。';
+        log.scrollTop = log.scrollHeight;
+        return;
+      }
+      pending.textContent = '正在分析…';
       const prior = trimChatHistory(chatHistory, text.length);
       const input = chatHistoryToInput(prior).concat([{ role: 'user', content: text }]);
       const agent = makeAgent();

@@ -1,0 +1,63 @@
+// 发送前总账与摘要压缩的纯函数：算总量、决定动作（ok/summarize/block）、规划哪些历史进摘要。
+import assert from 'node:assert/strict';
+import {
+  SUMMARY_TRIGGER_TOKENS, TOOL_LOOP_RESERVE_TOKENS, HARD_INPUT_TOKENS,
+} from '../../frontend/agent/src/context_budget.js';
+import {
+  toolsSchemaText, estimateStaticTokens, decideBudgetAction, planSummarySplit,
+} from '../../frontend/agent/src/context_guard.js';
+
+assert.equal(SUMMARY_TRIGGER_TOKENS, 150_000, '总账触发线 150K tokens');
+assert.equal(TOOL_LOOP_RESERVE_TOKENS, 100_000);
+assert.equal(HARD_INPUT_TOKENS, 784_000);
+
+// 工具 schema 文本：只算启用的工具
+{
+  const tools = [
+    { name: 'a', description: '工具A', parameters: { type: 'object' }, isEnabled: () => true },
+    { name: 'b', description: '工具B', parameters: { type: 'object' }, isEnabled: () => false },
+    { name: 'c', description: '工具C', parameters: { type: 'object' }, isEnabled: true },
+    { name: 'd', description: '抛错', parameters: {}, isEnabled: () => { throw new Error('x'); } },
+  ];
+  const text = toolsSchemaText(tools);
+  assert.ok(text.includes('"name":"a"') && text.includes('"name":"c"'), '启用工具在内');
+  assert.ok(!text.includes('"name":"b"'), '未启用工具不算');
+  assert.ok(!text.includes('"name":"d"'), 'isEnabled 抛错按未启用处理');
+}
+
+// 静态总量 = 系统提示 + 工具定义 + 历史 + 本轮问题
+{
+  const a = estimateStaticTokens({ systemText: '系统', toolSchemaText: '', history: [], question: '问' });
+  const b = estimateStaticTokens({ systemText: '系统', toolSchemaText: '', history: [{ role: 'user', content: '问' }], question: '问' });
+  assert.ok(b > a, '加了历史总量变大');
+  const c = estimateStaticTokens({ systemText: '系统', toolSchemaText: 'tools', history: [], question: '问' });
+  assert.ok(c > a, '加了工具定义总量变大');
+  assert.equal(estimateStaticTokens({}), 0, '空入参为 0');
+}
+
+// 预算动作：静态 + 工具预留 对比 150K 触发线；超 784K 硬线拦截
+{
+  assert.equal(decideBudgetAction(10_000), 'ok');
+  assert.equal(decideBudgetAction(50_000), 'ok', '50000 + 100000 刚好等于触发线，不触发');
+  assert.equal(decideBudgetAction(50_001), 'summarize', '超过触发线先摘要');
+  assert.equal(decideBudgetAction(300_000), 'summarize', '未到硬线仍可摘要处理');
+  assert.equal(decideBudgetAction(784_000), 'summarize', '硬线本身就还没到 block');
+  assert.equal(decideBudgetAction(784_001), 'block', '超过硬线拦截');
+  assert.equal(decideBudgetAction(60_000, { trigger: 80_000, hard: 90_000, reserve: 10_000 }), 'ok', '可传自定义阈值');
+  assert.equal(decideBudgetAction(70_001, { trigger: 80_000, hard: 90_000, reserve: 10_000 }), 'summarize');
+  assert.equal(decideBudgetAction(90_001, { trigger: 80_000, hard: 90_000, reserve: 10_000 }), 'block');
+}
+
+// 摘要切分：保留最近 4 条原文，其余进摘要；不足 2 条可摘要的返回 null
+{
+  const hist = (n) => Array.from({ length: n }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'm' + i }));
+  assert.equal(planSummarySplit(hist(4), 4), null, '刚好 4 条没有可摘要的');
+  assert.equal(planSummarySplit(hist(5), 4), null, '只剩 1 条可摘要，不值得');
+  assert.deepEqual(planSummarySplit(hist(6), 4), { cut: 2, keep: 4 }, '6 条：前 2 条进摘要，留最近 4 条');
+  assert.deepEqual(planSummarySplit(hist(20), 4), { cut: 16, keep: 4 });
+  assert.equal(planSummarySplit([], 4), null);
+  assert.equal(planSummarySplit(null, 4), null);
+  assert.deepEqual(planSummarySplit(hist(10), 0), { cut: 10, keep: 0 }, 'keepTail=0 可全压');
+}
+
+console.log('test/agent/context_guard.js 通过');

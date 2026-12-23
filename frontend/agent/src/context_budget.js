@@ -16,6 +16,8 @@ export const HARD_INPUT_TOKENS = MODEL_CONTEXT_TOKENS - SAFETY_MARGIN_TOKENS - O
 export const CONTEXT_BUDGET = 100 * 1024;
 export const BUDGET_RATIO = { snap: 0.25, skill: 0.10, history: 0.55, fetch: 0.10 };
 export const SUMMARY_TRIGGER_RATIO = 0.6;
+/** 发送前总账（静态输入 + 工具往返预留）超过此值：先摘要压缩历史，不直接丢内容 */
+export const SUMMARY_TRIGGER_TOKENS = 150_000;
 
 export function contextCaps() {
   return {
