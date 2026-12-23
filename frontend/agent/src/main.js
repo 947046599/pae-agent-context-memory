@@ -1,6 +1,9 @@
-import { Agent, OpenAIChatCompletionsModel, run, tool } from '@openai/agents';
+import { Agent, OpenAIChatCompletionsModel, run, setTracingDisabled, tool } from '@openai/agents';
 import OpenAI from 'openai';
 import { z } from 'zod';
+
+// SDK 默认把运行轨迹（含工具返回的算子名与耗时）上报到 OpenAI tracing，与「数据不出浏览器」冲突。
+setTracingDisabled(true);
 
 function paeUrl(path) {
   if (typeof window !== 'undefined' && typeof window.paeUrl === 'function') return window.paeUrl(path);

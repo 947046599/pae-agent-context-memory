@@ -47,13 +47,13 @@ docker run -d --name pae --restart unless-stopped \
 Docker Hub 拉基础镜像失败（`registry-1.docker.io` 返回 EOF）时，先从镜像站拉取并打成 Dockerfile 里的名字，再执行上面的 `docker build`：
 
 ```powershell
-docker pull docker.m.daocloud.io/library/node:18-bookworm-slim
-docker tag docker.m.daocloud.io/library/node:18-bookworm-slim node:18-bookworm-slim
+docker pull docker.m.daocloud.io/library/node:22-bookworm-slim
+docker tag docker.m.daocloud.io/library/node:22-bookworm-slim node:22-bookworm-slim
 docker pull docker.m.daocloud.io/library/python:3.12-slim
 docker tag docker.m.daocloud.io/library/python:3.12-slim python:3.12-slim
 ```
 
-构建时 BuildKit 仍会按 Dockerfile 里的 `node:18-bookworm-slim`、`python:3.12-slim` 访问 Docker Hub。这次请求若再失败，本地 tag 不会被用上，需要等 Hub 恢复后再构建。
+构建时 BuildKit 仍会按 Dockerfile 里的 `node:22-bookworm-slim`、`python:3.12-slim` 访问 Docker Hub。这次请求若再失败，本地 tag 不会被用上，需要等 Hub 恢复后再构建。
 
 ## 使用
 
