@@ -10,6 +10,7 @@ import {
   adjustSummaryCovered, buildSummaryPrompt, parseSummaryText,
 } from './conversation_summary.js';
 import { contextCaps, SUMMARY_TRIGGER_RATIO } from './context_budget.js';
+import { createTurnGuard } from './tool_result_guard.js';
 
 // SDK 默认把运行轨迹（含工具返回的算子名与耗时）上报到 OpenAI tracing，与「数据不出浏览器」冲突。
 setTracingDisabled(true);
@@ -121,6 +122,11 @@ let fetchScratchSeq = 0;
 let conversations = [];
 let activeConvId = '';
 const skillCache = {};
+const toolTurnGuard = createTurnGuard();
+
+function guardToolText(text) {
+  return toolTurnGuard.take(text).text;
+}
 
 function agentStore() {
   try {
@@ -497,7 +503,7 @@ function j(fn, args) {
   const api = queryApi();
   if (!api) return JSON.stringify({ error: '当前数据组未挂载 Profiling' });
   try {
-    return JSON.stringify(fn.call(api, normalizeCardArgs(args)));
+    return guardToolText(JSON.stringify(fn.call(api, normalizeCardArgs(args))));
   } catch (err) {
     return JSON.stringify({ error: String(err && err.message ? err.message : err) });
   }
@@ -1014,7 +1020,7 @@ function makeTools() {
             return JSON.stringify({ error: String(e && e.message ? e.message : e) });
           }
         }
-        return JSON.stringify(api.get_host_apis({ card, level, topN: topN || 20 }));
+        return guardToolText(JSON.stringify(api.get_host_apis({ card, level, topN: topN || 20 })));
       },
       isEnabled: enabled('get_host_apis'),
     }),
@@ -1040,7 +1046,7 @@ function makeTools() {
             return JSON.stringify({ error: String(e && e.message ? e.message : e) });
           }
         }
-        return JSON.stringify(api.search_host_apis({ q, card, level, topN: topN || 20 }));
+        return guardToolText(JSON.stringify(api.search_host_apis({ q, card, level, topN: topN || 20 })));
       },
       isEnabled: enabled('search_host_apis'),
     }),
@@ -1076,9 +1082,9 @@ function makeTools() {
         if (!api || typeof api.compare_host_apis !== 'function') {
           return JSON.stringify({ error: 'Host API 还没就绪' });
         }
-        return JSON.stringify(api.compare_host_apis({
+        return guardToolText(JSON.stringify(api.compare_host_apis({
           q: args.q, cards: specs.length ? specs : undefined, level: args.level, topN: args.topN || 5,
-        }));
+        })));
       },
       isEnabled: enabled('compare_host_apis'),
     }),
@@ -1227,7 +1233,7 @@ function makeTools() {
       execute: async () => {
         const api = await waitHost();
         if (!api) return JSON.stringify({ error: 'Host分析页未加载' });
-        return JSON.stringify(api.get_context());
+      return guardToolText(JSON.stringify(api.get_context()));
       },
       isEnabled: enabled('get_host_context'),
     }),
@@ -1337,7 +1343,7 @@ function makeTools() {
           try {
             const data = JSON.parse(raw);
             if (!r.ok && data && typeof data === 'object' && !data.error) data.error = 'HTTP ' + r.status;
-            return JSON.stringify(data);
+        return guardToolText(JSON.stringify(data));
           } catch (e) {
             return JSON.stringify({ error: '响应不是 JSON', status: r.status });
           }
@@ -1690,6 +1696,7 @@ function mount() {
     };
     try {
       syncSessionSid();
+      toolTurnGuard.reset();
       const prior = trimChatHistory(chatHistory, text.length);
       const input = chatHistoryToInput(prior).concat([{ role: 'user', content: text }]);
       const agent = makeAgent();

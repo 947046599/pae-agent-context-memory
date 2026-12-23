@@ -15,6 +15,7 @@ test/
     conversation_store.js       助手多对话列表：切换、标题、数量上限、旧单会话数据迁移
     conversation_summary.js     对话摘要纯函数：解析模型 JSON、字段归一、提示构建、裁剪时平移覆盖条数
     context_budget.js           1M 上下文模型的预算参数：窗口推导、四块字符上限、token 粗估
+    tool_result_guard.js        工具结果守卫：超预算结构化压缩（保前丢尾、保留标量、附说明）与单轮累计上限
   query/
     core.js                     查询总线 register / get / list（含 profiling.js 不得覆盖总线）
     group.js                    数据组 CRUD、切组隔离、旧挂载迁移
@@ -51,6 +52,7 @@ node test/agent/session_store.js
 node test/agent/conversation_store.js
 node test/agent/conversation_summary.js
 node test/agent/context_budget.js
+node test/agent/tool_result_guard.js
 node test/workload-analysis/test.js
 node test/workload-analysis/fixture_rank.js
 node test/kv-calculator/unit.mjs
