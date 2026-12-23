@@ -19,6 +19,7 @@ test/
     snapshot_view.js            快照轻量化与结构化缩减：去 chunk 明细/整文件热算子，超预算按序丢并保证合法 JSON
     system_prompt.js            系统提示回归：通用约束保留、细节路由留在 Skill、字数 ≤1600
     context_guard.js            发送前总账闸门：工具 schema 估算、150K 触发摘要、784K 硬线、摘要切分规划
+    fetch_view.js               抓取暂存按需注入：相关性判断、目录/全文块、10 轮空闲过期
   query/
     core.js                     查询总线 register / get / list（含 profiling.js 不得覆盖总线）
     group.js                    数据组 CRUD、切组隔离、旧挂载迁移
@@ -59,6 +60,7 @@ node test/agent/tool_result_guard.js
 node test/agent/snapshot_view.js
 node test/agent/system_prompt.js
 node test/agent/context_guard.js
+node test/agent/fetch_view.js
 node test/workload-analysis/test.js
 node test/workload-analysis/fixture_rank.js
 node test/kv-calculator/unit.mjs

@@ -15,6 +15,9 @@ import { snapshotPromptJson } from './snapshot_view.js';
 import {
   decideBudgetAction, estimateStaticTokens, planSummarySplit, toolsSchemaText,
 } from './context_guard.js';
+import {
+  ageFetchScratch, formatFetchFullBlock, formatFetchIndex, isFetchRelevant,
+} from './fetch_view.js';
 
 // SDK 默认把运行轨迹（含工具返回的算子名与耗时）上报到 OpenAI tracing，与「数据不出浏览器」冲突。
 setTracingDisabled(true);
@@ -117,6 +120,8 @@ let chatHistorySid = '';
 /** @type {{ id: number, url: string, final_url: string, text: string }[]} */
 let fetchScratch = [];
 let fetchScratchSeq = 0;
+let fetchTouchedThisTurn = false;
+let fetchTurnRelevant = false;
 let conversations = [];
 let activeConvId = '';
 const skillCache = {};
@@ -225,6 +230,7 @@ function appendChatTurn(userText, assistantText) {
   const before = chatHistory.length;
   chatHistory = trimChatHistory(chatHistory, 0);
   adjustSummaryOnTrim(before - chatHistory.length);
+  fetchScratch = ageFetchScratch(fetchScratch, fetchTouchedThisTurn || fetchTurnRelevant);
   persistSession();
 }
 
@@ -336,6 +342,7 @@ async function ensureTurnFitsBudget(questionText, onCompacting) {
 
 function storeFetchScratch(data) {
   syncSessionSid();
+  fetchTouchedThisTurn = true;
   const text = String((data && data.text) || '');
   fetchScratchSeq += 1;
   const entry = {
@@ -360,26 +367,12 @@ function findFetchScratch(id) {
   return null;
 }
 
-function formatFetchScratchBlock(cap) {
+function fetchPromptBlock(cap) {
   syncSessionSid();
   if (!fetchScratch.length || cap <= 0) return '';
-  const lines = ['\n\n## 最近抓取（session 暂存；未展示部分用 read_fetch 分页）'];
-  let used = lines[0].length;
-  // newest first
-  for (let i = fetchScratch.length - 1; i >= 0; i--) {
-    const e = fetchScratch[i];
-    const head = '\n### [' + e.id + '] ' + (e.final_url || e.url)
-      + '（共 ' + e.text.length + ' 字）\n';
-    if (used + head.length >= cap) break;
-    const remain = cap - used - head.length;
-    const body = e.text.length > remain
-      ? (e.text.slice(0, Math.max(0, remain - 24)) + '\n…[用 read_fetch 继续]')
-      : e.text;
-    lines.push(head + body);
-    used += head.length + body.length;
-    if (used >= cap) break;
-  }
-  return lines.join('');
+  return fetchTurnRelevant
+    ? formatFetchFullBlock(fetchScratch, cap)
+    : formatFetchIndex(fetchScratch, Math.min(cap, 800));
 }
 
 function readFetchPage(id, offset, maxChars) {
@@ -395,6 +388,7 @@ function readFetchPage(id, offset, maxChars) {
   const n = Math.min(16000, Math.max(500, Number(maxChars) || FETCH_PAGE_CHARS));
   const chunk = item.text.slice(off, off + n);
   const next = off + chunk.length;
+  fetchTouchedThisTurn = true;
   return JSON.stringify({
     ok: true,
     id: item.id,
@@ -850,7 +844,7 @@ function systemWithSnap(snap) {
   return SYSTEM + extra
     + currentSummaryBlock()
     + '\n\n## 当前快照\n```json\n' + snapJson + '\n```'
-    + formatFetchScratchBlock(caps.fetch);
+    + fetchPromptBlock(caps.fetch);
 }
 
 async function ensureQueryCards(api, rawArgs) {
@@ -1348,7 +1342,7 @@ function makeTools() {
   const web = [
     tool({
       name: 'fetch_url',
-      description: '通过平台后端拉取公网 HTTPS 页面/文档。全文写入 session 暂存并出现在提示「最近抓取」；返回含 id 与短 preview。需已 activate_skill("web-fetch")。',
+      description: '通过平台后端拉取公网 HTTPS 页面/文档。全文写入 session 暂存（提示里平时只列目录，相关时才注入正文）；返回含 id 与短 preview。需已 activate_skill("web-fetch")。',
       parameters: z.object({
         url: z.string().describe('https URL'),
         max_chars: z.number().int().min(500).max(16000).optional().nullable(),
@@ -1394,7 +1388,7 @@ function makeTools() {
             preview,
             preview_chars: preview.length,
             has_more: entry.text.length > preview.length,
-            note: '全文已写入 session 暂存；跨轮用 read_fetch(id, offset) 分页，或直接看提示里的「最近抓取」。',
+            note: '全文已写入 session 暂存；需要正文或跨轮继续读时用 read_fetch(id, offset) 分页。',
           });
         } catch (e) {
           return JSON.stringify({
@@ -1795,6 +1789,8 @@ function mount() {
     try {
       syncSessionSid();
       toolTurnGuard.reset();
+      fetchTouchedThisTurn = false;
+      fetchTurnRelevant = isFetchRelevant(text, chatHistory.slice(-4));
       const fits = await ensureTurnFitsBudget(text, () => {
         pending.className = 'pae-chat-msg tool';
         pending.textContent = '上下文较长，正在压缩成摘要…';

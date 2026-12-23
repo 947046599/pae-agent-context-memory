@@ -27,12 +27,16 @@ function repairFetch(list) {
   if (!Array.isArray(list)) return [];
   return list
     .filter((e) => e && typeof e === 'object' && text(e.text))
-    .map((e, i) => ({
-      id: Number.isFinite(+e.id) ? +e.id : i + 1,
-      url: text(e.url),
-      final_url: text(e.final_url) || text(e.url),
-      text: text(e.text),
-    }));
+    .map((e, i) => {
+      const out = {
+        id: Number.isFinite(+e.id) ? +e.id : i + 1,
+        url: text(e.url),
+        final_url: text(e.final_url) || text(e.url),
+        text: text(e.text),
+      };
+      if (Number.isFinite(+e.idleTurns)) out.idleTurns = Math.max(0, Math.floor(+e.idleTurns));
+      return out;
+    });
 }
 
 export function loadSession(storage, sid) {
