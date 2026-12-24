@@ -1,6 +1,7 @@
 /**
- * 1M 上下文模型（dsh 系列）的预算参数。
- * 窗口按 token 计；这里把硬上限、日常运行点和前端四块字符预算集中推导，换模型时只改这一处。
+ * 1M token 上下文窗口模型（DeepSeek V4 Flash 等）的预算参数。
+ * 1M 是模型窗口上限；日常仍把可变内容压在约 100K 字符（约 150K–180K token），控制成本与延迟。
+ * 硬上限、日常运行点和前端四块字符预算集中推导，换模型时只改这一处。
  */
 export const MODEL_CONTEXT_TOKENS = 1_000_000;
 export const OUTPUT_RESERVE_TOKENS = 16_000;

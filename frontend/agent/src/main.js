@@ -3,7 +3,7 @@ import OpenAI from 'openai';
 import { z } from 'zod';
 import { normalizeCardArgs } from './card_arg.js';
 import {
-  loadConversations, saveConversations, migrateLegacySession, newConversation, titleFromHistory, relativeTime,
+  loadConversations, writeConversations, migrateLegacySession, newConversation, titleFromHistory, relativeTime,
   removeConversation,
 } from './conversation_store.js';
 import {
@@ -13,6 +13,9 @@ import {
   agentItemsChars, historyFromItems, itemsFromHistory, splitAgentTurns, trimAgentItems,
 } from './agent_history.js';
 import { createAgentSession } from './agent_session.js';
+import {
+  STORAGE_TOTAL_CHARS, coveredLeadingTurns, dropOneCoveredTurn, storageSummaryPlan,
+} from './storage_guard.js';
 import { contextCaps, SUMMARY_TRIGGER_RATIO } from './context_budget.js';
 import { createTurnGuard } from './tool_result_guard.js';
 import { snapshotPromptJson } from './snapshot_view.js';
@@ -130,6 +133,9 @@ let conversations = [];
 let activeConvId = '';
 const skillCache = {};
 const toolTurnGuard = createTurnGuard();
+const storageState = { dirty: false, cleaning: false, cleaningPromise: null, lastResult: null };
+let storageNotice = '';
+let storageUiHook = null;
 
 function guardToolText(text) {
   return toolTurnGuard.take(text).text;
@@ -170,17 +176,43 @@ function openConversation(conv) {
   loadConversationState(conv);
 }
 
-function persistSession() {
-  if (!chatHistorySid || !activeConvId) return;
+function setStorageNotice(text) {
+  const next = String(text || '').trim();
+  if (next === storageNotice) return;
+  storageNotice = next;
+  if (storageUiHook) storageUiHook();
+}
+
+function writeSessionNow() {
+  if (!chatHistorySid || !activeConvId) return { ok: true, skipped: true, chars: 0 };
   const conv = currentConversation();
-  if (!conv) return;
+  if (!conv) return { ok: false, reason: 'no-conversation', chars: 0 };
   if (!Array.isArray(conv.items)) conv.items = [];
   conv.history = historyFromItems(conv.items);
   conv.skills = Object.keys(activeSkills);
   conv.fetch = fetchScratch.map((e) => ({ ...e }));
   conv.title = titleFromHistory(conv.history);
   conv.updatedAt = Date.now();
-  saveConversations(agentStore(), chatHistorySid, { activeId: activeConvId, conversations });
+  return writeConversations(agentStore(), chatHistorySid, { activeId: activeConvId, conversations }, {
+    maxChars: STORAGE_TOTAL_CHARS,
+  });
+}
+
+function persistSession() {
+  const res = writeSessionNow();
+  storageState.lastResult = res;
+  if (res.ok) {
+    storageState.dirty = false;
+    if (!storageState.cleaning) setStorageNotice('');
+    return true;
+  }
+  storageState.dirty = true;
+  if (!storageState.cleaning) {
+    setStorageNotice(res.reason === 'budget'
+      ? '本地空间不足，正在整理旧对话…'
+      : '本地存储写入失败：刷新后可能丢失最新内容，请删除旧对话后重试。');
+  }
+  return false;
 }
 
 /** 会话 = 平台 sid（同一标签页刷新不变，新标签页即新会话）；每个 sid 下有多条对话，按 activeId 恢复当前这条。 */
@@ -239,6 +271,20 @@ function currentSummaryBlock() {
     + JSON.stringify(brief) + '\n```';
 }
 
+async function requestSummary(previous, history) {
+  if (!Array.isArray(history) || !history.length) return null;
+  const prompt = buildSummaryPrompt(previous, history);
+  const client = new OpenAI({
+    apiKey: 'browser',
+    baseURL: apiBase(),
+    dangerouslyAllowBrowser: true,
+    defaultHeaders: { 'X-PAE-Session': chatHistorySid },
+  });
+  const resp = await client.chat.completions.create({ model: 'profiling', messages: prompt.messages });
+  const raw = resp && resp.choices && resp.choices[0] && resp.choices[0].message && resp.choices[0].message.content;
+  return parseSummaryText(raw);
+}
+
 /** 历史达到阈值时把较早的对话压成结构化摘要；失败不影响本轮回答，下次再试。 */
 async function maybeSummarize() {
   const conv = currentConversation();
@@ -247,16 +293,7 @@ async function maybeSummarize() {
   const covered = conv.summary ? conv.summary.covered || 0 : 0;
   if (conv.summary && chatHistory.length - covered < SUMMARY_MIN_UNCOVERED) return;
   try {
-    const prompt = buildSummaryPrompt(conv.summary, chatHistory);
-    const client = new OpenAI({
-      apiKey: 'browser',
-      baseURL: apiBase(),
-      dangerouslyAllowBrowser: true,
-      defaultHeaders: { 'X-PAE-Session': chatHistorySid },
-    });
-    const resp = await client.chat.completions.create({ model: 'profiling', messages: prompt.messages });
-    const raw = resp && resp.choices && resp.choices[0] && resp.choices[0].message && resp.choices[0].message.content;
-    const parsed = parseSummaryText(raw);
+    const parsed = await requestSummary(conv.summary, chatHistory);
     if (!parsed) return;
     const target = conversations.find((c) => c.id === conv.id);
     if (!target) return;
@@ -286,16 +323,7 @@ async function compactHistoryWithSummary() {
   const toSummarize = historyFromItems(groups.slice(0, drop).flat());
   if (toSummarize.length < 2) return false;
   try {
-    const prompt = buildSummaryPrompt(conv.summary, toSummarize);
-    const client = new OpenAI({
-      apiKey: 'browser',
-      baseURL: apiBase(),
-      dangerouslyAllowBrowser: true,
-      defaultHeaders: { 'X-PAE-Session': chatHistorySid },
-    });
-    const resp = await client.chat.completions.create({ model: 'profiling', messages: prompt.messages });
-    const raw = resp && resp.choices && resp.choices[0] && resp.choices[0].message && resp.choices[0].message.content;
-    const parsed = parseSummaryText(raw);
+    const parsed = await requestSummary(conv.summary, toSummarize);
     if (!parsed) return false;
     conv.summary = { ...parsed, covered: 0, updatedAt: Date.now() };
     conv.items = groups.slice(drop).flat();
@@ -306,6 +334,117 @@ async function compactHistoryWithSummary() {
   } catch (e) {
     return false;
   }
+}
+
+function isStoragePressure(res) {
+  return !!res && (res.reason === 'budget' || res.reason === 'quota');
+}
+
+/** 空间不足时：先补摘要，再只裁摘要覆盖的旧轮次；摘要失败就不硬裁。 */
+async function cleanupStorageToFit() {
+  storageState.cleaning = true;
+  let res = writeSessionNow();
+  storageState.lastResult = res;
+  if (res.ok) {
+    storageState.dirty = false;
+    setStorageNotice('');
+    return true;
+  }
+  if (!isStoragePressure(res)) {
+    storageState.dirty = true;
+    setStorageNotice('本地存储写入失败：刷新后可能丢失最新内容，请检查浏览器存储设置。');
+    return false;
+  }
+
+  setStorageNotice('本地空间不足，正在整理旧对话…');
+  const skipped = new Set();
+  let summaryFailed = false;
+  for (let guard = 0; guard < 1000; guard++) {
+    const candidates = conversations
+      .filter((c) => c && c.id !== activeConvId && !skipped.has(c.id))
+      .sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
+    if (!candidates.length) break;
+
+    let target = null;
+    for (const c of candidates) {
+      if (coveredLeadingTurns(c) > 0) { target = c; break; }
+    }
+    if (!target) {
+      for (const c of candidates) {
+        if (c.id === activeConvId) break;
+        const plan = storageSummaryPlan(c);
+        if (!plan) { skipped.add(c.id); continue; }
+        if (!plan.toSummarize.length) { skipped.add(c.id); continue; }
+        setStorageNotice('本地空间不足，正在把旧对话整理成摘要…');
+        let parsed = null;
+        try { parsed = await requestSummary(c.summary, plan.toSummarize); } catch (e) { parsed = null; }
+        if (c.id === activeConvId) break;
+        if (!parsed) {
+          summaryFailed = true;
+          skipped.add(c.id);
+          continue;
+        }
+        c.summary = { ...parsed, covered: plan.coveredTarget, updatedAt: Date.now() };
+        target = c;
+        break;
+      }
+    }
+    if (!target) break;
+    if (target.id === activeConvId) { skipped.add(target.id); continue; }
+    if (!dropOneCoveredTurn(target)) { skipped.add(target.id); continue; }
+    res = writeSessionNow();
+    storageState.lastResult = res;
+    if (res.ok) {
+      storageState.dirty = false;
+      setStorageNotice('');
+      return true;
+    }
+    if (!isStoragePressure(res)) {
+      storageState.dirty = true;
+      setStorageNotice('本地存储写入失败：刷新后可能丢失最新内容，请检查浏览器存储设置。');
+      return false;
+    }
+  }
+
+  if (!summaryFailed) {
+    const evicted = [];
+    while (conversations.length > 1) {
+      const victim = conversations
+        .filter((c) => c && c.id !== activeConvId)
+        .sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0))[0];
+      if (!victim) break;
+      conversations = conversations.filter((c) => c.id !== victim.id);
+      evicted.push(victim.title || '新对话');
+      res = writeSessionNow();
+      storageState.lastResult = res;
+      if (res.ok) {
+        storageState.dirty = false;
+        setStorageNotice('本地空间不足，已移除最早的对话：' + evicted.join('、') + '。');
+        return true;
+      }
+      if (!isStoragePressure(res)) break;
+    }
+  }
+
+  storageState.dirty = true;
+  setStorageNotice('本地存储写入失败：刷新后可能丢失最新内容，请删除旧对话或清理抓取暂存后重试。');
+  return false;
+}
+
+function ensureStorageFits() {
+  if (storageState.cleaningPromise) return storageState.cleaningPromise;
+  storageState.cleaning = true;
+  storageState.cleaningPromise = cleanupStorageToFit()
+    .catch(() => {
+      storageState.dirty = true;
+      setStorageNotice('本地空间整理失败，请删除旧对话或清理抓取暂存后重试。');
+      return false;
+    })
+    .finally(() => {
+      storageState.cleaningPromise = null;
+      storageState.cleaning = false;
+    });
+  return storageState.cleaningPromise;
 }
 
 /** 发送前总账闸门：超 150K 先摘要压缩；压不动退回优先级裁剪；超硬线才拦截。 */
@@ -390,8 +529,13 @@ function readFetchPage(id, offset, maxChars) {
   const n = Math.min(16000, Math.max(500, Number(maxChars) || FETCH_PAGE_CHARS));
   const chunk = item.text.slice(off, off + n);
   const next = off + chunk.length;
+  const storedChars = item.text.length;
+  const totalChars = Number.isFinite(+item.totalChars) && +item.totalChars > storedChars
+    ? Math.floor(+item.totalChars)
+    : storedChars;
+  const truncated = item.truncated === true || totalChars > storedChars;
   fetchTouchedThisTurn = true;
-  return JSON.stringify({
+  const payload = {
     ok: true,
     id: item.id,
     url: item.url,
@@ -400,9 +544,15 @@ function readFetchPage(id, offset, maxChars) {
     text: chunk,
     chars: chunk.length,
     next_offset: next,
-    total_chars: item.text.length,
-    done: next >= item.text.length,
-  });
+    total_chars: totalChars,
+    done: next >= storedChars,
+  };
+  if (truncated) {
+    payload.stored_chars = storedChars;
+    payload.truncated = true;
+    payload.note = '本地只保留前 ' + storedChars + ' 字预览；完整正文请重新 fetch_url';
+  }
+  return JSON.stringify(payload);
 }
 
 function currentPage() {
@@ -1524,8 +1674,12 @@ function ensureChatInputStyle() {
     '#chatMount .pae-chat-history{display:none;flex:1;min-height:0;flex-direction:column;}',
     '#chatMount .pae-chat.hist-open .pae-chat-history{display:flex;}',
     '#chatMount .pae-chat.hist-open .pae-chat-hint,',
+    '#chatMount .pae-chat.hist-open .pae-chat-storage,',
     '#chatMount .pae-chat.hist-open .pae-chat-log,',
     '#chatMount .pae-chat.hist-open .pae-chat-form{display:none;}',
+    '#chatMount .pae-chat-storage{display:none;margin:0 12px 8px;padding:7px 10px;border:1px solid rgba(217,119,6,.38);border-radius:8px;',
+    '  background:rgba(217,119,6,.08);color:var(--fg2);font-size:12px;line-height:1.45;flex:none;}',
+    '#chatMount .pae-chat-storage.on{display:block;}',
     '#chatMount .pae-hist-bar{padding:10px 12px 0;flex:none;}',
     '#chatMount .pae-hist-back{background:transparent;border:0;color:var(--fg2);font-size:13px;cursor:pointer;padding:4px 6px;border-radius:8px;}',
     '#chatMount .pae-hist-back:hover{background:var(--bg2);color:var(--fg);}',
@@ -1561,6 +1715,7 @@ function mount() {
 
   const wrap = el('div', 'pae-chat');
   const hint = el('div', 'pae-chat-hint', '可问负载分析、显存或调度。聚合结果会发给外网模型分析。');
+  const storageNote = el('div', 'pae-chat-storage');
   const log = el('div', 'pae-chat-log');
   const form = el('div', 'pae-chat-form');
   const box = document.createElement('textarea');
@@ -1608,6 +1763,7 @@ function mount() {
   form.appendChild(box);
   form.appendChild(send);
   wrap.appendChild(hint);
+  wrap.appendChild(storageNote);
   wrap.appendChild(log);
   wrap.appendChild(form);
   wrap.appendChild(histPanel);
@@ -1629,6 +1785,11 @@ function mount() {
     log.appendChild(m);
     log.scrollTop = log.scrollHeight;
     return m;
+  }
+
+  function renderStorageNote() {
+    storageNote.textContent = storageNotice;
+    storageNote.classList.toggle('on', !!storageNotice);
   }
 
   function renderHistory() {
@@ -1674,6 +1835,12 @@ function mount() {
     }
   }
 
+  storageUiHook = () => {
+    renderStorageNote();
+    if (wrap.classList.contains('hist-open')) renderHistoryList();
+  };
+  renderStorageNote();
+
   function deleteConversation(id) {
     if (busy) return;
     const target = conversations.find((c) => c.id === id);
@@ -1688,7 +1855,8 @@ function mount() {
       log.innerHTML = '';
       renderHistory();
     }
-    saveConversations(agentStore(), chatHistorySid, { activeId: activeConvId, conversations });
+    persistSession();
+    if (storageState.dirty) void ensureStorageFits();
     renderHistoryList();
   }
 
@@ -1710,6 +1878,7 @@ function mount() {
     openConversation(target);
     log.innerHTML = '';
     renderHistory();
+    if (storageState.dirty) void ensureStorageFits();
   }
 
   function newChat() {
@@ -1721,6 +1890,7 @@ function mount() {
     showHistory(false);
     log.innerHTML = '';
     persistSession();
+    if (storageState.dirty) void ensureStorageFits();
   }
 
   function syncInput() {
@@ -1782,6 +1952,7 @@ function mount() {
     let conv = null;
     let itemsBefore = 0;
     let committed = false;
+    let cleanupAttempted = false;
     try {
       syncSessionSid();
       toolTurnGuard.reset();
@@ -1854,6 +2025,10 @@ function mount() {
       else pending.textContent = out;
       await maybeSummarize();
       finishChatTurn();
+      if (storageState.dirty) {
+        cleanupAttempted = true;
+        await ensureStorageFits();
+      }
     } catch (err) {
       if (!committed && conv && Array.isArray(conv.items) && conv.items.length > itemsBefore) {
         conv.items = conv.items.slice(0, itemsBefore);
@@ -1866,6 +2041,7 @@ function mount() {
       busy = false;
       syncInput();
       log.scrollTop = log.scrollHeight;
+      if (storageState.dirty && !cleanupAttempted) void ensureStorageFits();
     }
   }
 

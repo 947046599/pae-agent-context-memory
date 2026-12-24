@@ -12,6 +12,7 @@ node test/query/servicelog_map.js
 node test/agent/card_arg.js
 node test/agent/agent_session.js
 node test/agent/session_sdk_integration.js
+node test/agent/storage_guard.js
 node test/agent/session_store.js
 node test/agent/conversation_store.js
 node test/agent/conversation_summary.js

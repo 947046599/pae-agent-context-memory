@@ -35,6 +35,11 @@ const scratch = [
   assert.equal(formatFetchIndex(null, 800), '', 'null 安全');
   const tiny = formatFetchIndex(scratch, 60);
   assert.ok(tiny.length <= 60, '遵守字数上限');
+
+  const preview = [{ id: 3, url: 'https://c.com', final_url: 'https://c.com', text: '预览正文', totalChars: 5000, truncated: true }];
+  const previewIdx = formatFetchIndex(preview, 800);
+  assert.ok(previewIdx.includes('5000 字'), '刷新后的抓取目录按原文字数展示');
+  assert.ok(previewIdx.includes('仅存预览'), '标出当前只有预览');
 }
 
 // 全文块：含正文；超长时截断并提示用 read_fetch 继续
@@ -44,6 +49,10 @@ const scratch = [
   const capped = formatFetchFullBlock([{ id: 9, url: 'https://c.com', final_url: 'https://c.com', text: '很'.repeat(2000) }], 500);
   assert.ok(capped.length <= 500, '不超上限');
   assert.ok(capped.includes('read_fetch'), '截断时提示继续读');
+
+  const previewFull = formatFetchFullBlock([{ id: 3, url: 'https://c.com', final_url: 'https://c.com', text: '预览正文', totalChars: 5000, truncated: true }], 800);
+  assert.ok(previewFull.includes('5000 字'), '全文块头部显示原文字数');
+  assert.ok(previewFull.includes('仅存预览'), '提示刷新后只有预览');
 }
 
 // 空闲过期：活跃时清零；连续 10 轮没用仍保留，第 11 轮清掉

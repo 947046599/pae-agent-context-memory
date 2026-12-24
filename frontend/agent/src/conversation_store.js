@@ -1,6 +1,7 @@
 import { clearSession, loadSession, sanitizeState } from './session_store.js';
 import { normalizeSummary } from './conversation_summary.js';
 import { historyFromItems, itemsFromHistory, normalizeAgentItems } from './agent_history.js';
+import { STORAGE_TOTAL_CHARS, previewFetchForStorage } from './storage_guard.js';
 
 export const CONVERSATION_VERSION = 2;
 export const MAX_CONVERSATIONS = 30;
@@ -103,23 +104,44 @@ export function loadConversations(storage, sid) {
   return { activeId, conversations };
 }
 
-export function saveConversations(storage, sid, state) {
-  if (!storage) return false;
+function isQuotaError(err) {
+  if (!err) return false;
+  if (err.name === 'QuotaExceededError' || err.code === 22 || err.code === 1014) return true;
+  return /quota|exceeded|配额/i.test(String(err.message || err));
+}
+
+/** 写出会话列表并返回明确结果：ok / budget（超预算未写）/ quota / storage / error。 */
+export function writeConversations(storage, sid, state, options) {
+  const maxChars = options && Number.isFinite(+options.maxChars)
+    ? Math.max(0, Math.floor(+options.maxChars))
+    : STORAGE_TOTAL_CHARS;
   const conversations = repairList(Array.isArray(state && state.conversations) ? state.conversations : [], Date.now());
-  if (!conversations.length) return false;
+  if (!conversations.length) return { ok: false, reason: 'empty', chars: 0, maxChars };
   const wanted = text(state && state.activeId);
   const activeId = conversations.some((c) => c.id === wanted) ? wanted : conversations[0].id;
   const stored = conversations.map((c) => ({
     id: c.id, title: c.title, createdAt: c.createdAt, updatedAt: c.updatedAt,
-    items: c.items, skills: c.skills, fetch: c.fetch, summary: c.summary,
+    items: c.items, skills: c.skills, fetch: previewFetchForStorage(c.fetch), summary: c.summary,
   }));
+  let serialized;
   try {
-    storage.setItem(conversationsKey(sid), JSON.stringify({ v: CONVERSATION_VERSION, activeId, conversations: stored }));
-    return true;
+    serialized = JSON.stringify({ v: CONVERSATION_VERSION, activeId, conversations: stored });
   } catch (e) {
-    // 存储配额不足或被禁用：放弃持久化，本轮对话仍可继续。
-    return false;
+    return { ok: false, reason: 'error', chars: 0, maxChars };
   }
+  const chars = serialized.length;
+  if (chars > maxChars) return { ok: false, reason: 'budget', chars, maxChars };
+  if (!storage) return { ok: false, reason: 'storage', chars, maxChars };
+  try {
+    storage.setItem(conversationsKey(sid), serialized);
+    return { ok: true, chars, maxChars };
+  } catch (e) {
+    return { ok: false, reason: isQuotaError(e) ? 'quota' : 'error', chars, maxChars };
+  }
+}
+
+export function saveConversations(storage, sid, state, options) {
+  return writeConversations(storage, sid, state, options).ok;
 }
 
 export function removeConversation(state, id) {

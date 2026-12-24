@@ -2,9 +2,10 @@
 import assert from 'node:assert/strict';
 import {
   CONVERSATION_VERSION, MAX_CONVERSATIONS, conversationsKey, newConversation,
-  titleFromHistory, loadConversations, saveConversations, migrateLegacySession, relativeTime,
+  titleFromHistory, loadConversations, saveConversations, writeConversations, migrateLegacySession, relativeTime,
   removeConversation, clearConversations,
 } from '../../frontend/agent/src/conversation_store.js';
+import { FETCH_PERSIST_PREVIEW_CHARS } from '../../frontend/agent/src/storage_guard.js';
 import { sessionKey, SESSION_VERSION } from '../../frontend/agent/src/session_store.js';
 
 function fakeStorage() {
@@ -79,18 +80,53 @@ assert.equal(loadConversations(store, sidB), null, '另一个会话看不到 A �
     { type: 'function_call_result', callId: 'c1', name: 'get_hot_ops', status: 'completed', output: { type: 'text', text: '{"items":[1]}' } },
     { role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'aclnn_Matmul' }] },
   ];
-  const conv = { ...newConversation(1000), id: 'c-items', title: '热算子', items, updatedAt: 2000 };
+  const longFetch = { id: 1, url: 'https://x', final_url: 'https://x', text: '甲'.repeat(3000) };
+  const conv = { ...newConversation(1000), id: 'c-items', title: '热算子', items, fetch: [longFetch], updatedAt: 2000 };
   assert.equal(saveConversations(s, sidA, { activeId: 'c-items', conversations: [conv] }), true);
   const raw = s.getItem(conversationsKey(sidA));
   assert.ok(raw.includes('function_call_result'), '工具调用与结果写入存储');
   assert.ok(!raw.includes('"history"'), 'history 只是派生视图，不重复落盘');
+  const rawFetch = JSON.parse(raw).conversations[0].fetch[0];
+  assert.equal(rawFetch.text.length, FETCH_PERSIST_PREVIEW_CHARS, '抓取全文落盘只保留预览');
+  assert.equal(rawFetch.totalChars, 3000, '同时记录原文字数');
+  assert.equal(rawFetch.truncated, true);
+  assert.equal(longFetch.text.length, 3000, '写入不修改内存里的抓取全文');
   const loaded = loadConversations(s, sidA).conversations[0];
   assert.equal(loaded.items.length, 4, '完整条目原样读回');
   assert.equal(loaded.items[2].type, 'function_call_result');
+  assert.equal(loaded.fetch[0].text.length, FETCH_PERSIST_PREVIEW_CHARS);
+  assert.equal(loaded.fetch[0].totalChars, 3000);
+  assert.equal(loaded.fetch[0].truncated, true);
   assert.deepEqual(loaded.history, [
     { role: 'user', content: '热算子？' },
     { role: 'assistant', content: 'aclnn_Matmul' },
   ], '纯文本视图从 items 派生');
+}
+
+// 写入前预算与配额失败：返回明确原因，不假装已保存
+{
+  const s = fakeStorage();
+  const conv = { ...newConversation(1000), id: 'big', title: '大对话', items: [{ role: 'user', content: '很长'.repeat(200) }] };
+  const res = writeConversations(s, sidA, { activeId: 'big', conversations: [conv] }, { maxChars: 120 });
+  assert.equal(res.ok, false, '超预算不写');
+  assert.equal(res.reason, 'budget');
+  assert.ok(res.chars > 120);
+  assert.equal(s.getItem(conversationsKey(sidA)), null, '超预算时不产生半截写入');
+  assert.equal(saveConversations(s, sidA, { activeId: 'big', conversations: [conv] }, { maxChars: 120 }), false);
+
+  const quotaStore = {
+    getItem: () => null,
+    setItem: () => {
+      const err = new Error('QuotaExceededError');
+      err.name = 'QuotaExceededError';
+      throw err;
+    },
+    removeItem: () => {},
+  };
+  const q = writeConversations(quotaStore, sidA, { activeId: 'big', conversations: [conv] });
+  assert.equal(q.ok, false);
+  assert.equal(q.reason, 'quota', '浏览器配额异常可识别');
+  assert.equal(saveConversations(quotaStore, sidA, { activeId: 'big', conversations: [conv] }), false);
 }
 
 // v1 多对话数据兼容：history 自动补成 items

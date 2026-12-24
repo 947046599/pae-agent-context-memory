@@ -4,6 +4,19 @@ export const FETCH_TTL_TURNS = 10;
 const URL_RE = /(https?:\/\/|www\.)/i;
 const KEYWORDS = ['网页', '链接', '网址', '文档', '原文', '抓取', '那篇', '这篇', '那页', '这页', 'url', 'http'];
 
+function fetchMeta(entry) {
+  const stored = String((entry && entry.text) || '').length;
+  const declared = Number(entry && entry.totalChars);
+  const total = Number.isFinite(declared) && declared > stored ? Math.floor(declared) : stored;
+  const truncated = !!(entry && entry.truncated) || total > stored;
+  return { total, stored, truncated };
+}
+
+function fetchCharsLabel(entry) {
+  const meta = fetchMeta(entry);
+  return '（共 ' + meta.total + ' 字' + (meta.truncated ? '，仅存预览' : '') + '）';
+}
+
 /** 本轮是否跟抓过的网页有关：问题带网址/相关词，或最近消息里出现过网址，或 web-fetch 激活。 */
 export function isFetchRelevant(question, recentMessages, opts) {
   const q = String(question || '');
@@ -27,7 +40,7 @@ export function formatFetchIndex(scratch, cap) {
   let used = head.length;
   for (let i = scratch.length - 1; i >= 0; i--) {
     const e = scratch[i];
-    const line = '\n- [' + e.id + '] ' + (e.final_url || e.url) + '（共 ' + String(e.text || '').length + ' 字）';
+    const line = '\n- [' + e.id + '] ' + (e.final_url || e.url) + fetchCharsLabel(e);
     if (used + line.length > cap) break;
     lines.push(line);
     used += line.length;
@@ -43,7 +56,7 @@ export function formatFetchFullBlock(scratch, cap) {
   for (let i = scratch.length - 1; i >= 0; i--) {
     const e = scratch[i];
     const text = String(e.text || '');
-    const head = '\n### [' + e.id + '] ' + (e.final_url || e.url) + '（共 ' + text.length + ' 字）\n';
+    const head = '\n### [' + e.id + '] ' + (e.final_url || e.url) + fetchCharsLabel(e) + '\n';
     if (used + head.length >= cap) break;
     const remain = cap - used - head.length;
     const body = text.length > remain

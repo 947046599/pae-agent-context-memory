@@ -35,6 +35,14 @@ function repairFetch(list) {
         text: text(e.text),
       };
       if (Number.isFinite(+e.idleTurns)) out.idleTurns = Math.max(0, Math.floor(+e.idleTurns));
+      const storedChars = out.text.length;
+      const declaredTotal = Number.isFinite(+e.totalChars) && +e.totalChars > 0
+        ? Math.max(storedChars, Math.floor(+e.totalChars))
+        : storedChars;
+      if (e.truncated === true || declaredTotal > storedChars) {
+        out.totalChars = declaredTotal;
+        out.truncated = true;
+      }
       return out;
     });
 }
