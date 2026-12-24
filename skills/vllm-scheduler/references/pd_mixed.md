@@ -23,4 +23,4 @@
 
 - TTFT / TPOT **只能**来自 `simulate_scheduler` 的 `metrics`
 - `precision.tier=scheduler`：只讲排队方向与是否顶满，不要当成下一轮压测绝对值
-- `precision.tier=hybrid`：再看快照 `devicePhases`（负载分析 Prefill/Decode chunk 均时，可能含混跑）并激活 `profiling-query`。时延数字仍只引用 `metrics`。`deviceTable=false` 时不要说「已按 NPU 逐步锚校准」
+- `precision.tier=hybrid`：激活 `profiling-query` 后调 `get_overview`，看其中的 `phases`（负载分析 Prefill/Decode chunk 均时，可能含混跑）。时延数字仍只引用 `metrics`。`deviceTable=false` 时不要说「已按 NPU 逐步锚校准」

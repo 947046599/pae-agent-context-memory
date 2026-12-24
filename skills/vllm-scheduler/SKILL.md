@@ -14,14 +14,14 @@ description: "本地 vllm-ascend 调度 what-if：改 max-num-batched-tokens / m
    - `colocated` → `read_skill_file` `references/pd_mixed.md`
    - `disagg` → `read_skill_file` `references/pd_disagg.md`
 3. `simulate_scheduler`：覆盖 mnbt / mns / KV / 到达模式后取 TTFT / TPOT / E2EL
-4. `precision.tier=hybrid`（本组已挂 Profiling）→ 快照 `devicePhases` / `overview.phases` 是负载分析的 Prefill/Decode **chunk 耗时**（device，不是 TTFT/TPOT）。再 `activate_skill("profiling-query")` 查热算子。时延数字仍只引用 `simulate_scheduler` 的 `metrics`
+4. `precision.tier=hybrid`（本组已挂 Profiling）→ 状态卡不含明细；`activate_skill("profiling-query")` 后调 `get_overview`，用其中的 `phases` 看负载分析的 Prefill/Decode **chunk 耗时**（device，不是 TTFT/TPOT）。再按需查热算子。时延数字仍只引用 `simulate_scheduler` 的 `metrics`
 5. 若返回 `error`：请用户去工作台挂分布图或改参数，不要编数字
 
 并发口径见 `references/concurrency.md`。配置项见 `references/config.md`。
 
 ## 精度（必须写进回答）
 
-快照或 `get_scheduler_context` 里的 `precision`：
+状态卡或 `get_scheduler_context` 里的 `precision`：
 
 - `none`：未挂分布图，不能仿真
 - `scheduler`：只有调度三源。可讲排队、是否顶满 mns、改参**方向**；TTFT/TPOT 是调度模型，不是 NPU 逐步锚

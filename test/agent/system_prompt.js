@@ -26,6 +26,12 @@ assert.ok(!SYSTEM.includes('search_community_prs'), '社区 PR 用法应在 comm
 // 技能正文改为由 SDK Session 保存的工具结果带回，不再每轮拼进系统提示
 assert.ok(!src.includes('const chunk = String(sk.body)'), '技能正文不应再每轮拼进系统提示');
 
+// 快照只放小状态卡，抓取只放目录；完整明细走工具结果
+assert.ok(src.includes('snapshotBriefJson('), '系统提示使用快照状态卡');
+assert.ok(!src.includes('snapshotPromptJson('), '不再每轮发送完整快照');
+assert.ok(src.includes('formatFetchIndex(fetchScratch'), '抓取只列目录');
+assert.ok(!src.includes('formatFetchFullBlock(fetchScratch'), '抓取全文不直接注入系统提示');
+
 // 细节规则确实由 Skill 说明承载
 const root = new URL('../../skills/', import.meta.url);
 const pq = fs.readFileSync(new URL('profiling-query/SKILL.md', root), 'utf8');

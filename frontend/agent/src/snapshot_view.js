@@ -1,102 +1,75 @@
 import { compactToolResult } from './tool_result_guard.js';
 
-export const LIGHT_HOT_OPS = 5;
-export const MIN_HOT_OPS = 3;
+export const SNAPSHOT_BRIEF_CAP = 1200;
 
-const LIGHT_NOTE = '快照只带概要与前几条热算子；需要 chunk 模块拆分、整文件热算子或多卡明细时，请调用对应工具（get_module_breakdown / get_hot_ops(scope=file) / compare_cards 等）。';
-
-function clone(value) {
-  return JSON.parse(JSON.stringify(value));
+function hashText(value) {
+  const s = value == null ? '' : String(value);
+  let hash = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    hash ^= s.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
-/** 轻快照：去掉每轮固定发送的 chunk 模块拆分与整文件热算子，热算子只留最耗时前 5 条。 */
-export function lightenSnapshot(snap) {
-  if (!snap || typeof snap !== 'object') return snap;
-  const out = clone(snap);
-  const omitted = [];
-  if (Array.isArray(out.chunkModules) && out.chunkModules.length) {
-    omitted.push('chunkModules');
-    delete out.chunkModules;
-  } else if (out.chunkModules !== undefined) {
-    delete out.chunkModules;
-  }
-  if (out.chunkModulesOmitted !== undefined) delete out.chunkModulesOmitted;
-  if (out.hotOpsFile !== undefined) {
-    if (out.hotOpsFile) omitted.push('hotOpsFile');
-    delete out.hotOpsFile;
-  }
-  if (out.hotOps && Array.isArray(out.hotOps.ops) && out.hotOps.ops.length > LIGHT_HOT_OPS) {
-    const before = out.hotOps.ops.length;
-    out.hotOps.ops = out.hotOps.ops.slice(0, LIGHT_HOT_OPS);
-    out.hotOps.truncated = true;
-    omitted.push('hotOps:' + before + '→' + LIGHT_HOT_OPS);
-  }
-  if (omitted.length) {
-    out.snapshotView = { light: true, omitted, note: LIGHT_NOTE };
-  }
-  return out;
-}
-
-/** 把快照序列化成提示里的 JSON：先轻量化，仍超预算则按固定顺序结构化缩减，保证始终是合法 JSON。 */
-export function snapshotPromptJson(snap, cap) {
-  const limit = Math.max(400, Math.floor(Number(cap) || 14000));
-  const out = lightenSnapshot(snap);
-  const omitted = [];
-  const size = () => JSON.stringify(out).length;
-
-  if (size() > limit && out.hotOps && Array.isArray(out.hotOps.ops) && out.hotOps.ops.length > MIN_HOT_OPS) {
-    const before = out.hotOps.ops.length;
-    out.hotOps.ops = out.hotOps.ops.slice(0, MIN_HOT_OPS);
-    out.hotOps.truncated = true;
-    omitted.push('hotOps:' + before + '→' + out.hotOps.ops.length);
-  }
-  if (size() > limit && out.modules && Array.isArray(out.modules.items) && out.modules.items.length > 4) {
-    const before = out.modules.items.length;
-    out.modules.items = out.modules.items.slice(0, 4);
-    omitted.push('modules:' + before + '→4');
-  }
-  if (size() > limit && out.overview && Array.isArray(out.overview.cards) && out.overview.cards.length > 4) {
-    const before = out.overview.cards.length;
-    out.overview.cards = out.overview.cards.slice(0, 4);
-    omitted.push('cards:' + before + '→4');
-  }
-  if (size() > limit && out.overview && Array.isArray(out.overview.warnings) && out.overview.warnings.length) {
-    out.overview.warnings = [];
-    omitted.push('warnings');
-  }
-  if (size() > limit && out.hotOps && Array.isArray(out.hotOps.ops) && out.hotOps.ops.length > 1) {
-    const before = out.hotOps.ops.length;
-    out.hotOps.ops = out.hotOps.ops.slice(0, 1);
-    out.hotOps.truncated = true;
-    omitted.push('hotOps:' + before + '→1');
-  }
-  if (size() > limit && out.modules && Array.isArray(out.modules.items) && out.modules.items.length > 1) {
-    const before = out.modules.items.length;
-    out.modules.items = out.modules.items.slice(0, 1);
-    omitted.push('modules:' + before + '→1');
-  }
-  if (size() > limit && out.devicePhases) {
-    delete out.devicePhases;
-    omitted.push('devicePhases');
-  }
-  if (size() > limit && out.modules) {
-    delete out.modules;
-    omitted.push('modules');
-  }
-  if (size() > limit && out.hotOps) {
-    delete out.hotOps;
-    omitted.push('hotOps');
-  }
-  if (size() > limit && out.overview && Array.isArray(out.overview.cards) && out.overview.cards.length > 2) {
-    const before = out.overview.cards.length;
-    out.overview.cards = out.overview.cards.slice(0, 2);
-    omitted.push('cards:' + before + '→2');
-  }
-  if (omitted.length) {
-    out.snapshotTruncated = true;
-    out.snapshotOmitted = omitted;
-  }
+function dropToFit(out, cap) {
   let text = JSON.stringify(out);
-  if (text.length > limit) text = compactToolResult(text, limit).text;
-  return text;
+  if (text.length <= cap) return text;
+  for (const key of ['selection', 'currentScope', 'precision', 'missing', 'members', 'group_name', 'stages', 'chunks', 'layers']) {
+    delete out[key];
+    text = JSON.stringify(out);
+    if (text.length <= cap) return text;
+  }
+  return compactToolResult(text, cap).text;
+}
+
+/**
+ * 每轮只带一张小状态卡：数据组、模型、层/chunk/卡数、默认卡与版本。
+ * 具体耗时/算子/模块等明细不进状态卡，由模型按需调用查询工具获取。
+ */
+export function snapshotBriefJson(snap, options) {
+  const opts = options || {};
+  const cap = Number.isFinite(+opts.cap) && +opts.cap >= 200 ? Math.floor(+opts.cap) : SNAPSHOT_BRIEF_CAP;
+  if (!snap || typeof snap !== 'object' || snap.ready === false) {
+    const out = {
+      ready: false,
+      error: snap && snap.error ? String(snap.error) : '当前没有可用数据组',
+      group_id: snap && snap.group_id ? String(snap.group_id) : null,
+      missing: Array.isArray(snap && snap.missing) ? snap.missing : [],
+    };
+    return dropToFit(out, cap);
+  }
+  const ov = snap.overview && typeof snap.overview === 'object' ? snap.overview : {};
+  const cards = Array.isArray(ov.cards) ? ov.cards : [];
+  const cardCount = Number.isFinite(+ov.cardN) ? Math.max(0, Math.floor(+ov.cardN)) : cards.length;
+  const defaultCard = ov.defaultCard && typeof ov.defaultCard === 'object'
+    ? (ov.defaultCard.key || ov.defaultCard.label || '')
+    : (ov.defaultCard || '');
+  const versionSource = opts.version != null
+    ? opts.version
+    : JSON.stringify({
+      group_id: snap.group_id || null,
+      members: snap.members || {},
+      model: ov.model || ov.name || null,
+      layers: ov.layers ?? null, stages: ov.stages ?? null, chunks: ov.chunks ?? null,
+      cards: cardCount, defaultCard: defaultCard || null, currentScope: ov.currentScope || null,
+    });
+  const out = {
+    ready: true,
+    version: hashText(versionSource),
+    group_id: snap.group_id || null,
+    model: ov.model || ov.name || null,
+    layers: ov.layers ?? null,
+    stages: ov.stages ?? null,
+    chunks: ov.chunks ?? null,
+    cards: cardCount,
+    defaultCard: defaultCard || null,
+    group_name: snap.group_name || null,
+    members: snap.members && typeof snap.members === 'object' ? snap.members : {},
+    missing: Array.isArray(snap.missing) ? snap.missing : [],
+    precision: snap.precision || null,
+    currentScope: ov.currentScope || null,
+    selection: ov.selection || null,
+  };
+  return dropToFit(out, cap);
 }

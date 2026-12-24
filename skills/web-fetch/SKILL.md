@@ -1,6 +1,6 @@
 ---
 name: "web-fetch"
-description: "通过平台后端拉取公网 HTTPS 页面或文档的纯文本。用户给出网页链接、要摘要/核对在线文档时使用。内容只能来自 fetch_url / read_fetch / 提示中的「最近抓取」，不要编造网页内容。"
+description: "通过平台后端拉取公网 HTTPS 页面或文档的纯文本。用户给出网页链接、要摘要/核对在线文档时使用。内容只能来自 fetch_url / read_fetch 的工具结果，不要编造网页内容。"
 ---
 
 # Web Fetch
@@ -9,9 +9,9 @@ description: "通过平台后端拉取公网 HTTPS 页面或文档的纯文本�
 
 成功 `fetch_url` 后：
 
-1. 全文写入 **session 暂存**（按 `X-PAE-Session` 隔离，刷新清空）
-2. 提示词里会出现 **「最近抓取」**（受 `CONTEXT_BUDGET` 的 fetch 份额限制）
-3. 工具返回短 `preview` + `id`；未展示部分用 `read_fetch` 分页
+1. 全文写入 **session 暂存**（按 `X-PAE-Session` 隔离；刷新后本地只保留前 2000 字预览，要全文需重新 `fetch_url`）
+2. 提示词里只会出现 **「最近抓取」目录**（id、网址、原文字数），不会每轮注入正文；不存在「相关时自动带全文」
+3. 工具返回短 `preview` + `id`；需要正文时用 `read_fetch` 按需分页取，工具结果会留在会话历史里
 
 ## 工具
 

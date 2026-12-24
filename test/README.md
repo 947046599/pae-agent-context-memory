@@ -23,10 +23,10 @@ test/
     context_budget.js           1M 上下文模型的预算参数：窗口推导、四块字符上限、token 粗估
     context_usage.js            上下文真实用量：SDK/DeepSeek usage 解析、滑动校准、圆环百分比与阈值
     tool_result_guard.js        工具结果守卫：超预算结构化压缩（保前丢尾、保留标量、附说明）与单轮累计上限
-    snapshot_view.js            快照轻量化与结构化缩减：去 chunk 明细/整文件热算子，超预算按序丢并保证合法 JSON
+    snapshot_view.js            快照状态卡：只保留数据组/模型/层/chunk/卡数/defaultCard/版本（≤1200 字），不含耗时明细
     system_prompt.js            系统提示回归：通用约束保留、细节路由留在 Skill、字数 ≤1600
     context_guard.js            发送前总账闸门：工具 schema 估算、150K 触发摘要、784K 硬线、摘要切分规划
-    fetch_view.js               抓取暂存按需注入：相关性判断、目录/全文块、10 轮空闲过期
+    fetch_view.js               抓取暂存：目录/预览与 10 轮空闲过期（系统提示只注入目录，正文走 read_fetch）
   query/
     core.js                     查询总线 register / get / list（含 profiling.js 不得覆盖总线）
     group.js                    数据组 CRUD、切组隔离、旧挂载迁移

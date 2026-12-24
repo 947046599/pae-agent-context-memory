@@ -85,7 +85,7 @@ assert.equal(loadConversations(store, sidB), null, '另一个会话看不到 A �
   ];
   const longFetch = { id: 1, url: 'https://x', final_url: 'https://x', text: '甲'.repeat(3000) };
   const usage = {
-    model: 'deepseek-flash', source: 'actual', at: 1700000000000,
+    model: 'tencent/deepseek-v4.1-flash', source: 'actual', at: 1700000000000,
     lastInputTokens: 12345, lastOutputTokens: 456, cachedTokens: 789,
     firstInputTokens: 12000, runInputTokens: 24000, runOutputTokens: 900,
     requests: 2, estimatedInputTokens: 13000, calibrationRatio: 0.18,

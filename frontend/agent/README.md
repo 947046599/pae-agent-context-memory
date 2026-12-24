@@ -21,8 +21,9 @@ npm run build
 - OpenAI 兼容网关：`/api/v1/profiling-openai`（密钥只在 backend）
 - 会话历史：每条对话是一个 SDK `Session`，条目（问题、工具调用、工具结果、回答）由 `@openai/agents` 的 `run(..., { session })` 读写并存入 sessionStorage；平台只负责按轮裁剪、摘要和渲染问答视图
 - 本地存储守卫：整个 sid 预算 1.5M 字符，抓取暂存写入本地时只留 2000 字预览（内存仍保留全文）；超预算时先给旧对话补摘要，再只裁摘要覆盖的整轮，摘要失败不硬删并给出页面提示
-- 上下文预算：按 1M token 窗口模型（DeepSeek V4 Flash 等）配置 `MODEL_CONTEXT_TOKENS=1,000,000`，日常可变内容控制在约 100K 字符，150K token 触发摘要压缩、784K token 为硬输入上限
+- 上下文预算：按 1M token 窗口模型（`tencent/deepseek-v4.1-flash`）配置 `MODEL_CONTEXT_TOKENS=1,000,000`，日常可变内容控制在约 100K 字符，150K token 触发摘要压缩、784K token 为硬输入上限
 - 上下文真实用量：读取 SDK `rawResponses` 中每次模型请求的真实 `usage`（输入、输出、缓存命中），把最近一次请求的 `inputTokens` 存入对话 `usage`；发送前估算按“真实首轮输入 ÷ 估算”的最近 5 次滑动比例校准；输入区小圆环显示相对 1M 窗口的占比，悬停/聚焦显示明细
+- 快照与抓取按需：每轮系统提示只放 ≤1200 字快照状态卡（数据组/模型/层/chunk/卡数/defaultCard/版本）和抓取目录（id/URL/字数），不含耗时明细与网页正文；概览/热算子/模块/分卡走已有查询工具，网页正文用 `read_fetch` 按需分页，工具结果由 SDK Session 保存复用
 - 对话摘要：按轮从 SDK 条目生成结构化提要（用户、回答、工具精确数字/数组摘要、技能 id 与规则摘录），每批约 2.4 万字符按轮分批滚动合并；摘要输出新增 `keyData` 保存关键指标/范围/来源并包含 `mode`；模型首次失败重试一次，仍失败则用本地 `extractive` 保底摘要，只有摘要（含保底）覆盖后才裁旧轮次
 - Profiling 查询：`frontend/query/profiling.js`，助手 `PA.query.get('profiling')`
 - 显存估算：`frontend/query/kv_calculator.js`，助手 `PA.query.get('memory')`

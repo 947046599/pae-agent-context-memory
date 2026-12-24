@@ -25,12 +25,12 @@ import {
   contextCaps, SUMMARY_TRIGGER_RATIO, MODEL_CONTEXT_TOKENS, SUMMARY_TRIGGER_TOKENS, HARD_INPUT_TOKENS,
 } from './context_budget.js';
 import { createTurnGuard } from './tool_result_guard.js';
-import { snapshotPromptJson } from './snapshot_view.js';
+import { SNAPSHOT_BRIEF_CAP, snapshotBriefJson } from './snapshot_view.js';
 import {
   decideBudgetAction, estimateStaticTokens, toolsSchemaText,
 } from './context_guard.js';
 import {
-  ageFetchScratch, formatFetchFullBlock, formatFetchIndex, isFetchRelevant,
+  ageFetchScratch, formatFetchIndex,
 } from './fetch_view.js';
 
 // SDK 默认把运行轨迹（含工具返回的算子名与耗时）上报到 OpenAI tracing，与「数据不出浏览器」冲突。
@@ -59,11 +59,11 @@ const SYSTEM =
   '你是AI可视化负载分析平台助手，用中文 Markdown 回答（可用标题、粗体、列表、表格；算子名用行内代码）。' +
   '平台的四项能力都在浏览器本地完成：AI负载分析（Profiling）、显存计算（KV Cache）、调度仿真（vllm-ascend what-if）、Host分析（本机 ftrace/xlsx）。' +
   'Skill 按需加载：提示末尾只列目录（名称与描述）；任务匹配时先 activate_skill(id) 读正文，再用该 Skill 声明的 tools。不要调用尚未启用的 tool；参考文件用 read_skill_file；禁止执行任意脚本，只用白名单 tool。' +
-  '数字只能来自「当前快照」或工具结果，不编造、不估算（device Free、通信带宽、MFU 都不估）；引用数字要带上范围（卡 / chunk / 层）。工具报错或没有数据就据实说明，并告诉用户在界面哪一步处理。' +
+  '数字只能来自工具结果，不编造、不估算（device Free、通信带宽、MFU 都不估）；引用数字要带上范围（卡 / chunk / 层）。工具报错或没有数据就据实说明，并告诉用户在界面哪一步处理。' +
   '当前数据组与页面写在提示开头：只引用当前组已挂载的源，不跨组借数，不按文件名猜两份上传是一组；没有数据组或没挂载数据就请用户先去工作台处理。' +
-  '简单问题可直接依据「当前快照」回答；需要更多查询或完整用法时先 activate_skill("profiling-query")。快照里的耗时属于 defaultCard（多卡时通常是代表卡），多卡对比、通信或各卡差异要传 card，或先看快照 cards。' +
+  '「当前快照状态卡」只给数据组、模型、层/chunk/卡数、defaultCard 等范围信息，不含耗时等具体数字；需要具体数字时先 activate_skill("profiling-query") 再调用查询工具，不能根据状态卡猜数字。' +
   '访问量、访客统计、意见收集是运维数据，助手没有对应 tool，禁止读取 /api/v1/stats、/api/v1/feedback，也不要复述或猜测，用户问起就说看不到。' +
-  '网页内容只能来自 fetch_url / read_fetch / 「最近抓取」，需要时先 activate_skill("web-fetch")。';
+  '网页内容只能来自 fetch_url / read_fetch 的工具结果（「最近抓取」只列目录，正文用 read_fetch 按需读取），需要时先 activate_skill("web-fetch")。';
 
 let catalog = [];
 const activeSkills = {};
@@ -135,7 +135,6 @@ let chatHistorySid = '';
 let fetchScratch = [];
 let fetchScratchSeq = 0;
 let fetchTouchedThisTurn = false;
-let fetchTurnRelevant = false;
 let conversations = [];
 let activeConvId = '';
 const skillCache = {};
@@ -374,7 +373,7 @@ function finishChatTurn() {
   chatHistory = historyFromItems(conv.items);
   conv.history = chatHistory;
   adjustSummaryOnTrim(Math.max(0, before - chatHistory.length));
-  fetchScratch = ageFetchScratch(fetchScratch, fetchTouchedThisTurn || fetchTurnRelevant);
+  fetchScratch = ageFetchScratch(fetchScratch, fetchTouchedThisTurn);
   persistSession();
 }
 
@@ -670,9 +669,7 @@ function findFetchScratch(id) {
 function fetchPromptBlock(cap) {
   syncSessionSid();
   if (!fetchScratch.length || cap <= 0) return '';
-  return fetchTurnRelevant
-    ? formatFetchFullBlock(fetchScratch, cap)
-    : formatFetchIndex(fetchScratch, Math.min(cap, 800));
+  return formatFetchIndex(fetchScratch, Math.min(cap, 800));
 }
 
 function readFetchPage(id, offset, maxChars) {
@@ -1135,7 +1132,7 @@ function systemWithSnap(snap) {
   if (page === 'kv-calculator') extra += '用户正在看显存计算。先 activate_skill("kv-calculator")，再用 estimate_memory 取数字；不要手编 GiB。';
   if (page === 'vllm-scheduler') extra += '用户正在看调度仿真。先 activate_skill("vllm-scheduler")，按 precision.pdMode 读 pd_mixed.md 或 pd_disagg.md，再用 simulate_scheduler 取 TTFT/TPOT；不要手编时延。hybrid 时可再激活 profiling-query。';
   if (page === 'host-analysis') extra += '用户正在看 Host 线程分析。先 activate_skill("host-analysis")，再用 get_host_context 取数字；尚未在本地打开 trace 则请用户在本页选择文件，不要编造时长。';
-  if (page === 'workload-analysis') extra += '用户正在看负载分析。需要查询工具时先 activate_skill("profiling-query")。问慢卡或瓶颈时再读 references/triage.md。多卡对比、通信或各卡差异要传 card，不要只用默认卡的快照。overview.model 有值时再 activate_skill("community-daily")，用该模型 id 和 category=performance 调用 search_community_prs。items 是「性能」栏，relatedFeatures 是可能影响耗时的特性合入，categoryName 仍与模型页一致。';
+  if (page === 'workload-analysis') extra += '用户正在看负载分析。需要查询工具时先 activate_skill("profiling-query")。问慢卡或瓶颈时再读 references/triage.md。多卡对比、通信或各卡差异要传 card，不要只用默认卡的工具结果。状态卡 model 有值时再 activate_skill("community-daily")，用该模型 id 和 category=performance 调用 search_community_prs。items 是「性能」栏，relatedFeatures 是可能影响耗时的特性合入，categoryName 仍与模型页一致。';
   if (page === 'home') extra += '用户在工作台。先创建数据组，再在组内挂载数据源；可介绍负载/显存/调度/Host 四项能力，或请用户打开对应页。工作台访客数字与意见收集不在助手能力范围内。';
   if (page === 'community-daily') extra += '用户正在看社区日报。问最近 PR 时先 activate_skill("community-daily")，用页面上的模型名或特性名调用 search_community_prs。功能、性能、修复、其他与模型页词条一致，用 category，不要把性能当特性。Issue 数量和支持标记以页面快照为准，不要编。问某个特性怎么和本次 Profiling 或显存配合时，先 activate_skill("usage-guide")，本地数字仍走 profiling-query 或 kv-calculator。';
   if (page === 'guide') extra += '用户正在看使用说明和案例。先 activate_skill("usage-guide")，按每一节的使用说明和案例讲场景、页面内容和怎么提问；操作顺序以说明页为准。说明页上的调度和 Host 数字是测试数据示例，不要当成用户当前测量。';
@@ -1143,10 +1140,10 @@ function systemWithSnap(snap) {
   extra += '\n匹配任务后 activate_skill(id)；解析只在浏览器本地完成。';
   const ids = Object.keys(activeSkills);
   if (ids.length) extra += '\n已激活 Skill：' + ids.join(', ') + '（正文由 activate_skill 的工具结果保存在会话历史中）。';
-  const snapJson = snapshotPromptJson(snap, caps.snap);
+  const snapJson = snapshotBriefJson(snap, { cap: SNAPSHOT_BRIEF_CAP, version: snapshotCache.key || undefined });
   return SYSTEM + extra
     + currentSummaryBlock()
-    + '\n\n## 当前快照\n```json\n' + snapJson + '\n```'
+    + '\n\n## 当前快照状态卡（只给范围，不含具体耗时；具体数字请先 activate_skill("profiling-query") 再用查询工具取）\n```json\n' + snapJson + '\n```'
     + fetchPromptBlock(caps.fetch);
 }
 
@@ -1170,14 +1167,14 @@ function makeTools() {
   const local = [
     tool({
       name: 'get_overview',
-      description: '当前数据集概览。提问时已附快照，一般不必再调。',
+      description: '当前数据集概览（模型、层/阶段/chunk、完整卡列表与阶段耗时）。需要状态卡未给出的明细时调用。',
       parameters: z.object({}),
       execute: async () => j(q().get_overview, {}),
       isEnabled: enabled('get_overview'),
     }),
     tool({
       name: 'get_module_breakdown',
-      description: '模块耗时拆分。当前范围已在快照中；传入 chunkK 可看快照未覆盖的 chunk。传 card 查看指定卡。',
+      description: '模块耗时拆分。需要模块耗时或 chunk 明细时调用；传入 chunkK 查看指定 chunk，传 card 查看指定卡。',
       parameters: z.object({
         chunkK: z.number().int().positive().optional().nullable(),
         card: cardArg,
@@ -1191,7 +1188,7 @@ function makeTools() {
     }),
     tool({
       name: 'get_hot_ops',
-      description: '耗时最高的算子。默认卡的 Top 已在快照中。整体看这张卡传 scope=file。其他卡传 card。',
+      description: '耗时最高的算子。需要具体 Top 算子时调用；默认看当前范围，整体看这张卡传 scope=file，其他卡传 card。',
       parameters: z.object({
         topN: z.number().int().min(1).max(50).optional().nullable(),
         scope: z.enum(['current', 'file']).optional().nullable(),
@@ -1645,7 +1642,7 @@ function makeTools() {
   const web = [
     tool({
       name: 'fetch_url',
-      description: '通过平台后端拉取公网 HTTPS 页面/文档。全文写入 session 暂存（提示里平时只列目录，相关时才注入正文）；返回含 id 与短 preview。需已 activate_skill("web-fetch")。',
+      description: '通过平台后端拉取公网 HTTPS 页面/文档。全文写入 session 暂存（提示里只列目录，正文用 read_fetch 按需读取）；返回含 id 与短 preview。需已 activate_skill("web-fetch")。',
       parameters: z.object({
         url: z.string().describe('https URL'),
         max_chars: z.number().int().min(500).max(16000).optional().nullable(),
@@ -2218,7 +2215,6 @@ function mount() {
       syncSessionSid();
       toolTurnGuard.reset();
       fetchTouchedThisTurn = false;
-      fetchTurnRelevant = isFetchRelevant(text, chatHistory.slice(-4));
       const fits = await ensureTurnFitsBudget(text, () => {
         pending.className = 'pae-chat-msg tool';
         pending.textContent = '上下文较长，正在压缩成摘要…';
