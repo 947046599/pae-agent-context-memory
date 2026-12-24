@@ -23,6 +23,7 @@ test/
     context_budget.js           1M 上下文模型的预算参数：窗口推导、四块字符上限、token 粗估
     context_usage.js            上下文真实用量：SDK/DeepSeek usage 解析、滑动校准、圆环百分比与阈值
     tool_result_guard.js        工具结果守卫：超预算结构化压缩（保前丢尾、保留标量、附说明）与单轮累计上限
+    tool_result_view.js         工具结果瘦身：查询结果进上下文前按工具裁剪长列表并保留精确数字
     snapshot_view.js            快照状态卡：只保留数据组/模型/层/chunk/卡数/defaultCard/版本（≤1200 字），不含耗时明细
     system_prompt.js            系统提示回归：通用约束保留、细节路由留在 Skill、字数 ≤1600
     context_guard.js            发送前总账闸门：工具 schema 估算、150K 触发摘要、784K 硬线、摘要切分规划
@@ -71,6 +72,7 @@ node test/agent/summary_pipeline.js
 node test/agent/context_budget.js
 node test/agent/context_usage.js
 node test/agent/tool_result_guard.js
+node test/agent/tool_result_view.js
 node test/agent/snapshot_view.js
 node test/agent/system_prompt.js
 node test/agent/context_guard.js

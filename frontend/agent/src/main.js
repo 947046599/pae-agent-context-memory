@@ -15,6 +15,7 @@ import {
 } from './agent_history.js';
 import { createAgentSession } from './agent_session.js';
 import { activeSkillIdsFromItems } from './skill_state.js';
+import { slimToolResult } from './tool_result_view.js';
 import {
   STORAGE_TOTAL_CHARS, coveredLeadingTurns, dropOneCoveredTurn, storageSummaryPlan,
 } from './storage_guard.js';
@@ -58,7 +59,7 @@ const FETCH_SCRATCH_MAX_ITEMS = 3;
 const SYSTEM =
   '你是AI可视化负载分析平台助手，用中文 Markdown 回答（可用标题、粗体、列表、表格；算子名用行内代码）。' +
   '平台的四项能力都在浏览器本地完成：AI负载分析（Profiling）、显存计算（KV Cache）、调度仿真（vllm-ascend what-if）、Host分析（本机 ftrace/xlsx）。' +
-  'Skill 按需加载：提示末尾只列目录（名称与描述）；任务匹配时先 activate_skill(id) 读正文，再用该 Skill 声明的 tools。不要调用尚未启用的 tool；参考文件用 read_skill_file；禁止执行任意脚本，只用白名单 tool。' +
+  'Skill 按需加载：提示末尾只列目录（名称与描述）；任务匹配时先 activate_skill(id) 读正文，再用该 Skill 声明的 tools；用户已明确指定 Skill 时直接 activate_skill(id)，不必先 list_skills。不要调用尚未启用的 tool；参考文件用 read_skill_file；禁止执行任意脚本，只用白名单 tool。' +
   '数字只能来自工具结果，不编造、不估算（device Free、通信带宽、MFU 都不估）；引用数字要带上范围（卡 / chunk / 层）。工具报错或没有数据就据实说明，并告诉用户在界面哪一步处理。' +
   '当前数据组与页面写在提示开头：只引用当前组已挂载的源，不跨组借数，不按文件名猜两份上传是一组；没有数据组或没挂载数据就请用户先去工作台处理。' +
   '「当前快照状态卡」只给数据组、模型、层/chunk/卡数、defaultCard 等范围信息，不含耗时等具体数字；需要具体数字时先 activate_skill("profiling-query") 再调用查询工具，不能根据状态卡猜数字。' +
@@ -859,13 +860,15 @@ function groupSnap() {
   };
 }
 
-function j(fn, args) {
+function j(fn, args, toolName, viewOptions) {
   const miss = groupGuard();
   if (miss) return JSON.stringify(miss);
   const api = queryApi();
   if (!api) return JSON.stringify({ error: '当前数据组未挂载 Profiling' });
   try {
-    return guardToolText(JSON.stringify(fn.call(api, normalizeCardArgs(args))));
+    const raw = fn.call(api, normalizeCardArgs(args));
+    const shaped = toolName ? slimToolResult(toolName, raw, viewOptions) : raw;
+    return guardToolText(JSON.stringify(shaped));
   } catch (err) {
     return JSON.stringify({ error: String(err && err.message ? err.message : err) });
   }
@@ -1167,14 +1170,14 @@ function makeTools() {
   const local = [
     tool({
       name: 'get_overview',
-      description: '当前数据集概览（模型、层/阶段/chunk、完整卡列表与阶段耗时）。需要状态卡未给出的明细时调用。',
+      description: '当前数据集概览（模型、层/阶段/chunk、阶段耗时和最多 16 张卡；更多卡用 list_cards）。需要状态卡未给出的明细时调用。',
       parameters: z.object({}),
-      execute: async () => j(q().get_overview, {}),
+      execute: async () => j(q().get_overview, {}, 'get_overview'),
       isEnabled: enabled('get_overview'),
     }),
     tool({
       name: 'get_module_breakdown',
-      description: '模块耗时拆分。需要模块耗时或 chunk 明细时调用；传入 chunkK 查看指定 chunk，传 card 查看指定卡。',
+      description: '模块耗时拆分。默认返回前 12 个模块；传入 chunkK 查看指定 chunk，传 card 查看指定卡。',
       parameters: z.object({
         chunkK: z.number().int().positive().optional().nullable(),
         card: cardArg,
@@ -1182,13 +1185,13 @@ function makeTools() {
       execute: async ({ chunkK, card }) => {
         const api = q();
         await ensureQueryCards(api, { card });
-        return j(api.get_module_breakdown, { chunkK, card });
+        return j(api.get_module_breakdown, { chunkK, card }, 'get_module_breakdown');
       },
       isEnabled: enabled('get_module_breakdown'),
     }),
     tool({
       name: 'get_hot_ops',
-      description: '耗时最高的算子。需要具体 Top 算子时调用；默认看当前范围，整体看这张卡传 scope=file，其他卡传 card。',
+      description: '耗时最高的算子。默认返回 Top 10（topN 最大 50）；默认看当前范围，整体看这张卡传 scope=file，其他卡传 card。',
       parameters: z.object({
         topN: z.number().int().min(1).max(50).optional().nullable(),
         scope: z.enum(['current', 'file']).optional().nullable(),
@@ -1197,13 +1200,13 @@ function makeTools() {
       execute: async ({ topN, scope, card }) => {
         const api = q();
         await ensureQueryCards(api, { card });
-        return j(api.get_hot_ops, { topN: topN || 20, scope: scope || 'current', card });
+        return j(api.get_hot_ops, { topN: topN || 10, scope: scope || 'current', card }, 'get_hot_ops');
       },
       isEnabled: enabled('get_hot_ops'),
     }),
     tool({
       name: 'search_ops',
-      description: '按算子 Name 或 Input Shapes 子串搜索。传 card 搜索指定卡，通信核可搜 hcom 或 Hccl。',
+      description: '按算子 Name 或 Input Shapes 子串搜索。默认返回 Top 10（topN 最大 50）；传 card 搜索指定卡，通信核可搜 hcom 或 Hccl。',
       parameters: z.object({
         q: z.string(),
         topN: z.number().int().min(1).max(50).optional().nullable(),
@@ -1213,7 +1216,7 @@ function makeTools() {
       execute: async ({ q: needle, topN, scope, card }) => {
         const api = q();
         await ensureQueryCards(api, { card });
-        return j(api.search_ops, { q: needle, topN: topN || 20, scope: scope || 'current', card });
+        return j(api.search_ops, { q: needle, topN: topN || 10, scope: scope || 'current', card }, 'search_ops');
       },
       isEnabled: enabled('search_ops'),
     }),
@@ -1236,7 +1239,7 @@ function makeTools() {
       name: 'list_cards',
       description: '列出本次 Profiling 的卡：label、pp/tp/ep、是否代表卡、算子明细是否已解析。',
       parameters: z.object({}),
-      execute: async () => j(q().list_cards, {}),
+      execute: async () => j(q().list_cards, {}, 'list_cards'),
       isEnabled: enabled('list_cards'),
     }),
     tool({
@@ -1249,13 +1252,13 @@ function makeTools() {
       execute: async ({ card, topN }) => {
         const api = q();
         await ensureQueryCards(api, { card });
-        return j(api.get_comm, { card, topN: topN || 20 });
+        return j(api.get_comm, { card, topN: topN || 10 }, 'get_comm');
       },
       isEnabled: enabled('get_comm'),
     }),
     tool({
       name: 'compare_cards',
-      description: '对比多张卡的总耗时、通信耗时和热算子。每张卡带 pp、totalUs、commUs。传 a/b 或 cards。都不传时对比最多 8 张已导入的卡。',
+      description: '对比多张卡的总耗时、通信耗时和热算子。每张卡带 pp、totalUs、commUs，默认每卡 3 个热算子（topN 最多 5）。传 a/b 或 cards。都不传时对比最多 8 张已导入的卡。',
       parameters: z.object({
         a: z.string().optional().nullable().describe('第一张卡'),
         b: z.string().optional().nullable().describe('第二张卡'),
@@ -1280,7 +1283,8 @@ function makeTools() {
             try { await api.ensureRank(specs[i]); } catch (e) { /* 结果里带回错误 */ }
           }
                 }
-        const payload = { topN: args.topN || 5 };
+        const requestedTop = Math.min(5, Math.max(1, Math.floor(+args.topN || 3)));
+        const payload = { topN: requestedTop };
         if (args.a || args.b) {
           payload.a = args.a;
           payload.b = args.b;
@@ -1288,13 +1292,13 @@ function makeTools() {
         if (!api || typeof api.compare_cards !== 'function') {
           return JSON.stringify({ error: '当前数据组未挂载 Profiling' });
         }
-        return j(api.compare_cards, payload);
+        return j(api.compare_cards, payload, 'compare_cards', { topLimit: requestedTop });
       },
       isEnabled: enabled('compare_cards'),
     }),
     tool({
       name: 'compare_card_chunks',
-      description: '按模型 chunk 跨卡比快慢：每段谁慢、slowN/dragUs、以及 kind（hostGap=Host/PyTorch 空隙、compute=设备核、wait=快卡在通信里等）。问快慢卡优先用这个。cause=hostGap 时不要用整段 api_statistic launch 合计来否定 HostBound。',
+      description: '按模型 chunk 跨卡比快慢：每段谁慢、slowN/dragUs、以及 kind（hostGap=Host/PyTorch 空隙、compute=设备核、wait=快卡在通信里等）。结果自动精简长列表（前 16 张卡、前 6 段差异、前 8 段明细）。问快慢卡优先用这个。cause=hostGap 时不要用整段 api_statistic launch 合计来否定 HostBound。',
       parameters: z.object({
         cards: z.array(z.string()).max(32).optional().nullable(),
         phase: z.enum(['prefill', 'decode']).optional().nullable().describe('只统计该相位的 chunk'),
@@ -1320,13 +1324,13 @@ function makeTools() {
         const payload = {};
         if (specs.length) payload.cards = specs;
         if (args.phase) payload.phase = args.phase;
-        return j(api.compare_card_chunks, payload);
+        return j(api.compare_card_chunks, payload, 'compare_card_chunks');
       },
       isEnabled: enabled('compare_card_chunks'),
     }),
     tool({
       name: 'get_op_instances',
-      description: '某算子在各卡上的每一次调用：完整名字、shape、绝对 startUs 和 durUs。时间是 CSV 的 Start Time，不按各卡 minStart 归零。传 q，可选 cards、t0、t1。每卡最多 30 条。',
+      description: '某算子在各卡上的每一次调用：完整名字、shape、绝对 startUs 和 durUs。时间是 CSV 的 Start Time，不按各卡 minStart 归零。传 q，可选 cards、t0、t1。默认每卡 10 条，最多 30 条。',
       parameters: z.object({
         q: z.string().describe('算子名子串'),
         cards: z.array(z.string()).max(8).optional().nullable(),
@@ -1353,7 +1357,7 @@ function makeTools() {
           return JSON.stringify({ error: '当前数据组未挂载 Profiling' });
         }
         return j(api.get_op_instances, {
-          q: args.q, cards: specs.length ? specs : undefined, t0: args.t0, t1: args.t1, limit: args.limit,
+          q: args.q, cards: specs.length ? specs : undefined, t0: args.t0, t1: args.t1, limit: args.limit || 10,
         });
       },
       isEnabled: enabled('get_op_instances'),
