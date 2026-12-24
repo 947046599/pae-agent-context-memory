@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { createAgentSession } from '../../frontend/agent/src/agent_session.js';
 import {
-  normalizeAgentItems, historyFromItems, itemsFromHistory, trimAgentItems, splitAgentTurns,
+  agentItemsChars, normalizeAgentItems, historyFromItems, itemsFromHistory, trimAgentItems, splitAgentTurns,
 } from '../../frontend/agent/src/agent_history.js';
 
 function turn(i) {
@@ -104,6 +104,8 @@ function turn(i) {
   assert.deepEqual(callIds, ['call-2', 'call-3'], '调用保留最近两轮');
   assert.deepEqual(resultIds, callIds, '工具调用与结果成对保留');
   assert.deepEqual(trimAgentItems(null, 10), [], '空入参安全');
+  assert.ok(agentItemsChars(items) > agentItemsChars(historyFromItems(items)), '完整条目字符数包含工具明细，大于纯文本视图');
+  assert.equal(agentItemsChars(null), 0, '空条目按 0 计');
 }
 
 console.log('test/agent/agent_session.js 通过');

@@ -10,7 +10,7 @@ import {
   adjustSummaryCovered, buildSummaryPrompt, parseSummaryText,
 } from './conversation_summary.js';
 import {
-  historyFromItems, itemsFromHistory, splitAgentTurns, trimAgentItems,
+  agentItemsChars, historyFromItems, itemsFromHistory, splitAgentTurns, trimAgentItems,
 } from './agent_history.js';
 import { createAgentSession } from './agent_session.js';
 import { contextCaps, SUMMARY_TRIGGER_RATIO } from './context_budget.js';
@@ -203,14 +203,15 @@ function syncSessionSid() {
   loadConversationState(currentConversation());
 }
 
-function chatHistoryChars(msgs) {
-  let n = 0;
-  for (let i = 0; i < msgs.length; i++) n += String(msgs[i].content || '').length;
-  return n;
+/** 本轮由 SDK Session 写入完整条目：先同步纯文本视图，摘要后再裁剪。 */
+function syncChatTurnView() {
+  const conv = currentConversation();
+  if (!conv) return;
+  chatHistory = historyFromItems(conv.items || []);
+  conv.history = chatHistory;
 }
 
-/** 本轮由 SDK Session 写入完整条目，这里只同步纯文本视图、按轮裁剪并持久化。 */
-function appendChatTurn() {
+function finishChatTurn() {
   const conv = currentConversation();
   if (!conv) return;
   const before = historyFromItems(conv.items || []).length;
@@ -242,7 +243,7 @@ function currentSummaryBlock() {
 async function maybeSummarize() {
   const conv = currentConversation();
   if (!conv) return;
-  if (chatHistoryChars(chatHistory) < Math.floor(contextCaps().history * SUMMARY_TRIGGER_RATIO)) return;
+  if (agentItemsChars(conv.items) < Math.floor(contextCaps().history * SUMMARY_TRIGGER_RATIO)) return;
   const covered = conv.summary ? conv.summary.covered || 0 : 0;
   if (conv.summary && chatHistory.length - covered < SUMMARY_MIN_UNCOVERED) return;
   try {
@@ -1845,13 +1846,14 @@ function mount() {
       await stream.completed;
       if (stream.error) throw stream.error;
       const out = String(stream.finalOutput || acc || '').trim() || '（没有生成回答）';
-      appendChatTurn();
+      syncChatTurnView();
       committed = true;
       pending.className = 'pae-chat-msg md';
       const md = window.PA && window.PA.md;
       if (md && md.render) pending.innerHTML = md.render(out);
       else pending.textContent = out;
       await maybeSummarize();
+      finishChatTurn();
     } catch (err) {
       if (!committed && conv && Array.isArray(conv.items) && conv.items.length > itemsBefore) {
         conv.items = conv.items.slice(0, itemsBefore);

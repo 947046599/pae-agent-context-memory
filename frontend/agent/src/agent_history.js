@@ -99,3 +99,9 @@ export function trimAgentItems(items, maxChars) {
   }
   return drop ? groups.slice(drop).flat() : groups.flat();
 }
+
+/** 完整会话条目的序列化字符数：摘要触发与预算裁剪都按包含工具明细的总量算。 */
+export function agentItemsChars(items) {
+  if (!Array.isArray(items) || !items.length) return 0;
+  try { return JSON.stringify(items).length; } catch (e) { return 0; }
+}
