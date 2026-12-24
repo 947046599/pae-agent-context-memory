@@ -11,6 +11,7 @@ test/
   verify_web_fetch_url.py       web_fetch URL 校验（SSRF / allowlist，无网络）
   agent/
     card_arg.js                 助手工具参数归一（模型把可选卡参数写成 "null" 字符串）
+    agent_session.js            SDK Session 适配与历史条目：完整工具结果存取、纯文本视图、按轮裁剪
     session_store.js            助手会话按 sid 存取 sessionStorage（刷新可恢复、会话隔离、坏数据兜底）
     conversation_store.js       助手多对话列表：切换、标题、数量上限、旧单会话数据迁移
     conversation_summary.js     对话摘要纯函数：解析模型 JSON、字段归一、提示构建、裁剪时平移覆盖条数
@@ -52,6 +53,7 @@ node test/query/core.js
 node test/query/group.js
 node test/query/servicelog_map.js
 node test/agent/card_arg.js
+node test/agent/agent_session.js
 node test/agent/session_store.js
 node test/agent/conversation_store.js
 node test/agent/conversation_summary.js
