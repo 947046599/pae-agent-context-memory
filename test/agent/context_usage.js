@@ -86,7 +86,8 @@ import { configureContextBudget } from '../../frontend/agent/src/context_budget.
   assert.equal(normal.displayPercent, '2%');
   assert.equal(normal.level, 'ok');
 
-  assert.equal(contextMeterView({ lastInputTokens: 150_000 }).level, 'warn');
+  assert.equal(contextMeterView({ lastInputTokens: 150_000 }).level, 'ok', '15% 窗口不再算告警');
+  assert.equal(contextMeterView({ lastInputTokens: 600_000 }).level, 'warn', '60% 窗口触发告警色');
   assert.equal(contextMeterView({ lastInputTokens: 200_000 }).displayPercent, '20%');
   assert.equal(contextMeterView({ lastInputTokens: 784_000 }).level, 'danger');
   assert.equal(contextMeterView({ lastInputTokens: 2_000_000 }).displayPercent, '100%');
@@ -95,12 +96,13 @@ import { configureContextBudget } from '../../frontend/agent/src/context_budget.
 // 运行时换 256K 窗口：圆环按新窗口与推导阈值显示
 configureContextBudget({ contextWindowTokens: 256_000 });
 {
-  const warn = contextMeterView({ lastInputTokens: 38_400 });
+  const warn = contextMeterView({ lastInputTokens: 154_000 });
   assert.equal(warn.windowTokens, 256_000);
-  assert.equal(warn.triggerTokens, 38_400);
+  assert.equal(warn.triggerTokens, 153_600);
   assert.equal(warn.hardTokens, 188_800);
   assert.equal(warn.level, 'warn');
-  assert.equal(warn.oneDecimal, '15.0');
+  assert.equal(warn.oneDecimal, '60.2');
+  assert.equal(contextMeterView({ lastInputTokens: 38_400 }).level, 'ok', '256K 的 15% 不再告警');
   assert.equal(contextMeterView({ lastInputTokens: 188_800 }).level, 'danger');
   assert.equal(contextMeterView({ lastInputTokens: 128_000 }).displayPercent, '50%');
 }

@@ -7,14 +7,15 @@ export const SUMMARY_TRIGGER_RATIO = 0.6;
 
 const MIN_WINDOW_TOKENS = 32_000;
 const MAX_RATIO = 0.3;
+const MAX_WINDOW_RATIO = 0.6;
 const MIN_HARD_SHARE = 0.25;
 const FALLBACK_CONFIG = {
   contextWindowTokens: 1_000_000,
   outputReserveTokens: 16_000,
   safetyMarginRatio: 0.10,
   toolLoopReserveRatio: 0.10,
-  summaryTriggerRatio: 0.15,
-  contextBudgetRatio: 0.10,
+  summaryTriggerRatio: 0.60,
+  contextBudgetRatio: 0.40,
 };
 
 function positiveNumber(value, fallback) {
@@ -22,9 +23,9 @@ function positiveNumber(value, fallback) {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-function boundedRatio(value, fallback) {
+function boundedRatio(value, fallback, max = MAX_RATIO) {
   const n = Number(value);
-  return Number.isFinite(n) && n >= 0 && n <= MAX_RATIO ? n : fallback;
+  return Number.isFinite(n) && n >= 0 && n <= max ? n : fallback;
 }
 
 function normalizeConfig(source, fallback) {
@@ -35,8 +36,8 @@ function normalizeConfig(source, fallback) {
     outputReserveTokens: Math.floor(positiveNumber(raw.outputReserveTokens, fallback.outputReserveTokens)),
     safetyMarginRatio: boundedRatio(raw.safetyMarginRatio, fallback.safetyMarginRatio),
     toolLoopReserveRatio: boundedRatio(raw.toolLoopReserveRatio, fallback.toolLoopReserveRatio),
-    summaryTriggerRatio: boundedRatio(raw.summaryTriggerRatio, fallback.summaryTriggerRatio),
-    contextBudgetRatio: boundedRatio(raw.contextBudgetRatio, fallback.contextBudgetRatio),
+    summaryTriggerRatio: boundedRatio(raw.summaryTriggerRatio, fallback.summaryTriggerRatio, MAX_WINDOW_RATIO),
+    contextBudgetRatio: boundedRatio(raw.contextBudgetRatio, fallback.contextBudgetRatio, MAX_WINDOW_RATIO),
   };
 }
 
@@ -62,6 +63,9 @@ export function resolveContextBudget(overrides) {
   const skill = Math.floor(contextBudgetChars * BUDGET_RATIO.skill);
   const fetch = Math.floor(contextBudgetChars * BUDGET_RATIO.fetch);
   const history = Math.max(0, contextBudgetChars - snap - skill - fetch);
+  // 小窗口时触发线必须落在“硬上限 − 工具预留”之前，否则永远轮不到摘要就已被硬线拦截。
+  const maxSummaryTriggerTokens = Math.max(0, hardInputTokens - toolLoopReserveTokens);
+  const summaryTriggerTokens = Math.min(Math.floor(windowTokens * cfg.summaryTriggerRatio), maxSummaryTriggerTokens);
   return {
     windowTokens,
     outputReserveTokens,
@@ -71,7 +75,7 @@ export function resolveContextBudget(overrides) {
     toolLoopReserveTokens,
     hardInputTokens,
     summaryTriggerRatio: cfg.summaryTriggerRatio,
-    summaryTriggerTokens: Math.floor(windowTokens * cfg.summaryTriggerRatio),
+    summaryTriggerTokens,
     contextBudgetRatio: cfg.contextBudgetRatio,
     contextBudgetChars,
     caps: { snap, skill, history, fetch },

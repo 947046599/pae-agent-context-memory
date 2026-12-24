@@ -795,7 +795,7 @@ function ensureStorageFits() {
   return storageState.cleaningPromise;
 }
 
-/** 发送前总账闸门：超 150K 先摘要压缩；压不动退回优先级裁剪；超硬线才拦截。 */
+/** 发送前总账闸门：静态总量 + 工具预留超触发线（默认 1M 窗口的 60% = 600K token）先摘要压缩；压不动退回优先级裁剪；超硬线才拦截。 */
 async function ensureTurnFitsBudget(questionText, onCompacting) {
   const calibration = calibrationForModel(activeModelName());
   const tokenEstimate = () => applyCalibration(estimateTurnStaticTokens(questionText), calibration);
