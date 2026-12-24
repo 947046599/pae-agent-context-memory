@@ -203,6 +203,7 @@ async function main() {
     // B 刷新后仍恢复自己刚才选中的对话，并从 IndexedDB 读回 3 条历史
     const activeB2 = await evalJS(cdpB, `sessionStorage.getItem('paeAgent:activeConv') || ''`);
     await cdpB.send('Page.reload');
+    await sleep(500);
     if (!await waitFor(cdpB, READY, 20_000)) throw new Error('B 标签页刷新后未就绪');
     const activeB3 = await evalJS(cdpB, `sessionStorage.getItem('paeAgent:activeConv') || ''`);
     if (!activeB2 || activeB3 !== activeB2) throw new Error('B 标签页刷新后没有恢复原来的当前对话');
@@ -239,6 +240,7 @@ async function main() {
     })()`, true);
     if (!archiveConvId) throw new Error('B 标签页没有当前对话 id，无法验收归档');
     await cdpB.send('Page.reload');
+    await sleep(500);
     if (!await waitFor(cdpB, READY, 20_000)) throw new Error('B 标签页写入归档后刷新未就绪');
     if (!await waitFor(cdpB, `(() => {
       const bar = document.querySelector('#chatMount .pae-archive-bar');
