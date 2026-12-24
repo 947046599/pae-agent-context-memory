@@ -16,7 +16,9 @@ test/
     storage_guard.js            本地存储守卫：抓取只存 2000 字预览；只裁摘要覆盖的整轮；1.5M 字符总预算
     session_store.js            助手会话按 sid 存取 sessionStorage（刷新可恢复、会话隔离、坏数据兜底）
     conversation_store.js       助手多对话列表：切换、标题、数量上限、旧单会话数据迁移
-    conversation_summary.js     对话摘要纯函数：解析模型 JSON、字段归一、提示构建、裁剪时平移覆盖条数
+    conversation_summary.js     对话摘要纯函数：topic/conclusions/keyData/context/openQuestions/mode 归一、提示构建、裁剪平移
+    summary_digest.js           摘要提要与保底：按轮提取问答/工具精确数字/技能摘录、按轮分批、本地 extractive 摘要
+    summary_pipeline.js         摘要流水线：模型首次+重试一次，失败整批转本地保底；多批滚动合并不丢前文
     context_budget.js           1M 上下文模型的预算参数：窗口推导、四块字符上限、token 粗估
     context_usage.js            上下文真实用量：SDK/DeepSeek usage 解析、滑动校准、圆环百分比与阈值
     tool_result_guard.js        工具结果守卫：超预算结构化压缩（保前丢尾、保留标量、附说明）与单轮累计上限
@@ -62,6 +64,8 @@ node test/agent/storage_guard.js
 node test/agent/session_store.js
 node test/agent/conversation_store.js
 node test/agent/conversation_summary.js
+node test/agent/summary_digest.js
+node test/agent/summary_pipeline.js
 node test/agent/context_budget.js
 node test/agent/context_usage.js
 node test/agent/tool_result_guard.js

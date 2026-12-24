@@ -1,20 +1,23 @@
 const TOPIC_MAX = 120;
 const ITEM_MAX = 200;
-const LIST_MAX = 6;
-const TRANSCRIPT_MAX_CHARS = 10000;
+const CONCLUSION_MAX = 8;
+const KEY_DATA_MAX = 8;
+const CONTEXT_MAX = 6;
+const OPEN_MAX = 6;
+const TRANSCRIPT_MAX_CHARS = 24000;
 
 function text(value) {
   return value == null ? '' : String(value);
 }
 
-function textList(value) {
+function textList(value, max) {
   if (!Array.isArray(value)) return [];
   const out = [];
   for (const item of value) {
     const s = text(item).replace(/\s+/g, ' ').trim();
     if (!s) continue;
     out.push(s.slice(0, ITEM_MAX));
-    if (out.length >= LIST_MAX) break;
+    if (out.length >= max) break;
   }
   return out;
 }
@@ -22,13 +25,15 @@ function textList(value) {
 export function normalizeSummary(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const topic = text(raw.topic).replace(/\s+/g, ' ').trim().slice(0, TOPIC_MAX);
-  const conclusions = textList(raw.conclusions);
-  const context = textList(raw.context);
-  const openQuestions = textList(raw.openQuestions);
-  if (!topic && !conclusions.length && !context.length && !openQuestions.length) return null;
+  const conclusions = textList(raw.conclusions, CONCLUSION_MAX);
+  const keyData = textList(raw.keyData, KEY_DATA_MAX);
+  const context = textList(raw.context, CONTEXT_MAX);
+  const openQuestions = textList(raw.openQuestions, OPEN_MAX);
+  if (!topic && !conclusions.length && !keyData.length && !context.length && !openQuestions.length) return null;
   const covered = Number.isFinite(+raw.covered) ? Math.max(0, Math.floor(+raw.covered)) : 0;
   const updatedAt = Number.isFinite(+raw.updatedAt) ? +raw.updatedAt : Date.now();
-  return { topic, conclusions, context, openQuestions, covered, updatedAt };
+  const mode = raw.mode === 'extractive' ? 'extractive' : 'llm';
+  return { topic, conclusions, keyData, context, openQuestions, mode, covered, updatedAt };
 }
 
 export function parseSummaryText(raw) {
@@ -64,23 +69,28 @@ function transcriptOf(history) {
   return lines.join('\n');
 }
 
-export function buildSummaryPrompt(prevSummary, history) {
+export function buildSummaryPrompt(prevSummary, source) {
   const system = [
-    '你是对话摘要器。把给定的分析助手对话压缩成可长期保留的结构化摘要，供后续继续对话时参考。',
+    '你是对话摘要器。把给定的分析助手结构化提要压缩成可长期保留的结构化摘要，供后续继续对话时参考。',
     '只输出一个 JSON 对象，不要输出任何解释或 Markdown 代码块。字段固定为：',
-    '{"topic":"一句话主题（不超过60字）","conclusions":["已确认的结论，尽量带具体数字"],"context":["涉及的模型、数据组、卡、参数等背景"],"openQuestions":["用户还没解决的问题"]}',
-    '要求：只写原文出现过的事实，不编造；数字必须来自原文；每条不超过80字；每类最多6条；没有就给空数组。',
+    '{"topic":"一句话主题（不超过60字）","conclusions":["已确认的结论，带具体数字"],"keyData":["工具或表格里的关键指标、数值、范围、来源；数字照抄"],"context":["涉及的模型、数据组、卡、参数、技能与参考文件等背景"],"openQuestions":["用户还没解决的问题"]}',
+    '要求：只写提要里出现过的事实，不编造；数字、单位、范围必须原样照抄，不计算、不四舍五入；每条尽量不超过120字；conclusions 和 keyData 最多8条，context/openQuestions 最多6条；没有就给空数组。',
   ].join('\n');
   const parts = [];
   if (prevSummary && typeof prevSummary === 'object') {
     parts.push('已有摘要（请在此基础上合并更新，保留仍然成立的结论）：\n' + JSON.stringify({
       topic: text(prevSummary.topic),
       conclusions: prevSummary.conclusions || [],
+      keyData: prevSummary.keyData || [],
       context: prevSummary.context || [],
       openQuestions: prevSummary.openQuestions || [],
     }));
   }
-  parts.push('对话原文（最近优先保留，过长的较早部分已截去）：\n' + transcriptOf(Array.isArray(history) ? history : []));
+  if (Array.isArray(source)) {
+    parts.push('对话原文（旧格式兼容）：\n' + transcriptOf(source));
+  } else {
+    parts.push('结构化摘要提要（每轮含用户、回答与工具证据；数字均为原值）：\n' + (text(source).trim() || '（无）'));
+  }
   return { messages: [{ role: 'system', content: system }, { role: 'user', content: parts.join('\n\n') }] };
 }
 

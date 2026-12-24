@@ -82,6 +82,28 @@ export function storageSummaryPlan(conv) {
   const tailText = historyFromItems(turns[turns.length - 1]).length;
   const target = Math.max(0, history.length - tailText);
   const covered = Math.min(history.length, coveredCount(conv));
-  if (target <= covered) return { toSummarize: [], coveredTarget: covered };
-  return { toSummarize: history.slice(covered, target), coveredTarget: target };
+  if (target <= covered) return { toSummarize: [], toSummarizeItems: [], coveredTarget: covered };
+  let prefixCount = 0;
+  let startIdx = 0;
+  for (let i = 0; i < turns.length - 1; i++) {
+    const count = historyFromItems(turns[i]).length;
+    if (prefixCount + count <= covered) {
+      prefixCount += count;
+      startIdx = i + 1;
+    } else {
+      break;
+    }
+  }
+  let endIdx = startIdx;
+  let endCount = prefixCount;
+  for (; endIdx < turns.length - 1; endIdx++) {
+    const count = historyFromItems(turns[endIdx]).length;
+    if (endCount + count > target) break;
+    endCount += count;
+  }
+  return {
+    toSummarize: history.slice(covered, target),
+    toSummarizeItems: turns.slice(startIdx, endIdx).flat(),
+    coveredTarget: target,
+  };
 }

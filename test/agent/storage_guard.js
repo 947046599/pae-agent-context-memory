@@ -67,14 +67,21 @@ assert.equal(FETCH_PERSIST_PREVIEW_CHARS, 2000, '抓取正文落盘只留前 200
     { role: 'user', content: '问题2' },
     { role: 'assistant', content: '回答2' },
   ]);
+  assert.equal(plan.toSummarizeItems.length, 8, '同时给出前两轮的完整结构化条目');
+  assert.ok(plan.toSummarizeItems.some((x) => x.callId === 'call-1') && plan.toSummarizeItems.some((x) => x.callId === 'call-2'));
+  assert.ok(!plan.toSummarizeItems.some((x) => x.callId === 'call-3'), '不包含最后保留的一轮');
   conv.summary = { topic: 'old', conclusions: [], context: [], openQuestions: [], covered: 2 };
   const partial = storageSummaryPlan(conv);
   assert.deepEqual(partial.toSummarize, [
     { role: 'user', content: '问题2' },
     { role: 'assistant', content: '回答2' },
   ], '已有摘要覆盖的部分不重复摘要');
+  assert.equal(partial.toSummarizeItems.length, 4, '已摘要覆盖的第一轮不进素材');
+  assert.ok(partial.toSummarizeItems.every((x) => x.callId !== 'call-1' && x.callId !== 'call-3'), '只取未覆盖的第二轮完整条目');
   conv.summary.covered = 4;
-  assert.deepEqual(storageSummaryPlan(conv).toSummarize, [], '已经覆盖到倒数第二轮则无需再摘要');
+  const covered = storageSummaryPlan(conv);
+  assert.deepEqual(covered.toSummarize, [], '已经覆盖到倒数第二轮则无需再摘要');
+  assert.deepEqual(covered.toSummarizeItems, [], '没有待摘要条目');
   assert.equal(storageSummaryPlan({ items: turn(9), summary: null }), null, '只剩一轮没有可清理空间');
 }
 

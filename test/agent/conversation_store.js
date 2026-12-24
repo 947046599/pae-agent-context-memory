@@ -56,7 +56,7 @@ assert.notEqual(newConversation().id, newConversation().id, 'id 不重复');
 // 存读往返 + sid 隔离
 const store = fakeStorage();
 assert.equal(loadConversations(store, sidA), null, '没存过返回 null');
-const conv1 = { ...newConversation(1000), id: 'c1', title: '热算子', history: [{ role: 'user', content: '热算子？' }, { role: 'assistant', content: 'aclnn_Matmul' }], skills: ['profiling-query'], fetch: [{ id: 1, url: 'https://x', final_url: 'https://x', text: 'abc' }], updatedAt: 2000, summary: { topic: '热算子查询', conclusions: ['aclnn_Matmul 最耗时'], context: ['默认卡'], openQuestions: [], covered: 2, updatedAt: 1500 } };
+const conv1 = { ...newConversation(1000), id: 'c1', title: '热算子', history: [{ role: 'user', content: '热算子？' }, { role: 'assistant', content: 'aclnn_Matmul' }], skills: ['profiling-query'], fetch: [{ id: 1, url: 'https://x', final_url: 'https://x', text: 'abc' }], updatedAt: 2000, summary: { topic: '热算子查询', conclusions: ['aclnn_Matmul 最耗时'], keyData: ['aclnn_Matmul 41200 μs'], context: ['默认卡'], openQuestions: [], mode: 'extractive', covered: 2, updatedAt: 1500 } };
 const conv2 = { ...newConversation(1000), id: 'c2', title: '显存', updatedAt: 3000 };
 assert.equal(saveConversations(store, sidA, { activeId: 'c1', conversations: [conv1, conv2] }), true);
 const loadedA = loadConversations(store, sidA);
@@ -70,6 +70,8 @@ const loadedSummary = loadedA.conversations.find((c) => c.id === 'c1').summary;
 assert.equal(loadedSummary.topic, '热算子查询', '摘要随对话存取');
 assert.equal(loadedSummary.covered, 2, '摘要覆盖条数保留');
 assert.deepEqual(loadedSummary.conclusions, ['aclnn_Matmul 最耗时']);
+assert.deepEqual(loadedSummary.keyData, ['aclnn_Matmul 41200 μs'], '摘要 keyData 随对话存取');
+assert.equal(loadedSummary.mode, 'extractive', '保底摘要标记随对话存取');
 assert.equal(loadConversations(store, sidB), null, '另一个会话看不到 A 的对话列表');
 
 // v2 存完整条目：落盘不重复写 history，读回时由 items 派生纯文本

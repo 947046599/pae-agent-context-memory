@@ -9,6 +9,7 @@ import {
 import {
   adjustSummaryCovered, buildSummaryPrompt, parseSummaryText,
 } from './conversation_summary.js';
+import { summarizeTurns } from './summary_pipeline.js';
 import {
   agentItemsChars, historyFromItems, itemsFromHistory, splitAgentTurns, trimAgentItems,
 } from './agent_history.js';
@@ -359,23 +360,40 @@ function currentSummaryBlock() {
   const conv = currentConversation();
   const s = conv && conv.summary;
   if (!s) return '';
-  const brief = { topic: s.topic, conclusions: s.conclusions, context: s.context, openQuestions: s.openQuestions };
+  const brief = {
+    topic: s.topic,
+    conclusions: s.conclusions || [],
+    keyData: s.keyData || [],
+    context: s.context || [],
+    openQuestions: s.openQuestions || [],
+  };
+  if (s.mode === 'extractive') brief.mode = 'extractive';
   return '\n\n## 本对话早前内容摘要（较早的历史消息被裁剪后以此为准；与最近原文冲突时以原文为准）\n```json\n'
     + JSON.stringify(brief) + '\n```';
 }
 
-async function requestSummary(previous, history) {
-  if (!Array.isArray(history) || !history.length) return null;
-  const prompt = buildSummaryPrompt(previous, history);
+async function requestSummaryModel(previous, digest) {
+  if (!digest) return null;
+  const prompt = buildSummaryPrompt(previous, digest);
   const client = new OpenAI({
     apiKey: 'browser',
     baseURL: apiBase(),
     dangerouslyAllowBrowser: true,
     defaultHeaders: { 'X-PAE-Session': chatHistorySid },
+    timeout: 20000,
+    maxRetries: 0,
   });
-  const resp = await client.chat.completions.create({ model: 'profiling', messages: prompt.messages });
+  const resp = await client.chat.completions.create({
+    model: 'profiling',
+    messages: prompt.messages,
+    temperature: 0,
+  });
   const raw = resp && resp.choices && resp.choices[0] && resp.choices[0].message && resp.choices[0].message.content;
   return parseSummaryText(raw);
+}
+
+async function summarizeItems(previous, items) {
+  return summarizeTurns(previous, items, requestSummaryModel);
 }
 
 /** 历史达到阈值时把较早的对话压成结构化摘要；失败不影响本轮回答，下次再试。 */
@@ -385,12 +403,24 @@ async function maybeSummarize() {
   if (agentItemsChars(conv.items) < Math.floor(contextCaps().history * SUMMARY_TRIGGER_RATIO)) return;
   const covered = conv.summary ? conv.summary.covered || 0 : 0;
   if (conv.summary && chatHistory.length - covered < SUMMARY_MIN_UNCOVERED) return;
+  const groups = splitAgentTurns(conv.items || []);
+  let start = 0;
+  let coveredLeft = Math.max(0, Math.floor(+covered || 0));
+  for (; start < groups.length; start++) {
+    const count = historyFromItems(groups[start]).length;
+    if (coveredLeft >= count) { coveredLeft -= count; continue; }
+    break;
+  }
+  const pendingItems = groups.slice(start).flat();
+  if (!pendingItems.length) return;
   try {
-    const parsed = await requestSummary(conv.summary, chatHistory);
-    if (!parsed) return;
+    const result = await summarizeItems(conv.summary, pendingItems);
+    if (!result || !result.summary) return;
     const target = conversations.find((c) => c.id === conv.id);
     if (!target) return;
-    target.summary = { ...parsed, covered: chatHistory.length, updatedAt: Date.now() };
+    target.summary = {
+      ...result.summary, covered: chatHistory.length, mode: result.mode, updatedAt: Date.now(),
+    };
     persistSession();
   } catch (e) {
     // 摘要失败不影响对话；保留旧摘要，下次达到条件再试
@@ -413,12 +443,12 @@ async function compactHistoryWithSummary() {
   const groups = splitAgentTurns(conv.items || []);
   if (groups.length <= SUMMARY_KEEP_TAIL_TURNS) return false;
   const drop = groups.length - SUMMARY_KEEP_TAIL_TURNS;
-  const toSummarize = historyFromItems(groups.slice(0, drop).flat());
-  if (toSummarize.length < 2) return false;
+  const toSummarizeItems = groups.slice(0, drop).flat();
+  if (historyFromItems(toSummarizeItems).length < 2) return false;
   try {
-    const parsed = await requestSummary(conv.summary, toSummarize);
-    if (!parsed) return false;
-    conv.summary = { ...parsed, covered: 0, updatedAt: Date.now() };
+    const result = await summarizeItems(conv.summary, toSummarizeItems);
+    if (!result || !result.summary) return false;
+    conv.summary = { ...result.summary, covered: 0, mode: result.mode, updatedAt: Date.now() };
     conv.items = groups.slice(drop).flat();
     chatHistory = historyFromItems(conv.items);
     conv.history = chatHistory;
@@ -467,17 +497,19 @@ async function cleanupStorageToFit() {
         if (c.id === activeConvId) break;
         const plan = storageSummaryPlan(c);
         if (!plan) { skipped.add(c.id); continue; }
-        if (!plan.toSummarize.length) { skipped.add(c.id); continue; }
+        if (!plan.toSummarizeItems || !plan.toSummarizeItems.length) { skipped.add(c.id); continue; }
         setStorageNotice('本地空间不足，正在把旧对话整理成摘要…');
-        let parsed = null;
-        try { parsed = await requestSummary(c.summary, plan.toSummarize); } catch (e) { parsed = null; }
+        let result = null;
+        try { result = await summarizeItems(c.summary, plan.toSummarizeItems); } catch (e) { result = null; }
         if (c.id === activeConvId) break;
-        if (!parsed) {
+        if (!result || !result.summary) {
           summaryFailed = true;
           skipped.add(c.id);
           continue;
         }
-        c.summary = { ...parsed, covered: plan.coveredTarget, updatedAt: Date.now() };
+        c.summary = {
+          ...result.summary, covered: plan.coveredTarget, mode: result.mode, updatedAt: Date.now(),
+        };
         target = c;
         break;
       }
