@@ -19,6 +19,7 @@ npm run build
 ## 运行时
 
 - OpenAI 兼容网关：`/api/v1/profiling-openai`（密钥只在 backend）
+- 会话历史：每条对话是一个 SDK `Session`，条目（问题、工具调用、工具结果、回答）由 `@openai/agents` 的 `run(..., { session })` 读写并存入 sessionStorage；平台只负责按轮裁剪、摘要和渲染问答视图
 - Profiling 查询：`frontend/query/profiling.js`，助手 `PA.query.get('profiling')`
 - 显存估算：`frontend/query/kv_calculator.js`，助手 `PA.query.get('memory')`
 - 调度仿真：`frontend/query/vllm_scheduler.js`，助手 `PA.query.get('scheduler')`
@@ -27,8 +28,8 @@ npm run build
 Skill 按 Agent Skills 三级加载（不换框架、不跑任意脚本、Profiling 不上传）：
 
 1. **Discovery**：启动只把 catalog 的 `id` / `name` / `description` 写入系统提示。常驻工具仅 `list_skills` / `activate_skill`。不自动激活任何 Skill。
-2. **Activation**：任务匹配后 `activate_skill(id)` 读取 `SKILL.md`（同一轮工具结果里带回正文，下一轮写入系统提示）。
-3. **Execution**：该 Skill 在 catalog 里声明的 tools 用 `isEnabled` 挂上；`read_skill_file` 只读已激活 Skill 的 `references/`。`skill_detect` 仅在激活声明了它的 Skill（如 `kv-calculator`）后出现。
+2. **Activation**：任务匹配后 `activate_skill(id)` 读取 `SKILL.md`（正文作为本轮工具结果写入 SDK Session 历史，后续轮次随历史带回，不再每轮拼进系统提示）。
+3. **Execution**：该 Skill 在 catalog 里声明的 tools 用 `isEnabled` 挂上；`read_skill_file` 只读已激活 Skill 的 `references/`（读取内容同样保存在 Session 历史里）。`skill_detect` 仅在激活声明了它的 Skill（如 `kv-calculator`）后出现。
 
 解析只在浏览器本地完成（白名单 `tool()` → `PA.query.get('profiling'|'memory'|'scheduler')`）。无 `skill_run`。
 

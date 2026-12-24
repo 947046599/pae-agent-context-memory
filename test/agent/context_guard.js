@@ -33,6 +33,13 @@ assert.equal(HARD_INPUT_TOKENS, 784_000);
   const c = estimateStaticTokens({ systemText: '系统', toolSchemaText: 'tools', history: [], question: '问' });
   assert.ok(c > a, '加了工具定义总量变大');
   assert.equal(estimateStaticTokens({}), 0, '空入参为 0');
+  const withTool = estimateStaticTokens({
+    history: [{ type: 'function_call_result', callId: 'c1', name: 'get_hot_ops', output: { type: 'text', text: '算'.repeat(100) } }],
+    question: '',
+  });
+  assert.ok(withTool > 100, '完整条目里的工具结果也计入总账');
+  const plainText = estimateStaticTokens({ history: [{ role: 'user', content: '问' }], question: '' });
+  assert.ok(withTool > plainText, '工具结果比一条短问题大');
 }
 
 // 预算动作：静态 + 工具预留 对比 150K 触发线；超 784K 硬线拦截

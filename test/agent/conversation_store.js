@@ -42,6 +42,7 @@ assert.equal(relativeTime(T, T - 1000), '刚刚', '时钟漂移不显示负数')
 const c0 = newConversation(1000);
 assert.ok(c0.id && c0.id.length >= 8, '新对话有 id');
 assert.equal(c0.title, '新对话');
+assert.deepEqual(c0.items, [], '新对话有空的 SDK 会话条目');
 assert.deepEqual(c0.history, []);
 assert.deepEqual(c0.skills, []);
 assert.deepEqual(c0.fetch, []);
@@ -60,6 +61,7 @@ const loadedA = loadConversations(store, sidA);
 assert.equal(loadedA.activeId, 'c1');
 assert.equal(loadedA.conversations.length, 2);
 assert.equal(loadedA.conversations.find((c) => c.id === 'c1').history[1].content, 'aclnn_Matmul');
+assert.equal(loadedA.conversations.find((c) => c.id === 'c1').items.length, 2, '旧 history 自动迁成 SDK 条目');
 assert.deepEqual(loadedA.conversations.find((c) => c.id === 'c1').skills, ['profiling-query']);
 assert.equal(loadedA.conversations.find((c) => c.id === 'c1').fetch[0].text, 'abc');
 const loadedSummary = loadedA.conversations.find((c) => c.id === 'c1').summary;
@@ -67,6 +69,49 @@ assert.equal(loadedSummary.topic, '热算子查询', '摘要随对话存取');
 assert.equal(loadedSummary.covered, 2, '摘要覆盖条数保留');
 assert.deepEqual(loadedSummary.conclusions, ['aclnn_Matmul 最耗时']);
 assert.equal(loadConversations(store, sidB), null, '另一个会话看不到 A 的对话列表');
+
+// v2 存完整条目：落盘不重复写 history，读回时由 items 派生纯文本
+{
+  const s = fakeStorage();
+  const items = [
+    { role: 'user', content: '热算子？' },
+    { type: 'function_call', callId: 'c1', name: 'get_hot_ops', arguments: '{}' },
+    { type: 'function_call_result', callId: 'c1', name: 'get_hot_ops', status: 'completed', output: { type: 'text', text: '{"items":[1]}' } },
+    { role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'aclnn_Matmul' }] },
+  ];
+  const conv = { ...newConversation(1000), id: 'c-items', title: '热算子', items, updatedAt: 2000 };
+  assert.equal(saveConversations(s, sidA, { activeId: 'c-items', conversations: [conv] }), true);
+  const raw = s.getItem(conversationsKey(sidA));
+  assert.ok(raw.includes('function_call_result'), '工具调用与结果写入存储');
+  assert.ok(!raw.includes('"history"'), 'history 只是派生视图，不重复落盘');
+  const loaded = loadConversations(s, sidA).conversations[0];
+  assert.equal(loaded.items.length, 4, '完整条目原样读回');
+  assert.equal(loaded.items[2].type, 'function_call_result');
+  assert.deepEqual(loaded.history, [
+    { role: 'user', content: '热算子？' },
+    { role: 'assistant', content: 'aclnn_Matmul' },
+  ], '纯文本视图从 items 派生');
+}
+
+// v1 多对话数据兼容：history 自动补成 items
+{
+  const s = fakeStorage();
+  s.setItem(conversationsKey(sidA), JSON.stringify({
+    v: 1, activeId: 'old',
+    conversations: [{
+      id: 'old', title: '旧对话', createdAt: 1000, updatedAt: 2000,
+      history: [{ role: 'user', content: '旧问题' }, { role: 'assistant', content: '旧回答' }],
+      skills: ['kv-calculator'], fetch: [], summary: null,
+    }],
+  }));
+  const loaded = loadConversations(s, sidA);
+  assert.equal(loaded.activeId, 'old');
+  const old = loaded.conversations[0];
+  assert.equal(old.items.length, 2, 'v1 历史迁成 SDK 条目');
+  assert.equal(old.items[1].content[0].text, '旧回答');
+  assert.equal(old.history.length, 2, '派生纯文本视图保持不变');
+  assert.deepEqual(old.skills, ['kv-calculator']);
+}
 
 // activeId 失效时回退到最近更新的一条
 saveConversations(store, sidA, { activeId: 'missing', conversations: [conv1, conv2] });
@@ -102,6 +147,7 @@ assert.equal(repaired.conversations.length, 2, '无 id / 重复 id / null 被剔
 const ok = repaired.conversations.find((c) => c.id === 'ok');
 assert.equal(ok.title, '新对话', '空标题回退默认');
 assert.deepEqual(ok.history, [{ role: 'user', content: '123' }], '历史清洗规则与单会话一致');
+assert.equal(ok.items.length, 1, '只有 history 时同样生成条目');
 assert.deepEqual(ok.skills, [], 'skills 非数组回退为空');
 assert.deepEqual(ok.fetch, [], 'fetch 无正文条目被剔除');
 assert.equal(ok.summary, null, '没有 summary 时回退 null');
@@ -119,6 +165,7 @@ const migrated = migrateLegacySession(legacy, sidA);
 assert.equal(migrated.conversations.length, 1, '旧数据迁移成一条对话');
 assert.equal(migrated.conversations[0].title, '旧问题', '用第一条用户消息做标题');
 assert.equal(migrated.conversations[0].history.length, 2);
+assert.equal(migrated.conversations[0].items.length, 2, '旧单会话同样迁移成 SDK 条目');
 assert.deepEqual(migrated.conversations[0].skills, ['kv-calculator']);
 assert.equal(migrated.conversations[0].fetch[0].text, 'legacy text');
 assert.equal(migrated.activeId, migrated.conversations[0].id);

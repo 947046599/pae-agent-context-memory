@@ -9,11 +9,15 @@ import {
 import {
   adjustSummaryCovered, buildSummaryPrompt, parseSummaryText,
 } from './conversation_summary.js';
+import {
+  historyFromItems, itemsFromHistory, splitAgentTurns, trimAgentItems,
+} from './agent_history.js';
+import { createAgentSession } from './agent_session.js';
 import { contextCaps, SUMMARY_TRIGGER_RATIO } from './context_budget.js';
 import { createTurnGuard } from './tool_result_guard.js';
 import { snapshotPromptJson } from './snapshot_view.js';
 import {
-  decideBudgetAction, estimateStaticTokens, planSummarySplit, toolsSchemaText,
+  decideBudgetAction, estimateStaticTokens, toolsSchemaText,
 } from './context_guard.js';
 import {
   ageFetchScratch, formatFetchFullBlock, formatFetchIndex, isFetchRelevant,
@@ -32,8 +36,8 @@ const SNAP_HOT = 8;
 const SKILL_BODY_CAP = 4000;
 /** 有新消息达到这个条数才重新摘要一次 */
 const SUMMARY_MIN_UNCOVERED = 4;
-/** 摘要压缩时保留最近几条原文 */
-const SUMMARY_KEEP_TAIL_MESSAGES = 4;
+/** 摘要压缩时保留最近几轮完整明细 */
+const SUMMARY_KEEP_TAIL_TURNS = 2;
 /** 发送前超触发线时最多做几轮摘要压缩 */
 const SUMMARY_MAX_ROUNDS = 2;
 /** read_fetch 单页默认字符数 */
@@ -152,7 +156,9 @@ function currentConversation() {
 
 function loadConversationState(conv) {
   if (!conv) return;
-  chatHistory = (conv.history || []).map((m) => ({ role: m.role, content: m.content }));
+  if (!Array.isArray(conv.items)) conv.items = itemsFromHistory(conv.history || []);
+  chatHistory = historyFromItems(conv.items);
+  conv.history = chatHistory;
   fetchScratch = (conv.fetch || []).map((e) => ({ ...e }));
   fetchScratchSeq = fetchScratch.reduce((max, e) => Math.max(max, e.id), 0);
   for (const id of conv.skills || []) restoreSkill(id);
@@ -168,7 +174,8 @@ function persistSession() {
   if (!chatHistorySid || !activeConvId) return;
   const conv = currentConversation();
   if (!conv) return;
-  conv.history = chatHistory.map((m) => ({ role: m.role, content: m.content }));
+  if (!Array.isArray(conv.items)) conv.items = [];
+  conv.history = historyFromItems(conv.items);
   conv.skills = Object.keys(activeSkills);
   conv.fetch = fetchScratch.map((e) => ({ ...e }));
   conv.title = titleFromHistory(conv.history);
@@ -202,34 +209,15 @@ function chatHistoryChars(msgs) {
   return n;
 }
 
-/** Drop oldest messages until sum(content) + reserve ≤ history budget. */
-function trimChatHistory(msgs, reserve) {
-  const out = msgs.slice();
-  let budget = contextCaps().history - (reserve > 0 ? reserve : 0);
-  if (budget < 0) budget = 0;
-  while (out.length && chatHistoryChars(out) > budget) out.shift();
-  return out;
-}
-
-function chatHistoryToInput(msgs) {
-  return msgs.map((m) => {
-    if (m.role === 'assistant') {
-      return {
-        role: 'assistant',
-        status: 'completed',
-        content: [{ type: 'output_text', text: String(m.content || '') }],
-      };
-    }
-    return { role: 'user', content: String(m.content || '') };
-  });
-}
-
-function appendChatTurn(userText, assistantText) {
-  chatHistory.push({ role: 'user', content: String(userText || '') });
-  chatHistory.push({ role: 'assistant', content: String(assistantText || '') });
-  const before = chatHistory.length;
-  chatHistory = trimChatHistory(chatHistory, 0);
-  adjustSummaryOnTrim(before - chatHistory.length);
+/** 本轮由 SDK Session 写入完整条目，这里只同步纯文本视图、按轮裁剪并持久化。 */
+function appendChatTurn() {
+  const conv = currentConversation();
+  if (!conv) return;
+  const before = historyFromItems(conv.items || []).length;
+  conv.items = trimAgentItems(conv.items || [], contextCaps().history);
+  chatHistory = historyFromItems(conv.items);
+  conv.history = chatHistory;
+  adjustSummaryOnTrim(Math.max(0, before - chatHistory.length));
   fetchScratch = ageFetchScratch(fetchScratch, fetchTouchedThisTurn || fetchTurnRelevant);
   persistSession();
 }
@@ -281,16 +269,21 @@ async function maybeSummarize() {
 function estimateTurnStaticTokens(questionText) {
   const systemText = systemWithSnap(buildSnapshotCached());
   const toolSchemaText = toolsSchemaText(makeTools());
-  return estimateStaticTokens({ systemText, toolSchemaText, history: chatHistory, question: questionText });
+  const conv = currentConversation();
+  return estimateStaticTokens({
+    systemText, toolSchemaText, history: conv ? conv.items || [] : [], question: questionText,
+  });
 }
 
-/** 把较早的历史压成摘要并从对话里删掉，只保留最近 4 条原文。 */
+/** 把较早的轮次压成摘要并从会话条目里删掉，只保留最近 2 轮完整明细。 */
 async function compactHistoryWithSummary() {
   const conv = currentConversation();
   if (!conv) return false;
-  const split = planSummarySplit(chatHistory, SUMMARY_KEEP_TAIL_MESSAGES);
-  if (!split) return false;
-  const toSummarize = chatHistory.slice(0, split.cut);
+  const groups = splitAgentTurns(conv.items || []);
+  if (groups.length <= SUMMARY_KEEP_TAIL_TURNS) return false;
+  const drop = groups.length - SUMMARY_KEEP_TAIL_TURNS;
+  const toSummarize = historyFromItems(groups.slice(0, drop).flat());
+  if (toSummarize.length < 2) return false;
   try {
     const prompt = buildSummaryPrompt(conv.summary, toSummarize);
     const client = new OpenAI({
@@ -304,7 +297,9 @@ async function compactHistoryWithSummary() {
     const parsed = parseSummaryText(raw);
     if (!parsed) return false;
     conv.summary = { ...parsed, covered: 0, updatedAt: Date.now() };
-    chatHistory = chatHistory.slice(split.cut);
+    conv.items = groups.slice(drop).flat();
+    chatHistory = historyFromItems(conv.items);
+    conv.history = chatHistory;
     persistSession();
     return true;
   } catch (e) {
@@ -329,9 +324,15 @@ async function ensureTurnFitsBudget(questionText, onCompacting) {
       fetchScratchSeq = 0;
       tokens = estimateTurnStaticTokens(questionText);
     }
-    while (decideBudgetAction(tokens) === 'summarize' && chatHistory.length >= 2) {
-      chatHistory = chatHistory.slice(2);
-      dropped += 2;
+    const conv = currentConversation();
+    while (decideBudgetAction(tokens) === 'summarize' && conv) {
+      const groups = splitAgentTurns(conv.items || []);
+      if (groups.length <= 1) break;
+      const before = historyFromItems(conv.items).length;
+      conv.items = groups.slice(1).flat();
+      chatHistory = historyFromItems(conv.items);
+      conv.history = chatHistory;
+      dropped += Math.max(0, before - chatHistory.length);
       tokens = estimateTurnStaticTokens(questionText);
     }
     if (dropped) adjustSummaryOnTrim(dropped);
@@ -830,16 +831,7 @@ function systemWithSnap(snap) {
   extra += '\n\n## Skill 目录（Discovery：仅名称与描述）\n' + catalogDiscovery();
   extra += '\n匹配任务后 activate_skill(id)；解析只在浏览器本地完成。';
   const ids = Object.keys(activeSkills);
-  if (ids.length) extra += '\n已激活 Skill：' + ids.join(', ') + '。';
-  let skillBudget = caps.skill;
-  for (const id of ids) {
-    const sk = activeSkills[id];
-    if (!sk || !sk.body) continue;
-    const chunk = String(sk.body).slice(0, Math.min(SKILL_BODY_CAP, skillBudget));
-    extra += '\n\n## Skill ' + (sk.name || id) + '\n' + chunk;
-    skillBudget -= chunk.length;
-    if (skillBudget <= 0) break;
-  }
+  if (ids.length) extra += '\n已激活 Skill：' + ids.join(', ') + '（正文由 activate_skill 的工具结果保存在会话历史中）。';
   const snapJson = snapshotPromptJson(snap, caps.snap);
   return SYSTEM + extra
     + currentSummaryBlock()
@@ -1786,6 +1778,9 @@ function mount() {
       cancelAnimationFrame(paintId);
       paintId = 0;
     };
+    let conv = null;
+    let itemsBefore = 0;
+    let committed = false;
     try {
       syncSessionSid();
       toolTurnGuard.reset();
@@ -1803,10 +1798,12 @@ function mount() {
         return;
       }
       pending.textContent = '正在分析…';
-      const prior = trimChatHistory(chatHistory, text.length);
-      const input = chatHistoryToInput(prior).concat([{ role: 'user', content: text }]);
+      conv = currentConversation();
+      if (!conv) throw new Error('当前对话未就绪，请刷新页面后再试。');
+      itemsBefore = conv.items.length;
       const agent = makeAgent();
-      const stream = await run(agent, input, { maxTurns: MAX_TURNS, stream: true });
+      const session = createAgentSession(conv, persistSession);
+      const stream = await run(agent, [{ role: 'user', content: text }], { maxTurns: MAX_TURNS, stream: true, session });
       const rs = eventStream(stream);
       const iterable = rs && typeof rs[Symbol.asyncIterator] === 'function' ? rs : eventsOf(stream);
       let acc = '';
@@ -1848,13 +1845,18 @@ function mount() {
       await stream.completed;
       if (stream.error) throw stream.error;
       const out = String(stream.finalOutput || acc || '').trim() || '（没有生成回答）';
-      appendChatTurn(text, out);
+      appendChatTurn();
+      committed = true;
       pending.className = 'pae-chat-msg md';
       const md = window.PA && window.PA.md;
       if (md && md.render) pending.innerHTML = md.render(out);
       else pending.textContent = out;
       await maybeSummarize();
     } catch (err) {
+      if (!committed && conv && Array.isArray(conv.items) && conv.items.length > itemsBefore) {
+        conv.items = conv.items.slice(0, itemsBefore);
+        persistSession();
+      }
       cancelPaint();
       pending.className = 'pae-chat-msg err';
       pending.textContent = String(err && err.message ? err.message : err);

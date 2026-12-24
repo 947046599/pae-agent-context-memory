@@ -22,7 +22,14 @@ export function toolsSchemaText(tools) {
 export function estimateStaticTokens(input) {
   const { systemText, toolSchemaText, history, question } = input || {};
   let tokens = estimateTokens(systemText || '') + estimateTokens(toolSchemaText || '');
-  for (const m of history || []) tokens += estimateTokens(m && m.content);
+  for (const m of history || []) {
+    if (!m || typeof m !== 'object') continue;
+    if (typeof m.content === 'string') {
+      tokens += estimateTokens(m.content);
+      continue;
+    }
+    try { tokens += estimateTokens(JSON.stringify(m)); } catch (e) { /* 单个坏条目不拖垮总账 */ }
+  }
   tokens += estimateTokens(question || '');
   return tokens;
 }

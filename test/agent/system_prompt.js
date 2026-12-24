@@ -23,6 +23,9 @@ assert.ok(!SYSTEM.includes('estimate_memory'), '显存用法应在 kv-calculator
 assert.ok(!SYSTEM.includes('simulate_scheduler'), '调度用法应在 vllm-scheduler Skill，不在 SYSTEM');
 assert.ok(!SYSTEM.includes('search_community_prs'), '社区 PR 用法应在 community-daily Skill，不在 SYSTEM');
 
+// 技能正文改为由 SDK Session 保存的工具结果带回，不再每轮拼进系统提示
+assert.ok(!src.includes('const chunk = String(sk.body)'), '技能正文不应再每轮拼进系统提示');
+
 // 细节规则确实由 Skill 说明承载
 const root = new URL('../../skills/', import.meta.url);
 const pq = fs.readFileSync(new URL('profiling-query/SKILL.md', root), 'utf8');

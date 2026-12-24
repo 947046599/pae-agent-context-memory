@@ -1,7 +1,8 @@
 import { clearSession, loadSession, sanitizeState } from './session_store.js';
 import { normalizeSummary } from './conversation_summary.js';
+import { historyFromItems, itemsFromHistory, normalizeAgentItems } from './agent_history.js';
 
-export const CONVERSATION_VERSION = 1;
+export const CONVERSATION_VERSION = 2;
 export const MAX_CONVERSATIONS = 30;
 const CONV_KEY_PREFIX = 'paeAgent:conversations:';
 const TITLE_MAX = 28;
@@ -35,7 +36,7 @@ export function titleFromHistory(history) {
 
 export function newConversation(now) {
   const t = now == null ? Date.now() : now;
-  return { id: makeConversationId(), title: '新对话', createdAt: t, updatedAt: t, history: [], skills: [], fetch: [], summary: null };
+  return { id: makeConversationId(), title: '新对话', createdAt: t, updatedAt: t, items: [], history: [], skills: [], fetch: [], summary: null };
 }
 
 export function relativeTime(ts, now) {
@@ -54,6 +55,13 @@ export function relativeTime(ts, now) {
 }
 
 // 标题目录与列表都按 updatedAt 倒序；activeId 失效时回退到最近更新的一条。
+function repairState(raw) {
+  const legacy = sanitizeState(raw);
+  let items = normalizeAgentItems(raw && raw.items);
+  if (!items.length && legacy.history.length) items = itemsFromHistory(legacy.history);
+  return { items, history: historyFromItems(items), skills: legacy.skills, fetch: legacy.fetch };
+}
+
 function repairList(list, now) {
   const seen = new Set();
   const out = [];
@@ -62,7 +70,7 @@ function repairList(list, now) {
     const id = text(raw.id).trim();
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    const state = sanitizeState(raw);
+    const state = repairState(raw);
     const created = Number.isFinite(+raw.createdAt) ? +raw.createdAt : now;
     const updated = Number.isFinite(+raw.updatedAt) ? +raw.updatedAt : created;
     const title = text(raw.title).replace(/\s+/g, ' ').trim().slice(0, 60) || '新对话';
@@ -87,7 +95,7 @@ export function loadConversations(storage, sid) {
   } catch (e) {
     return null;
   }
-  if (!data || data.v !== CONVERSATION_VERSION || !Array.isArray(data.conversations)) return null;
+  if (!data || (data.v !== CONVERSATION_VERSION && data.v !== 1) || !Array.isArray(data.conversations)) return null;
   const conversations = repairList(data.conversations, Date.now());
   if (!conversations.length) return null;
   const wanted = text(data.activeId);
@@ -101,8 +109,12 @@ export function saveConversations(storage, sid, state) {
   if (!conversations.length) return false;
   const wanted = text(state && state.activeId);
   const activeId = conversations.some((c) => c.id === wanted) ? wanted : conversations[0].id;
+  const stored = conversations.map((c) => ({
+    id: c.id, title: c.title, createdAt: c.createdAt, updatedAt: c.updatedAt,
+    items: c.items, skills: c.skills, fetch: c.fetch, summary: c.summary,
+  }));
   try {
-    storage.setItem(conversationsKey(sid), JSON.stringify({ v: CONVERSATION_VERSION, activeId, conversations }));
+    storage.setItem(conversationsKey(sid), JSON.stringify({ v: CONVERSATION_VERSION, activeId, conversations: stored }));
     return true;
   } catch (e) {
     // 存储配额不足或被禁用：放弃持久化，本轮对话仍可继续。
@@ -146,6 +158,7 @@ export function migrateLegacySession(storage, sid) {
     title: titleFromHistory(legacy.history),
     createdAt: now,
     updatedAt: now,
+    items: itemsFromHistory(legacy.history),
     history: legacy.history,
     skills: legacy.skills,
     fetch: legacy.fetch,
