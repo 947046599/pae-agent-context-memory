@@ -1,7 +1,8 @@
 // 本地存储配额守卫：抓取正文只留预览；旧对话先摘要，之后才裁掉已被摘要覆盖的整轮。
 import assert from 'node:assert/strict';
 import {
-  STORAGE_TOTAL_CHARS, FETCH_PERSIST_PREVIEW_CHARS, previewFetchForStorage,
+  STORAGE_TOTAL_CHARS, IDB_STORAGE_TOTAL_CHARS, indexedDbBudgetChars,
+  FETCH_PERSIST_PREVIEW_CHARS, previewFetchForStorage,
   coveredLeadingTurns, dropOneCoveredTurn, storageSummaryPlan,
 } from '../../frontend/agent/src/storage_guard.js';
 
@@ -16,6 +17,12 @@ function turn(i) {
 
 assert.equal(STORAGE_TOTAL_CHARS, 1_500_000, '整个会话的浏览器持久化预算 1.5M 字符');
 assert.equal(FETCH_PERSIST_PREVIEW_CHARS, 2000, '抓取正文落盘只留前 2000 字预览');
+assert.equal(IDB_STORAGE_TOTAL_CHARS, 12_000_000, 'IndexedDB 默认上限 12M 字符（约 24MB）');
+assert.equal(indexedDbBudgetChars(undefined), 12_000_000, '拿不到配额时按默认上限');
+assert.equal(indexedDbBudgetChars(0), 12_000_000, '配额为 0/未知时按默认上限');
+assert.equal(indexedDbBudgetChars(100 * 1024 * 1024), 5_242_880, '100MB 配额取 1/20：约 5.24M 字符');
+assert.equal(indexedDbBudgetChars(20 * 1024 * 1024), STORAGE_TOTAL_CHARS, '小配额不低于 1.5M 下限');
+assert.equal(indexedDbBudgetChars(100 * 1024 * 1024 * 1024), 12_000_000, '大配额封顶 12M 字符');
 
 // 抓取暂存：只截写入的副本，不改内存里的全文
 {

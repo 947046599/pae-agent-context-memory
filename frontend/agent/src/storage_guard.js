@@ -1,9 +1,18 @@
 import { historyFromItems, splitAgentTurns } from './agent_history.js';
 
-/** 整个浏览器对话存档的字符预算（IndexedDB 主存、sessionStorage 降级通用），沿用 sessionStorage 约 5MB 的安全值。 */
+/** sessionStorage 降级模式的对话存档字符预算：沿用约 5MB 存储的安全值。 */
 export const STORAGE_TOTAL_CHARS = 1_500_000;
+/** IndexedDB 主存模式的默认字符上限（约 24MB），实际按浏览器配额再收紧。 */
+export const IDB_STORAGE_TOTAL_CHARS = 12_000_000;
 /** 抓取全文只在当前页面内存里保留；写入本地时只存前 2000 字预览。 */
 export const FETCH_PERSIST_PREVIEW_CHARS = 2000;
+
+/** 按浏览器给本源的存储配额推导 IndexedDB 对话预算：最多用配额 1/20（按 2 字节/字符留余量），限制在 [1.5M, 12M] 字符。 */
+export function indexedDbBudgetChars(quotaBytes) {
+  const quota = Number(quotaBytes);
+  if (!Number.isFinite(quota) || quota <= 0) return IDB_STORAGE_TOTAL_CHARS;
+  return Math.min(IDB_STORAGE_TOTAL_CHARS, Math.max(STORAGE_TOTAL_CHARS, Math.floor(quota / 20)));
+}
 
 function text(value) {
   return value == null ? '' : String(value);

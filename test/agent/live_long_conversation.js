@@ -5,9 +5,10 @@
  * 前置：前端 3000、后端 8000 已启动并配置 OPENAI_MODEL；本机有 Chrome 或 Edge（可用 CHROME 指定路径）。
  * 做法：无头浏览器打开壳页，注入一套 40 张卡的 Mock Profiling 查询源，走真实 UI 连续提问，
  * 记录每轮真实 usage、工具调用次数、工具结果字符数、对话条目占用、摘要状态与答案关键数字。
- * 环境变量：LIVE_TURNS（只跑前 N 轮，1-6）、LIVE_TIMEOUT_MS（单轮超时，默认 240000）、CHROME、
+ * 环境变量：LIVE_TURNS（只跑前 N 轮，1-16；默认 6 轮，16 为长对话模式）、LIVE_TIMEOUT_MS（单轮超时，默认 240000）、CHROME、
  *   LIVE_WINDOW（模拟 window.PAE_AGENT_CONFIG 的上下文窗口）、LIVE_AGENT_CONFIG（JSON 形式的完整预算覆盖，如压小预算验证归档）、
- *   LIVE_EXPECT_ARCHIVE=1（要求跑完后当前对话有只读原文归档）、LIVE_PROBE_ONLY=1（只校验窗口显示，不调用模型）。
+ *   LIVE_EXPECT_SUMMARY=1（要求跑完后当前对话有摘要）、LIVE_EXPECT_ARCHIVE=1（要求跑完后当前对话有只读原文归档）、
+ *   LIVE_PROBE_ONLY=1（只校验窗口显示，不调用模型）。
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -17,7 +18,6 @@ import path from 'node:path';
 const PORT = Number(process.env.LIVE_CDP_PORT || 9347);
 const BASE = process.env.LIVE_BASE_URL || 'http://127.0.0.1:3000/';
 const TURN_TIMEOUT = Math.max(30_000, Number(process.env.LIVE_TIMEOUT_MS) || 240_000);
-const MAX_TURNS = Math.max(1, Math.min(6, Number(process.env.LIVE_TURNS) || 6));
 const PROFILE = path.join(os.tmpdir(), 'pae-agent-live-' + Date.now());
 const WINDOW_OVERRIDE = Number(process.env.LIVE_WINDOW) > 0 ? Math.floor(Number(process.env.LIVE_WINDOW)) : 0;
 const PROBE_ONLY = process.env.LIVE_PROBE_ONLY === '1';
@@ -53,7 +53,58 @@ const TURNS = [
     q: '把前面“默认卡与 rank3 的 chunk 差异”和“默认卡 Top 算子”两条结论合成三点总结，不要重新查数据。',
     expect: ['rank3', '12,?000|12\\s*ms', 'hostGap', 'aclnn_Matmul', '41,?200|41\\.2\\s*ms'],
   },
+  {
+    label: '通信耗时',
+    q: '默认卡的通信（comm）耗时里，耗时最高的通信算子是什么？总通信耗时多少微秒？',
+    expect: ['allReduce', '2,?100|2\\.1\\s*ms', '3,?200|3\\.2\\s*ms'],
+  },
+  {
+    label: '三卡对比',
+    q: '用 compare_cards 对比 rank0、rank2、rank3 三张卡：各自总耗时是多少、谁最慢？顺便给出最慢卡的 Top1 热算子耗时。',
+    expect: ['rank3', '56,?200|56\\.2\\s*ms', '53,?200|53\\.2\\s*ms'],
+  },
+  {
+    label: 'chunk1 模块拆分',
+    q: '查看 chunkK=1 这个 chunk 的模块耗时拆分，前两个模块和占比是多少？',
+    expect: ['MoE', 'SWA', '40\\.7', '28\\.3'],
+  },
+  {
+    label: '搜索 Add 算子',
+    q: '用 search_ops 搜索包含 Add 的算子，它默认卡的耗时是多少微秒？',
+    expect: ['aclnn_Add', '2,?100|2\\.1\\s*ms'],
+  },
+  {
+    label: 'decode 相位对比',
+    q: '再按 chunk 跨卡对比一次 decode 相位（phase=decode），最慢的卡是谁、dragUs 和 kind 是什么？',
+    expect: ['rank3', '12,?000|12\\s*ms', 'hostGap'],
+  },
+  {
+    label: '卡列表',
+    q: '列出卡列表里 rank2 和 rank31 两张卡的 label 分别是什么？',
+    expect: ['rank2', 'rank31'],
+  },
+  {
+    label: 'rank3 Top 热算子',
+    q: 'rank3 的总耗时和 Top 3 热算子分别是什么、各多少微秒？',
+    expect: ['rank3', '53,?200|53\\.2\\s*ms', 'aclnn_Matmul'],
+  },
+  {
+    label: '再次 chunk 对比',
+    q: '再把默认卡和 rank3 按 chunk 跨卡对比一次，确认最慢卡、dragUs 和 kind。',
+    expect: ['rank3', '12,?000|12\\s*ms', 'hostGap'],
+  },
+  {
+    label: '长对话跨轮记忆',
+    q: '不用重新查数据：到目前最慢的卡是哪张？rank0 和 rank3 的总耗时分别是多少微秒？',
+    expect: ['rank3', '56,?200|56\\.2\\s*ms', '44,?200|44\\.2\\s*ms'],
+  },
+  {
+    label: '归档后回顾',
+    q: '最后确认一次：默认卡的 Top1 热算子及其微秒数，以及最慢卡的 dragUs。',
+    expect: ['aclnn_Matmul', '41,?200|41\\.2\\s*ms', '12,?000|12\\s*ms'],
+  },
 ];
+const MAX_TURNS = Math.max(1, Math.min(TURNS.length, Number(process.env.LIVE_TURNS) || 6));
 
 function resolveBrowser() {
   if (process.env.CHROME) return process.env.CHROME;
@@ -512,6 +563,10 @@ async function main() {
     if (process.env.LIVE_EXPECT_ARCHIVE === '1' && !(last && last.archivedItems > 0)) {
       failed++;
       console.error('归档断言失败：超出预期，当前对话没有只读原文归档');
+    }
+    if (process.env.LIVE_EXPECT_SUMMARY === '1' && !(last && last.summary)) {
+      failed++;
+      console.error('摘要断言失败：跑完后当前对话还没有摘要');
     }
     console.log('汇总：' + results.length + ' 轮，失败 ' + failed + '；累计 ' + totalRequests + ' 次模型请求，输入 ' + totalIn + ' / 输出 ' + totalOut + ' tokens；末轮最近请求输入 ' +
       (last ? last.usage.lastInputTokens : 0) + '；对话条目 ' + (last ? last.items + ' 条 / ' + last.itemsChars + ' 字' : '-') +

@@ -13,7 +13,7 @@ test/
     card_arg.js                 助手工具参数归一（模型把可选卡参数写成 "null" 字符串）
     agent_session.js            SDK Session 适配与历史条目：完整工具结果存取、纯文本视图、按轮裁剪
     session_sdk_integration.js  真实 SDK 集成：run(..., {session}) 自动存取工具调用/结果并跨轮回放
-    storage_guard.js            本地存储守卫：抓取只存 2000 字预览；只裁摘要覆盖的整轮；1.5M 字符总预算
+    storage_guard.js            本地存储守卫：抓取只存 2000 字预览；只裁摘要覆盖的整轮；IndexedDB 预算按配额自适应（上限 12M / 降级 1.5M）
     skill_state.js              技能状态推导：只有历史里仍有 activate_skill 成功调用/结果才算激活
     session_store.js            助手会话按 sid 存取 sessionStorage（刷新可恢复、会话隔离、坏数据兜底）
     conversation_store.js       对话列表归一/落盘行转换、标题、数量上限、旧单会话数据迁移
@@ -26,7 +26,7 @@ test/
     context_usage.js            上下文真实用量：SDK/DeepSeek usage 解析、滑动校准、圆环百分比与阈值
     tool_result_guard.js        工具结果守卫：超预算结构化压缩（保前丢尾、保留标量、附说明）与单轮累计上限
     tool_result_view.js         工具结果瘦身：查询结果进上下文前按工具裁剪长列表并保留精确数字
-    live_long_conversation.js   真实模型长对话压测（可选）：无头浏览器 + 40 卡 Mock 查询源 + 真实模型 6 轮，记录每轮 usage/工具/摘要/归档并断言关键数字
+    live_long_conversation.js   真实模型长对话压测（可选）：无头浏览器 + 40 卡 Mock 查询源 + 真实模型 6/16 轮，记录每轮 usage/工具/摘要/归档并断言关键数字
     live_cross_tab.js           跨标签页与归档验收（可选、不调用模型）：A 写 IndexedDB → B 读到并显示历史 → B 新建后 A 自动刷新 → 归档条展示只读原文
     snapshot_view.js            快照状态卡：只保留数据组/模型/层/chunk/卡数/defaultCard/版本（≤1200 字），不含耗时明细
     system_prompt.js            系统提示回归：通用约束保留、细节路由留在 Skill、字数 ≤1600
@@ -112,6 +112,8 @@ node test/workload-analysis/accept-smoke.js
 node test/agent/live_long_conversation.js
 # 压小字符预算跑 2 轮，验证裁剪出的旧轮次自动进入只读归档
 LIVE_TURNS=2 LIVE_AGENT_CONFIG='{"contextWindowTokens":32000,"contextBudgetRatio":0.02}' LIVE_EXPECT_ARCHIVE=1 node test/agent/live_long_conversation.js
+# 默认 1M 预算下用 40 卡 Mock 数据跑 16 轮长对话，验证摘要与只读归档触发（真实模型、耗时与计费）
+LIVE_TURNS=16 LIVE_TIMEOUT_MS=300000 LIVE_EXPECT_SUMMARY=1 LIVE_EXPECT_ARCHIVE=1 node test/agent/live_long_conversation.js
 # 只校验 window.PAE_AGENT_CONFIG 运行时窗口显示（不调用模型）
 LIVE_PROBE_ONLY=1 LIVE_WINDOW=256000 node test/agent/live_long_conversation.js
 

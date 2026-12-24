@@ -18,7 +18,7 @@ import { createAgentSession } from './agent_session.js';
 import { activeSkillIdsFromItems } from './skill_state.js';
 import { slimToolResult } from './tool_result_view.js';
 import {
-  STORAGE_TOTAL_CHARS, coveredLeadingTurns, dropOneCoveredTurn, storageSummaryPlan,
+  STORAGE_TOTAL_CHARS, indexedDbBudgetChars, coveredLeadingTurns, dropOneCoveredTurn, storageSummaryPlan,
 } from './storage_guard.js';
 import {
   applyCalibration, contextMeterView, extractRunUsage, updateCalibration,
@@ -151,6 +151,7 @@ let configuredModel = '';
 let contextUiHook = null;
 let storeRepo = null;
 let storeMode = 'session';
+let storeBudgetChars = STORAGE_TOTAL_CHARS;
 let storeReady = false;
 let storeDirtyIds = new Set();
 let storeRemovedIds = new Set();
@@ -337,15 +338,16 @@ function writeSessionNow() {
       maxChars: STORAGE_TOTAL_CHARS,
     });
   }
+  const maxChars = storeBudgetChars;
   let rows;
   let chars;
   try {
     rows = storedConversationRows(conversations);
     chars = JSON.stringify({ v: CONVERSATION_VERSION, activeId: activeConvId, conversations: rows }).length;
   } catch (e) {
-    return { ok: false, reason: 'error', chars: 0, maxChars: STORAGE_TOTAL_CHARS };
+    return { ok: false, reason: 'error', chars: 0, maxChars };
   }
-  if (chars > STORAGE_TOTAL_CHARS) return { ok: false, reason: 'budget', chars, maxChars: STORAGE_TOTAL_CHARS };
+  if (chars > maxChars) return { ok: false, reason: 'budget', chars, maxChars };
   // IndexedDB 按对话记录落盘：只提交当前对话的变更，超过 30 条上限的旧记录随后删除。
   storeDirtyIds.add(conv.id);
   const kept = new Set(rows.map((row) => row.id));
@@ -356,7 +358,7 @@ function writeSessionNow() {
     }
   }
   scheduleStoreFlush();
-  return { ok: true, chars, maxChars: STORAGE_TOTAL_CHARS };
+  return { ok: true, chars, maxChars };
 }
 
 function persistSession() {
@@ -501,6 +503,7 @@ async function initConversationStore() {
     window: typeof window !== 'undefined' ? window : null,
   });
   storeMode = await storeRepo.open();
+  if (storeMode === 'idb') storeBudgetChars = await estimateStoreBudgetChars();
   let saved = null;
   try { saved = await storeRepo.load(); } catch (e) { saved = null; }
   conversations = saved && Array.isArray(saved.conversations) ? saved.conversations : [];
@@ -518,6 +521,19 @@ async function initConversationStore() {
   storeReady = true;
   storeRepo.subscribe(() => { void handleRemoteStoreChange(); });
   if (storeMode === 'idb') scheduleStoreFlush(!!(saved && saved.imported));
+}
+
+/** 按浏览器给本源的存储配额决定 IndexedDB 对话预算；读不到配额时用默认上限。 */
+async function estimateStoreBudgetChars() {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.estimate === 'function') {
+      const est = await navigator.storage.estimate();
+      return indexedDbBudgetChars(est && est.quota);
+    }
+  } catch (e) {
+    /* 拿不到配额时用默认 IndexedDB 上限 */
+  }
+  return indexedDbBudgetChars(undefined);
 }
 
 /** 本轮由 SDK Session 写入完整条目：先同步纯文本视图，摘要后再裁剪。 */
