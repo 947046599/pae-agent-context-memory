@@ -147,30 +147,6 @@ input:disabled { background: var(--surface-2); color: var(--text-faint); }
 details summary { cursor: pointer; font-size: 13px; color: var(--text-muted); user-select: none; }
 details[open] summary { margin-bottom: 8px; }
 
-/* 勾选行:15px 字号(比输入框文本大一档);行高 1.45 使总高仍等于输入框 33.7px,保持齐平 */
-.check-row {
-  display: flex; align-items: center; gap: 7px;
-  font-size: 15px; line-height: 1.45; color: var(--text);
-  padding: 5px 0; border: 1px solid transparent;
-  cursor: pointer; user-select: none; white-space: nowrap;
-}
-.check-row input[type="checkbox"] {
-  appearance: auto; -webkit-appearance: auto;
-  width: 15px; height: 15px; margin: 0; padding: 0; border: none;
-  accent-color: var(--accent); flex: 0 0 auto;
-}
-.field.check-field::before {
-  /* 与 .field label 同尺寸的占位:使勾选行从输入框顶部起始 */
-  content: ""; display: block;
-  font-size: 12px; line-height: 1.55;
-  height: 1.55em;
-}
-.field.check-field.is-disabled .check-row { color: var(--text-faint); cursor: not-allowed; }
-.field.check-field.is-disabled input[type="checkbox"] {
-  accent-color: var(--border); cursor: not-allowed;
-}
-
-
 /* ---------- error bar ---------- */
 .error-bar {
   background: var(--danger-soft); border: 1px solid var(--danger); color: var(--danger);

@@ -46,8 +46,7 @@
       options: ["auto", "bf16", "int8", "fp8", "mxfp4"] },
     { key: "device_type", label: "芯片选择", type: "select", options: ["A2", "A3", "950PR", "950DT"] },
     { key: "npu_hbm_gb", label: "芯片显存 (GiB)", type: "number", min: 1, step: 0.01,
-      title: "默认填写标称容量。填写运行时可见总显存时，请勾选下方选项以免重复扣除系统预留。" },
-    { key: "hbm_is_visible", label: "已扣除系统预留", type: "check" },
+      title: "请填写芯片标称显存，计算器会自动扣除系统预留。" },
     { key: "input_len", label: "输入长度 (tokens)", type: "number", min: 1, step: 1 },
     { key: "output_len", label: "输出长度 (tokens)", type: "number", min: 0, step: 1 },
     { key: "kv_cache_memory_gb", label: "KV Cache Memory(GiB)", type: "number", min: 0, step: 0.1,
@@ -88,7 +87,7 @@
   // 表单分组:模型配置 / 芯片设置 / 并行策略 / 服务参数 / 负载参数 / 运行时
   const byKey = (arr, keys) => keys.map((k) => arr.find((f) => f.key === k)).filter(Boolean);
   const MODEL_FIELDS = byKey(BASIC_FIELDS, []);
-  const DEVICE_FIELDS = byKey(BASIC_FIELDS, ["device_type", "npu_hbm_gb", "hbm_is_visible"]);
+  const DEVICE_FIELDS = byKey(BASIC_FIELDS, ["device_type", "npu_hbm_gb"]);
   const LOAD_FIELDS = byKey(BASIC_FIELDS, ["input_len", "output_len", "chat_mode", "thinking_mode"]);
   const PARALLEL_FIELDS = byKey(SERVING_FIELDS, ["tp", "ep", "dp"]);
   // 运行时:KV Cache Memory 手动值 / NPU graph 张数 / CANN+PTA+算子预估
@@ -104,12 +103,6 @@
   function el(id) { return document.getElementById(id); }
   function fieldHtml(f) {
     // 输入框下的提示(optional / derived)已按需求去掉,只保留 label + 控件
-    if (f.type === "check") {
-      // 勾选行:框与文字内联、垂直居中;不设顶部 label,整行可点
-      return `<div class="field check-field" id="fw-${f.key}">` +
-        `<label class="check-row" for="f-${f.key}"><input type="checkbox" id="f-${f.key}">` +
-        `<span>${F.escapeHtml(f.label)}</span></label></div>`;
-    }
     let input;
     if (f.type === "select") {
       input = `<select id="f-${f.key}">` + f.options.map((o) => {
@@ -374,7 +367,6 @@
   function syncChipHbm() {
     syncKvDtype();
     state.manualHbm = false;
-    el("f-hbm_is_visible").checked = false;
     const node = el("f-npu_hbm_gb");
     if (node) {
       const v = chipHbmGb(el("f-device_type").value);
@@ -458,10 +450,6 @@
     for (const f of SERVING_FIELDS) {
       const node = el("f-" + f.key);
       if (f.type === "tri") { node.value = "0"; continue; }
-      if (f.type === "check") {
-        node.checked = Boolean(d[f.key]);
-        continue;
-      }
       const v = serving[f.key];
       node.value = (v !== undefined && v !== null) ? v : "";
     }
@@ -624,7 +612,6 @@
       ep: isMoeForm ? (serving.ep || (serving.dp || 1) * (serving.tp || 1)) : 1,
       isMoe: isMoeForm,
       enableEp: isMoeForm && serving.enable_expert_parallel !== false,
-      osGB: el("f-hbm_is_visible").checked ? 0 : undefined,
       deviceType: el("f-device_type").value,
       mnbts: serving.max_num_batched_tokens || 8192,
       graphCount: graphCountForm,
@@ -649,7 +636,6 @@
       device_type: el("f-device_type").value,
       npu_hbm_override_gb: numFromForm("npu_hbm_gb"),
       manual_hbm: Boolean(state.manualHbm),
-      hbm_is_visible: el("f-hbm_is_visible").checked,
       weight_repo: variantKey(state.currentVariant),
       manual_kv_dtype: Boolean(state.manualKvDtype),
       manual_indexer_dtype: Boolean(state.manualIndexerDtype),
@@ -1218,7 +1204,6 @@
         state.dpAuto = false;
       }
     }
-    if (data.hbm_is_visible != null) el("f-hbm_is_visible").checked = Boolean(data.hbm_is_visible);
     if (data.npu_hbm_override_gb != null) {
       state.manualHbm = true;
       el("f-npu_hbm_gb").value = String(data.npu_hbm_override_gb);
