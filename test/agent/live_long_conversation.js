@@ -530,7 +530,8 @@ async function main() {
     }
     console.log('真实模型长对话压测 · 模型=' + model + ' · 上下文窗口=' + shownWindow + ' tokens · 轮数=' + MAX_TURNS + ' · 单轮超时=' + Math.round(TURN_TIMEOUT / 1000) + 's');
     if (PROBE_ONLY) {
-      console.log('仅探测配置与窗口显示，未调用模型；' + String(tip).split('\n').pop());
+      const probeLines = String(tip).split('\n').filter((line) => line.startsWith('模型') || line.startsWith('摘要：'));
+      console.log('仅探测配置与窗口显示，未调用模型；' + probeLines.join(' | '));
       return;
     }
     if (process.env.LIVE_DEBUG === '1') {

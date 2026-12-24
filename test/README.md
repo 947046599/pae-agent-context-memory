@@ -19,9 +19,9 @@ test/
     conversation_store.js       对话列表归一/落盘行转换、标题、数量上限、旧单会话数据迁移
     conversation_idb.js         IndexedDB 存档薄封装：打开/读取/事务写入对话记录与只读原文归档
     conversation_repository.js  浏览器级对话仓库：IndexedDB 优先、旧 sessionStorage 合并迁移、跨标签页变更广播、归档追加/读取/删除
-    conversation_summary.js     对话摘要纯函数：topic/conclusions/keyData/context/openQuestions/mode 归一、提示构建、裁剪平移
-    summary_digest.js           摘要提要与保底：按轮提取问答/工具精确数字/技能摘录、按轮分批、本地 extractive 摘要
-    summary_pipeline.js         摘要流水线：模型首次+重试一次，失败整批转本地保底；多批滚动合并不丢前文
+    conversation_summary.js     对话摘要纯函数：字段归一、提示构建、裁剪平移、摘要模式/异常文案
+    summary_digest.js           摘要提要与保底：按轮提取问答/工具精确数字/技能摘录、按轮分批（默认 1.6 万字符）、本地 extractive 摘要
+    summary_pipeline.js         摘要流水线：单批失败重试一次只降级当前批；连续两批/鉴权/网络才整批保底；30–60s 自适应超时与失败类型记录
     context_budget.js           上下文预算：按窗口推导硬上限/摘要线/四块字符额度，支持 agent.config.js 与运行时覆盖
     context_usage.js            上下文真实用量：SDK/DeepSeek usage 解析、滑动校准、圆环百分比与阈值
     tool_result_guard.js        工具结果守卫：超预算结构化压缩（保前丢尾、保留标量、附说明）与单轮累计上限

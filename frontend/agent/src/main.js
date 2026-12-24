@@ -8,9 +8,9 @@ import {
 } from './conversation_store.js';
 import { createConversationRepository } from './conversation_repository.js';
 import {
-  adjustSummaryCovered, buildSummaryPrompt, parseSummaryText,
+  adjustSummaryCovered, buildSummaryPrompt, parseSummaryText, summaryStatusLines,
 } from './conversation_summary.js';
-import { summarizeTurns } from './summary_pipeline.js';
+import { summarizeTurns, summaryRequestTimeoutMs } from './summary_pipeline.js';
 import {
   agentItemsChars, historyFromItems, itemsFromHistory, splitAgentTurns, trimAgentItems,
 } from './agent_history.js';
@@ -332,7 +332,12 @@ function writeSessionNow() {
   conv.skills = Object.keys(activeSkills);
   conv.fetch = fetchScratch.map((e) => ({ ...e }));
   conv.title = titleFromHistory(conv.history);
-  conv.updatedAt = Date.now();
+  // 同一毫秒内连续新建/发言时，保证当前对话严格晚于其他对话（新标签页按 updatedAt 恢复最新一条）。
+  let latestOther = 0;
+  for (const item of conversations) {
+    if (item && item.id !== conv.id && item.updatedAt > latestOther) latestOther = item.updatedAt;
+  }
+  conv.updatedAt = Math.max(Date.now(), latestOther + 1);
   if (storeMode !== 'idb' || !storeRepo) {
     return writeConversations(agentStore(), chatHistorySid, { activeId: activeConvId, conversations }, {
       maxChars: STORAGE_TOTAL_CHARS,
@@ -587,12 +592,13 @@ function currentSummaryBlock() {
 async function requestSummaryModel(previous, digest) {
   if (!digest) return null;
   const prompt = buildSummaryPrompt(previous, digest);
+  const promptChars = prompt.messages.reduce((n, m) => n + String((m && m.content) || '').length, 0);
   const client = new OpenAI({
     apiKey: 'browser',
     baseURL: apiBase(),
     dangerouslyAllowBrowser: true,
     defaultHeaders: { 'X-PAE-Session': chatHistorySid },
-    timeout: 20000,
+    timeout: summaryRequestTimeoutMs(promptChars),
     maxRetries: 0,
   });
   const resp = await client.chat.completions.create({
@@ -604,8 +610,29 @@ async function requestSummaryModel(previous, digest) {
   return parseSummaryText(raw);
 }
 
+function logSummaryIssue(issue) {
+  if (!issue) return;
+  console.warn('agent_summary_attempt_failed kind=' + issue.kind + ' batch=' + issue.batch + ' attempt=' + issue.attempt);
+}
+
 async function summarizeItems(previous, items) {
-  return summarizeTurns(previous, items, requestSummaryModel);
+  return summarizeTurns(previous, items, requestSummaryModel, { onIssue: logSummaryIssue });
+}
+
+/** 摘要结果落到对话状态：记录降级类型、清掉已恢复的异常，并立即刷新圆环提示。 */
+function applySummaryResult(conv, result) {
+  if (!conv || !result || !result.summary) return;
+  if (result.mode === 'extractive') {
+    const last = Array.isArray(result.issues) && result.issues.length ? result.issues[result.issues.length - 1] : null;
+    conv.summaryIssue = { kind: last ? last.kind : 'unknown', at: Date.now(), batches: result.batches || 1 };
+    console.warn('agent_summary_done mode=extractive batches=' + (result.batches || 1)
+      + ' attempts=' + (result.attempts || 0) + ' issues=' + ((result.issues && result.issues.length) || 0)
+      + ' kind=' + conv.summaryIssue.kind);
+  } else {
+    conv.summaryIssue = null;
+    console.info('agent_summary_done mode=llm batches=' + (result.batches || 1) + ' attempts=' + (result.attempts || 0));
+  }
+  refreshContextMeter();
 }
 
 /** 历史达到阈值时把较早的对话压成结构化摘要；失败不影响本轮回答，下次再试。 */
@@ -633,6 +660,7 @@ async function maybeSummarize() {
     target.summary = {
       ...result.summary, covered: chatHistory.length, mode: result.mode, updatedAt: Date.now(),
     };
+    applySummaryResult(target, result);
     persistSession();
   } catch (e) {
     // 摘要失败不影响对话；保留旧摘要，下次达到条件再试
@@ -665,6 +693,7 @@ async function compactHistoryWithSummary() {
     syncCurrentSkillsFromHistory(conv);
     chatHistory = historyFromItems(conv.items);
     conv.history = chatHistory;
+    applySummaryResult(conv, result);
     persistSession();
     await archiveTrimmedItems(conv.id, toSummarizeItems);
     return true;
@@ -724,6 +753,7 @@ async function cleanupStorageToFit() {
         c.summary = {
           ...result.summary, covered: plan.coveredTarget, mode: result.mode, updatedAt: Date.now(),
         };
+        applySummaryResult(c, result);
         storeDirtyIds.add(c.id);
         target = c;
         break;
@@ -2060,6 +2090,7 @@ function ensureChatInputStyle() {
     '#chatMount .pae-ctx-meter.warn .pae-ctx-bar{stroke:#d97706;}',
     '#chatMount .pae-ctx-meter.danger .pae-ctx-bar{stroke:#dc2626;}',
     '#chatMount .pae-ctx-pct{font-size:11px;font-variant-numeric:tabular-nums;min-width:22px;}',
+    '#chatMount .pae-ctx-meter.fallback .pae-ctx-pct{color:#b45309;}',
     '#chatMount .pae-ctx-meter.warn .pae-ctx-pct{color:#b45309;}',
     '#chatMount .pae-ctx-meter.danger .pae-ctx-pct{color:#dc2626;}',
     '#chatMount .pae-ctx-tip{display:none;position:absolute;left:0;bottom:calc(100% + 7px);z-index:30;min-width:240px;max-width:320px;padding:8px 10px;',
@@ -2221,6 +2252,7 @@ function mount() {
     ctxBar.style.strokeDashoffset = String(47.12 * (1 - Math.min(100, view.pct) / 100));
     ctxMeter.classList.toggle('warn', view.level === 'warn');
     ctxMeter.classList.toggle('danger', view.level === 'danger');
+    ctxMeter.classList.toggle('fallback', !!(conv && conv.summary && conv.summary.mode === 'extractive'));
     const model = usage && usage.model ? usage.model : activeModelName();
     const calibration = calibrationForModel(model);
     const calText = calibration
@@ -2242,6 +2274,7 @@ function mount() {
       lines.push('发送前估算 ' + formatTokenCount(usage.estimatedInputTokens) + ' · 校准 ' + calText);
     }
     lines.push('模型 ' + model + ' · 摘要触发线 ' + formatTokenCount(view.triggerTokens) + ' · 硬上限 ' + formatTokenCount(view.hardTokens));
+    if (conv) lines.push(...summaryStatusLines(conv.summary, conv.summaryIssue));
     ctxTip.textContent = lines.join('\n');
     ctxMeter.setAttribute('aria-label', lines[0]);
   }
@@ -2416,12 +2449,6 @@ function mount() {
     if (busy) return;
     persistSession();
     const conv = newConversation();
-    // 同一毫秒内连开新对话时，保证新对话严格排在旧对话之后（新标签页默认恢复最新一条）。
-    const latest = conversations.reduce((max, item) => Math.max(max, item && item.updatedAt ? item.updatedAt : 0), 0);
-    if (conv.updatedAt <= latest) {
-      conv.createdAt = latest + 1;
-      conv.updatedAt = latest + 1;
-    }
     conversations.push(conv);
     openConversation(conv);
     showHistory(false);

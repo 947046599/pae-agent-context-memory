@@ -1,7 +1,7 @@
 import { splitAgentTurns } from './agent_history.js';
 import { normalizeSummary } from './conversation_summary.js';
 
-export const SUMMARY_BATCH_CHARS = 24000;
+export const SUMMARY_BATCH_CHARS = 16000;
 
 const USER_MAX = 320;
 const ANSWER_MAX = 520;
@@ -237,7 +237,7 @@ export function digestTurns(items) {
   return out;
 }
 
-/** 按整轮切批，单批默认不超过 2.4 万字符；不截掉较早批次。 */
+/** 按整轮切批，单批默认不超过 1.6 万字符；不截掉较早批次。 */
 export function batchDigests(digests, maxChars) {
   const list = Array.isArray(digests) ? digests.map((d) => text(d)).filter((d) => d.trim()) : [];
   if (!list.length) return [];

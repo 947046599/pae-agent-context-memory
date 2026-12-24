@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {
   normalizeSummary, parseSummaryText, buildSummaryPrompt, adjustSummaryCovered,
+  summaryStatusLines, summaryIssueLabel,
 } from '../../frontend/agent/src/conversation_summary.js';
 
 // 归一化：字段缺失 / 类型不对时兜底，超长截断，条数封顶
@@ -88,5 +89,20 @@ assert.equal(adjustSummaryCovered(sum, 3).covered, 7, '丢掉 3 条则 covered �
 assert.equal(adjustSummaryCovered(sum, 0).covered, 10);
 assert.equal(adjustSummaryCovered(sum, 99).covered, 0, '不会变成负数');
 assert.equal(adjustSummaryCovered(null, 3), null);
+
+// 摘要状态文案：圆环提示显示模型/本地保底、覆盖条数与上次异常
+assert.equal(summaryIssueLabel('timeout'), '请求超时');
+assert.equal(summaryIssueLabel('rate_limit'), '请求限流');
+assert.equal(summaryIssueLabel('some-new-kind'), '未知错误');
+assert.deepEqual(summaryStatusLines(null, null), ['摘要：未生成（到触发线自动压缩）']);
+{
+  const okLines = summaryStatusLines({ mode: 'llm', covered: 16, updatedAt: 1700000000000 }, null);
+  assert.equal(okLines.length, 1);
+  assert.ok(okLines[0].includes('模型摘要') && okLines[0].includes('覆盖 16 条'), '模型摘要与覆盖条数');
+  const fbLines = summaryStatusLines({ mode: 'extractive', covered: 0, updatedAt: 1700000000000 }, { kind: 'timeout' });
+  assert.equal(fbLines.length, 2);
+  assert.ok(fbLines[0].includes('本地保底') && fbLines[0].includes('覆盖 0 条'));
+  assert.ok(fbLines[1].includes('请求超时') && fbLines[1].includes('已回退本地保底'));
+}
 
 console.log('test/agent/conversation_summary.js 通过');

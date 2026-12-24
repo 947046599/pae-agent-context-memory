@@ -50,6 +50,7 @@ assert.equal(c0.usage, null, '新对话没有上下文用量记录');
 assert.deepEqual(c0.skills, []);
 assert.deepEqual(c0.fetch, []);
 assert.equal(c0.summary, null, '新对话没有摘要');
+assert.equal(c0.summaryIssue, null, '新对话没有摘要异常记录');
 assert.equal(c0.createdAt, 1000);
 assert.equal(c0.updatedAt, 1000);
 assert.notEqual(newConversation().id, newConversation().id, 'id 不重复');
@@ -301,6 +302,22 @@ assert.equal(saveConversations(null, sidA, { activeId: 'c1', conversations: [con
   assert.deepEqual(conv.skills, ['web-fetch']);
   assert.equal(legacy.getItem(sessionKey(sidA)), null, '取出后旧 key 已清理');
   assert.equal(takeLegacySessionConversation(legacy, sidA), null, '没有旧数据返回 null');
+}
+
+// 摘要异常状态随对话存取：合法对象保留，非法值归一为 null
+{
+  const s = fakeStorage();
+  const conv = {
+    ...newConversation(1000), id: 'c-issue', updatedAt: 2000,
+    summaryIssue: { kind: 'timeout', at: 1700000000000, batches: 2 },
+  };
+  saveConversations(s, sidA, { activeId: 'c-issue', conversations: [conv] });
+  assert.deepEqual(loadConversations(s, sidA).conversations[0].summaryIssue, {
+    kind: 'timeout', at: 1700000000000, batches: 2,
+  }, 'summaryIssue 存取往返');
+  const bad = { ...newConversation(1000), id: 'c-bad', summaryIssue: 'oops' };
+  saveConversations(s, sidA, { activeId: 'c-bad', conversations: [bad] });
+  assert.equal(loadConversations(s, sidA).conversations[0].summaryIssue, null, '坏 summaryIssue 归一为 null');
 }
 
 console.log('test/agent/conversation_store.js 通过');

@@ -99,3 +99,42 @@ export function adjustSummaryCovered(summary, dropped) {
   const cut = Math.max(0, Math.floor(+dropped || 0));
   return { ...summary, covered: Math.max(0, (+summary.covered || 0) - cut) };
 }
+
+const SUMMARY_ISSUE_LABELS = {
+  timeout: '请求超时',
+  rate_limit: '请求限流',
+  server: '网关错误',
+  auth: '鉴权失败',
+  invalid: '请求无效',
+  parse: '返回格式异常',
+  network: '网络连接失败',
+  unavailable: '摘要服务不可用',
+  unknown: '未知错误',
+};
+
+export function summaryIssueLabel(kind) {
+  const key = String(kind == null ? '' : kind).trim();
+  return SUMMARY_ISSUE_LABELS[key] || SUMMARY_ISSUE_LABELS.unknown;
+}
+
+/** 圆环提示里的摘要状态：模型/本地保底、覆盖条数，异常时追加上次失败原因。 */
+export function summaryStatusLines(summary, issue) {
+  const lines = [];
+  if (summary && typeof summary === 'object') {
+    const mode = summary.mode === 'extractive' ? '本地保底' : '模型摘要';
+    const covered = Math.max(0, Math.floor(Number(summary.covered) || 0));
+    const updated = Number(summary.updatedAt);
+    let time = '';
+    if (Number.isFinite(updated) && updated > 0) {
+      const d = new Date(updated);
+      time = ' · ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    }
+    lines.push('摘要：' + mode + ' · 覆盖 ' + covered + ' 条' + time);
+  } else {
+    lines.push('摘要：未生成（到触发线自动压缩）');
+  }
+  if (issue && typeof issue === 'object' && issue.kind) {
+    lines.push('上次摘要异常：' + summaryIssueLabel(issue.kind) + '（已回退本地保底）');
+  }
+  return lines;
+}

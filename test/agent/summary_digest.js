@@ -4,7 +4,7 @@ import {
   SUMMARY_BATCH_CHARS, digestTurns, batchDigests, extractiveSummary,
 } from '../../frontend/agent/src/summary_digest.js';
 
-assert.equal(SUMMARY_BATCH_CHARS, 24000, '摘要单批约 2.4 万字符');
+assert.equal(SUMMARY_BATCH_CHARS, 16000, '摘要单批约 1.6 万字符');
 
 function toolCall(callId, name, args) {
   return { type: 'function_call', callId, name, arguments: JSON.stringify(args) };

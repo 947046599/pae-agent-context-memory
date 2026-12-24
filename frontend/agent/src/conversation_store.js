@@ -39,7 +39,7 @@ export function newConversation(now) {
   const t = now == null ? Date.now() : now;
   return {
     id: makeConversationId(), title: '新对话', createdAt: t, updatedAt: t,
-    items: [], history: [], skills: [], fetch: [], summary: null, usage: null,
+    items: [], history: [], skills: [], fetch: [], summary: null, summaryIssue: null, usage: null,
   };
 }
 
@@ -91,6 +91,17 @@ function repairUsage(raw) {
   };
 }
 
+function repairSummaryIssue(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const kind = text(raw.kind).trim().slice(0, 24);
+  if (!kind) return null;
+  return {
+    kind,
+    at: Number.isFinite(+raw.at) ? +raw.at : 0,
+    batches: Number.isFinite(+raw.batches) ? Math.max(0, Math.floor(+raw.batches)) : 0,
+  };
+}
+
 function repairList(list, now) {
   const seen = new Set();
   const out = [];
@@ -105,7 +116,8 @@ function repairList(list, now) {
     const title = text(raw.title).replace(/\s+/g, ' ').trim().slice(0, 60) || '新对话';
     out.push({
       id, title, createdAt: created, updatedAt: updated, ...state,
-      summary: normalizeSummary(raw.summary), usage: repairUsage(raw.usage),
+      summary: normalizeSummary(raw.summary), summaryIssue: repairSummaryIssue(raw.summaryIssue),
+      usage: repairUsage(raw.usage),
     });
   }
   out.sort((a, b) => b.updatedAt - a.updatedAt);
@@ -120,7 +132,8 @@ export function conversationsFromRows(rows, now) {
 function storedRow(c) {
   return {
     id: c.id, title: c.title, createdAt: c.createdAt, updatedAt: c.updatedAt,
-    items: c.items, skills: c.skills, fetch: previewFetchForStorage(c.fetch), summary: c.summary, usage: c.usage,
+    items: c.items, skills: c.skills, fetch: previewFetchForStorage(c.fetch), summary: c.summary,
+    summaryIssue: repairSummaryIssue(c.summaryIssue), usage: c.usage,
   };
 }
 
