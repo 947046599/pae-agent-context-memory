@@ -14,6 +14,7 @@ import {
   agentItemsChars, historyFromItems, itemsFromHistory, splitAgentTurns, trimAgentItems,
 } from './agent_history.js';
 import { createAgentSession } from './agent_session.js';
+import { activeSkillIdsFromItems } from './skill_state.js';
 import {
   STORAGE_TOTAL_CHARS, coveredLeadingTurns, dropOneCoveredTurn, storageSummaryPlan,
 } from './storage_guard.js';
@@ -254,9 +255,36 @@ function currentConversation() {
   return conversations.find((c) => c.id === activeConvId) || null;
 }
 
+function applyActiveSkillIds(ids) {
+  const list = Array.isArray(ids) ? ids : [];
+  const keep = new Set(list);
+  for (const id of Object.keys(activeSkills)) {
+    if (!keep.has(id)) delete activeSkills[id];
+  }
+  for (const id of list) {
+    if (!activeSkills[id] && skillCache[id]) activeSkills[id] = { ...skillCache[id] };
+  }
+}
+
+function syncCurrentSkillsFromHistory(conv) {
+  if (!conv) return [];
+  const ids = activeSkillIdsFromItems(conv.items || []);
+  applyActiveSkillIds(ids);
+  conv.skills = ids;
+  return ids;
+}
+
+function syncStoredSkillsFromHistory(conv) {
+  if (!conv) return [];
+  const ids = activeSkillIdsFromItems(conv.items || []);
+  conv.skills = ids;
+  return ids;
+}
+
 function loadConversationState(conv) {
   if (!conv) return;
   if (!Array.isArray(conv.items)) conv.items = itemsFromHistory(conv.history || []);
+  syncCurrentSkillsFromHistory(conv);
   chatHistory = historyFromItems(conv.items);
   conv.history = chatHistory;
   fetchScratch = (conv.fetch || []).map((e) => ({ ...e }));
@@ -342,6 +370,7 @@ function finishChatTurn() {
   if (!conv) return;
   const before = historyFromItems(conv.items || []).length;
   conv.items = trimAgentItems(conv.items || [], contextCaps().history);
+  syncCurrentSkillsFromHistory(conv);
   chatHistory = historyFromItems(conv.items);
   conv.history = chatHistory;
   adjustSummaryOnTrim(Math.max(0, before - chatHistory.length));
@@ -450,6 +479,7 @@ async function compactHistoryWithSummary() {
     if (!result || !result.summary) return false;
     conv.summary = { ...result.summary, covered: 0, mode: result.mode, updatedAt: Date.now() };
     conv.items = groups.slice(drop).flat();
+    syncCurrentSkillsFromHistory(conv);
     chatHistory = historyFromItems(conv.items);
     conv.history = chatHistory;
     persistSession();
@@ -517,6 +547,7 @@ async function cleanupStorageToFit() {
     if (!target) break;
     if (target.id === activeConvId) { skipped.add(target.id); continue; }
     if (!dropOneCoveredTurn(target)) { skipped.add(target.id); continue; }
+    syncStoredSkillsFromHistory(target);
     res = writeSessionNow();
     storageState.lastResult = res;
     if (res.ok) {
@@ -597,6 +628,7 @@ async function ensureTurnFitsBudget(questionText, onCompacting) {
       if (groups.length <= 1) break;
       const before = historyFromItems(conv.items).length;
       conv.items = groups.slice(1).flat();
+      syncCurrentSkillsFromHistory(conv);
       chatHistory = historyFromItems(conv.items);
       conv.history = chatHistory;
       dropped += Math.max(0, before - chatHistory.length);
@@ -1036,6 +1068,7 @@ async function restoreSkill(skillId) {
     activeSkills[id] = { ...cached, ...(found || {}), id };
     return;
   }
+  if (found) activeSkills[id] = { ...(activeSkills[id] || {}), ...found, id };
   const body = await fetchSkillBody(id);
   if (!found && !body) return;
   const skill = { ...(activeSkills[id] || {}), ...(found || {}) };
@@ -2177,6 +2210,8 @@ function mount() {
     };
     let conv = null;
     let itemsBefore = 0;
+    let skillsBefore = [];
+    let skillSnapshotTaken = false;
     let committed = false;
     let cleanupAttempted = false;
     try {
@@ -2199,6 +2234,8 @@ function mount() {
       conv = currentConversation();
       if (!conv) throw new Error('当前对话未就绪，请刷新页面后再试。');
       itemsBefore = conv.items.length;
+      skillsBefore = Object.keys(activeSkills);
+      skillSnapshotTaken = true;
       const estimatedBeforeRun = estimateTurnStaticTokens(text);
       const agent = makeAgent();
       const session = createAgentSession(conv, persistSession);
@@ -2259,8 +2296,12 @@ function mount() {
         await ensureStorageFits();
       }
     } catch (err) {
-      if (!committed && conv && Array.isArray(conv.items) && conv.items.length > itemsBefore) {
-        conv.items = conv.items.slice(0, itemsBefore);
+      if (!committed && conv && skillSnapshotTaken) {
+        if (Array.isArray(conv.items) && conv.items.length > itemsBefore) {
+          conv.items = conv.items.slice(0, itemsBefore);
+        }
+        applyActiveSkillIds(skillsBefore);
+        conv.skills = skillsBefore.slice();
         persistSession();
       }
       cancelPaint();
