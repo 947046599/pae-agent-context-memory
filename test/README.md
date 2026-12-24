@@ -20,10 +20,11 @@ test/
     conversation_summary.js     对话摘要纯函数：topic/conclusions/keyData/context/openQuestions/mode 归一、提示构建、裁剪平移
     summary_digest.js           摘要提要与保底：按轮提取问答/工具精确数字/技能摘录、按轮分批、本地 extractive 摘要
     summary_pipeline.js         摘要流水线：模型首次+重试一次，失败整批转本地保底；多批滚动合并不丢前文
-    context_budget.js           1M 上下文模型的预算参数：窗口推导、四块字符上限、token 粗估
+    context_budget.js           上下文预算：按窗口推导硬上限/摘要线/四块字符额度，支持 agent.config.js 与运行时覆盖
     context_usage.js            上下文真实用量：SDK/DeepSeek usage 解析、滑动校准、圆环百分比与阈值
     tool_result_guard.js        工具结果守卫：超预算结构化压缩（保前丢尾、保留标量、附说明）与单轮累计上限
     tool_result_view.js         工具结果瘦身：查询结果进上下文前按工具裁剪长列表并保留精确数字
+    live_long_conversation.js   真实模型长对话压测（可选）：无头浏览器 + 40 卡 Mock 查询源 + 真实模型 6 轮，记录每轮 usage/工具/摘要并断言关键数字
     snapshot_view.js            快照状态卡：只保留数据组/模型/层/chunk/卡数/defaultCard/版本（≤1200 字），不含耗时明细
     system_prompt.js            系统提示回归：通用约束保留、细节路由留在 Skill、字数 ≤1600
     context_guard.js            发送前总账闸门：工具 schema 估算、150K 触发摘要、784K 硬线、摘要切分规划
@@ -102,6 +103,11 @@ bash test/run.sh
 ```bash
 # 浏览器冒烟（需本机 Chrome / Chromium；可用 CHROME= 指定）
 node test/workload-analysis/accept-smoke.js
+
+# 真实模型长对话压测（需 3000/8000 已启动并配置模型；会真实调用模型、计费与耗时）
+node test/agent/live_long_conversation.js
+# 只校验 window.PAE_AGENT_CONFIG 运行时窗口显示（不调用模型）
+LIVE_PROBE_ONLY=1 LIVE_WINDOW=256000 node test/agent/live_long_conversation.js
 
 # 显存 golden（需要 kv-cache-analyse 源仓库）
 node test/kv-calculator/golden.mjs --src /path/to/kv-cache-analyse
