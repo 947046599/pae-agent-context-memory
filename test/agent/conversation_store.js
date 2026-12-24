@@ -45,6 +45,7 @@ assert.ok(c0.id && c0.id.length >= 8, '新对话有 id');
 assert.equal(c0.title, '新对话');
 assert.deepEqual(c0.items, [], '新对话有空的 SDK 会话条目');
 assert.deepEqual(c0.history, []);
+assert.equal(c0.usage, null, '新对话没有上下文用量记录');
 assert.deepEqual(c0.skills, []);
 assert.deepEqual(c0.fetch, []);
 assert.equal(c0.summary, null, '新对话没有摘要');
@@ -81,7 +82,13 @@ assert.equal(loadConversations(store, sidB), null, '另一个会话看不到 A �
     { role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'aclnn_Matmul' }] },
   ];
   const longFetch = { id: 1, url: 'https://x', final_url: 'https://x', text: '甲'.repeat(3000) };
-  const conv = { ...newConversation(1000), id: 'c-items', title: '热算子', items, fetch: [longFetch], updatedAt: 2000 };
+  const usage = {
+    model: 'deepseek-flash', source: 'actual', at: 1700000000000,
+    lastInputTokens: 12345, lastOutputTokens: 456, cachedTokens: 789,
+    firstInputTokens: 12000, runInputTokens: 24000, runOutputTokens: 900,
+    requests: 2, estimatedInputTokens: 13000, calibrationRatio: 0.18,
+  };
+  const conv = { ...newConversation(1000), id: 'c-items', title: '热算子', items, fetch: [longFetch], usage, updatedAt: 2000 };
   assert.equal(saveConversations(s, sidA, { activeId: 'c-items', conversations: [conv] }), true);
   const raw = s.getItem(conversationsKey(sidA));
   assert.ok(raw.includes('function_call_result'), '工具调用与结果写入存储');
@@ -97,6 +104,7 @@ assert.equal(loadConversations(store, sidB), null, '另一个会话看不到 A �
   assert.equal(loaded.fetch[0].text.length, FETCH_PERSIST_PREVIEW_CHARS);
   assert.equal(loaded.fetch[0].totalChars, 3000);
   assert.equal(loaded.fetch[0].truncated, true);
+  assert.deepEqual(loaded.usage, usage, '上下文真实用量随对话存取');
   assert.deepEqual(loaded.history, [
     { role: 'user', content: '热算子？' },
     { role: 'assistant', content: 'aclnn_Matmul' },
@@ -171,7 +179,7 @@ assert.equal(loadConversations(store, sidA), null, '版本不符返回 null');
 store.setItem(conversationsKey(sidA), JSON.stringify({
   v: CONVERSATION_VERSION, activeId: 'ok',
   conversations: [
-    { id: 'ok', title: '', history: [{ role: 'user', content: 123 }, { role: 'system', content: 'skip' }, { role: 'assistant', content: '' }], skills: 'x', fetch: [{ id: 'a' }] },
+    { id: 'ok', title: '', history: [{ role: 'user', content: 123 }, { role: 'system', content: 'skip' }, { role: 'assistant', content: '' }], skills: 'x', fetch: [{ id: 'a' }], usage: '坏数据' },
     { id: 'ok', title: '重复 id', history: [], summary: { topic: 'x' } },
     { title: '没有 id', history: [] },
     null,
@@ -186,6 +194,7 @@ assert.deepEqual(ok.history, [{ role: 'user', content: '123' }], '历史清洗�
 assert.equal(ok.items.length, 1, '只有 history 时同样生成条目');
 assert.deepEqual(ok.skills, [], 'skills 非数组回退为空');
 assert.deepEqual(ok.fetch, [], 'fetch 无正文条目被剔除');
+assert.equal(ok.usage, null, '坏 usage 回退 null');
 assert.equal(ok.summary, null, '没有 summary 时回退 null');
 assert.equal(repaired.conversations.find((c) => c.id === 'k2').summary, null, '坏 summary 回退 null');
 

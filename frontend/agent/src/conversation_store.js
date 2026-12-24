@@ -37,7 +37,10 @@ export function titleFromHistory(history) {
 
 export function newConversation(now) {
   const t = now == null ? Date.now() : now;
-  return { id: makeConversationId(), title: '新对话', createdAt: t, updatedAt: t, items: [], history: [], skills: [], fetch: [], summary: null };
+  return {
+    id: makeConversationId(), title: '新对话', createdAt: t, updatedAt: t,
+    items: [], history: [], skills: [], fetch: [], summary: null, usage: null,
+  };
 }
 
 export function relativeTime(ts, now) {
@@ -63,6 +66,31 @@ function repairState(raw) {
   return { items, history: historyFromItems(items), skills: legacy.skills, fetch: legacy.fetch };
 }
 
+function repairUsage(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const num = (value) => (Number.isFinite(+value) && +value > 0 ? Math.round(+value) : 0);
+  const model = text(raw.model).trim().slice(0, 80);
+  const lastInputTokens = num(raw.lastInputTokens);
+  if (!model && !lastInputTokens) return null;
+  const ratio = Number.isFinite(+raw.calibrationRatio) && +raw.calibrationRatio > 0
+    ? Math.min(4, Math.max(0.1, +raw.calibrationRatio))
+    : 1;
+  return {
+    model,
+    source: raw.source === 'actual' ? 'actual' : 'estimated',
+    at: Number.isFinite(+raw.at) ? +raw.at : 0,
+    lastInputTokens,
+    lastOutputTokens: num(raw.lastOutputTokens),
+    cachedTokens: num(raw.cachedTokens),
+    firstInputTokens: num(raw.firstInputTokens),
+    runInputTokens: num(raw.runInputTokens),
+    runOutputTokens: num(raw.runOutputTokens),
+    requests: num(raw.requests),
+    estimatedInputTokens: num(raw.estimatedInputTokens),
+    calibrationRatio: Math.round(ratio * 1000) / 1000,
+  };
+}
+
 function repairList(list, now) {
   const seen = new Set();
   const out = [];
@@ -75,7 +103,10 @@ function repairList(list, now) {
     const created = Number.isFinite(+raw.createdAt) ? +raw.createdAt : now;
     const updated = Number.isFinite(+raw.updatedAt) ? +raw.updatedAt : created;
     const title = text(raw.title).replace(/\s+/g, ' ').trim().slice(0, 60) || '新对话';
-    out.push({ id, title, createdAt: created, updatedAt: updated, ...state, summary: normalizeSummary(raw.summary) });
+    out.push({
+      id, title, createdAt: created, updatedAt: updated, ...state,
+      summary: normalizeSummary(raw.summary), usage: repairUsage(raw.usage),
+    });
   }
   out.sort((a, b) => b.updatedAt - a.updatedAt);
   return out.slice(0, MAX_CONVERSATIONS);
@@ -121,7 +152,7 @@ export function writeConversations(storage, sid, state, options) {
   const activeId = conversations.some((c) => c.id === wanted) ? wanted : conversations[0].id;
   const stored = conversations.map((c) => ({
     id: c.id, title: c.title, createdAt: c.createdAt, updatedAt: c.updatedAt,
-    items: c.items, skills: c.skills, fetch: previewFetchForStorage(c.fetch), summary: c.summary,
+    items: c.items, skills: c.skills, fetch: previewFetchForStorage(c.fetch), summary: c.summary, usage: c.usage,
   }));
   let serialized;
   try {

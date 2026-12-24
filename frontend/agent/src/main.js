@@ -16,7 +16,12 @@ import { createAgentSession } from './agent_session.js';
 import {
   STORAGE_TOTAL_CHARS, coveredLeadingTurns, dropOneCoveredTurn, storageSummaryPlan,
 } from './storage_guard.js';
-import { contextCaps, SUMMARY_TRIGGER_RATIO } from './context_budget.js';
+import {
+  applyCalibration, contextMeterView, extractRunUsage, updateCalibration,
+} from './context_usage.js';
+import {
+  contextCaps, SUMMARY_TRIGGER_RATIO, MODEL_CONTEXT_TOKENS, SUMMARY_TRIGGER_TOKENS, HARD_INPUT_TOKENS,
+} from './context_budget.js';
 import { createTurnGuard } from './tool_result_guard.js';
 import { snapshotPromptJson } from './snapshot_view.js';
 import {
@@ -136,6 +141,94 @@ const toolTurnGuard = createTurnGuard();
 const storageState = { dirty: false, cleaning: false, cleaningPromise: null, lastResult: null };
 let storageNotice = '';
 let storageUiHook = null;
+const CONTEXT_CALIBRATION_KEY = 'paeAgent:ctxCalibration:v1';
+let configuredModel = '';
+let contextUiHook = null;
+
+function activeModelName() {
+  return String(configuredModel || 'default').trim() || 'default';
+}
+
+function loadCalibrationMap() {
+  try {
+    const raw = localStorage.getItem(CONTEXT_CALIBRATION_KEY);
+    if (!raw) return {};
+    const data = JSON.parse(raw);
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function calibrationForModel(model) {
+  const item = loadCalibrationMap()[String(model || 'default')];
+  if (!item || typeof item !== 'object') return null;
+  const ratio = Number(item.ratio);
+  const samples = Number(item.samples);
+  if (!Number.isFinite(ratio) || ratio <= 0 || !Number.isFinite(samples) || samples <= 0) return null;
+  return { ratio, samples: Math.floor(samples), updatedAt: Number.isFinite(+item.updatedAt) ? +item.updatedAt : 0 };
+}
+
+function saveCalibrationForModel(model, calibration) {
+  if (!calibration) return;
+  try {
+    const map = loadCalibrationMap();
+    map[String(model || 'default')] = {
+      ratio: calibration.ratio,
+      samples: calibration.samples,
+      updatedAt: calibration.updatedAt,
+    };
+    localStorage.setItem(CONTEXT_CALIBRATION_KEY, JSON.stringify(map));
+  } catch (e) { /* 本地存储不可用时只在本次对话使用内存校准 */ }
+}
+
+function refreshContextMeter() {
+  if (contextUiHook) contextUiHook();
+}
+
+function recordRunUsage(conv, runUsage, estimatedInput) {
+  if (!conv) return;
+  const model = activeModelName();
+  const previous = calibrationForModel(model);
+  let calibration = previous;
+  if (runUsage && runUsage.firstInputTokens > 0 && estimatedInput > 0) {
+    calibration = updateCalibration(previous, runUsage.firstInputTokens, estimatedInput, Date.now());
+    if (calibration) saveCalibrationForModel(model, calibration);
+  }
+  const ratio = calibration && Number.isFinite(+calibration.ratio) ? +calibration.ratio : 1;
+  if (runUsage) {
+    conv.usage = {
+      model,
+      source: 'actual',
+      at: Date.now(),
+      lastInputTokens: runUsage.lastInputTokens || applyCalibration(estimatedInput, calibration),
+      lastOutputTokens: runUsage.lastOutputTokens || 0,
+      cachedTokens: runUsage.lastCachedTokens || 0,
+      firstInputTokens: runUsage.firstInputTokens || 0,
+      runInputTokens: runUsage.inputTokens || 0,
+      runOutputTokens: runUsage.outputTokens || 0,
+      requests: runUsage.requests || 0,
+      estimatedInputTokens: estimatedInput || 0,
+      calibrationRatio: Math.round(ratio * 1000) / 1000,
+    };
+  } else {
+    conv.usage = {
+      model,
+      source: 'estimated',
+      at: Date.now(),
+      lastInputTokens: applyCalibration(estimatedInput, calibration),
+      lastOutputTokens: 0,
+      cachedTokens: 0,
+      firstInputTokens: 0,
+      runInputTokens: 0,
+      runOutputTokens: 0,
+      requests: 0,
+      estimatedInputTokens: estimatedInput || 0,
+      calibrationRatio: Math.round(ratio * 1000) / 1000,
+    };
+  }
+  refreshContextMeter();
+}
 
 function guardToolText(text) {
   return toolTurnGuard.take(text).text;
@@ -449,20 +542,22 @@ function ensureStorageFits() {
 
 /** 发送前总账闸门：超 150K 先摘要压缩；压不动退回优先级裁剪；超硬线才拦截。 */
 async function ensureTurnFitsBudget(questionText, onCompacting) {
+  const calibration = calibrationForModel(activeModelName());
+  const tokenEstimate = () => applyCalibration(estimateTurnStaticTokens(questionText), calibration);
   for (let round = 0; round < SUMMARY_MAX_ROUNDS; round++) {
-    const tokens = estimateTurnStaticTokens(questionText);
+    const tokens = tokenEstimate();
     if (decideBudgetAction(tokens) !== 'summarize') break;
     if (onCompacting) onCompacting();
     const compacted = await compactHistoryWithSummary();
     if (!compacted) break;
   }
-  let tokens = estimateTurnStaticTokens(questionText);
+  let tokens = tokenEstimate();
   let dropped = 0;
   if (decideBudgetAction(tokens) === 'summarize') {
     if (fetchScratch.length) {
       fetchScratch = [];
       fetchScratchSeq = 0;
-      tokens = estimateTurnStaticTokens(questionText);
+      tokens = tokenEstimate();
     }
     const conv = currentConversation();
     while (decideBudgetAction(tokens) === 'summarize' && conv) {
@@ -473,7 +568,7 @@ async function ensureTurnFitsBudget(questionText, onCompacting) {
       chatHistory = historyFromItems(conv.items);
       conv.history = chatHistory;
       dropped += Math.max(0, before - chatHistory.length);
-      tokens = estimateTurnStaticTokens(questionText);
+      tokens = tokenEstimate();
     }
     if (dropped) adjustSummaryOnTrim(dropped);
   }
@@ -1629,6 +1724,7 @@ function makeAgent() {
     instructions: systemWithSnap(buildSnapshotCached()),
     model: new OpenAIChatCompletionsModel(client, 'profiling'),
     tools: makeTools(),
+    modelSettings: { preserveRawUsage: true },
   });
 }
 
@@ -1680,6 +1776,26 @@ function ensureChatInputStyle() {
     '#chatMount .pae-chat-storage{display:none;margin:0 12px 8px;padding:7px 10px;border:1px solid rgba(217,119,6,.38);border-radius:8px;',
     '  background:rgba(217,119,6,.08);color:var(--fg2);font-size:12px;line-height:1.45;flex:none;}',
     '#chatMount .pae-chat-storage.on{display:block;}',
+    '#chatMount .pae-chat-form{display:flex;flex-direction:column;align-items:stretch;gap:6px;padding:8px 12px 10px;}',
+    '#chatMount .pae-chat-input-row{display:flex;gap:8px;align-items:flex-end;min-width:0;}',
+    '#chatMount .pae-ctx-row{display:flex;align-items:center;min-height:20px;}',
+    '#chatMount .pae-ctx-meter{position:relative;display:inline-flex;align-items:center;gap:5px;padding:2px 6px 2px 2px;border-radius:6px;',
+    '  color:var(--fg2);font-size:11px;line-height:1;cursor:default;outline:none;user-select:none;}',
+    '#chatMount .pae-ctx-meter:hover,#chatMount .pae-ctx-meter:focus,#chatMount .pae-ctx-meter.open{background:var(--bg2);}',
+    '#chatMount .pae-ctx-ring{width:16px;height:16px;display:inline-flex;flex:none;}',
+    '#chatMount .pae-ctx-ring svg{width:16px;height:16px;display:block;transform:rotate(-90deg);}',
+    '#chatMount .pae-ctx-track{fill:none;stroke:var(--bd);stroke-width:2.2;}',
+    '#chatMount .pae-ctx-bar{fill:none;stroke:var(--acc);stroke-width:2.2;stroke-linecap:round;stroke-dasharray:47.12;stroke-dashoffset:47.12;',
+    '  transition:stroke-dashoffset .25s ease,stroke .2s ease;}',
+    '#chatMount .pae-ctx-meter.warn .pae-ctx-bar{stroke:#d97706;}',
+    '#chatMount .pae-ctx-meter.danger .pae-ctx-bar{stroke:#dc2626;}',
+    '#chatMount .pae-ctx-pct{font-size:11px;font-variant-numeric:tabular-nums;min-width:22px;}',
+    '#chatMount .pae-ctx-meter.warn .pae-ctx-pct{color:#b45309;}',
+    '#chatMount .pae-ctx-meter.danger .pae-ctx-pct{color:#dc2626;}',
+    '#chatMount .pae-ctx-tip{display:none;position:absolute;left:0;bottom:calc(100% + 7px);z-index:30;min-width:240px;max-width:320px;padding:8px 10px;',
+    '  border:1px solid var(--bd);border-radius:8px;background:var(--bg0);color:var(--fg);box-shadow:0 8px 24px rgba(15,23,42,.18);',
+    '  font-size:11.5px;line-height:1.55;white-space:pre-line;pointer-events:none;}',
+    '#chatMount .pae-ctx-meter:hover .pae-ctx-tip,#chatMount .pae-ctx-meter:focus .pae-ctx-tip,#chatMount .pae-ctx-meter.open .pae-ctx-tip{display:block;}',
     '#chatMount .pae-hist-bar{padding:10px 12px 0;flex:none;}',
     '#chatMount .pae-hist-back{background:transparent;border:0;color:var(--fg2);font-size:13px;cursor:pointer;padding:4px 6px;border-radius:8px;}',
     '#chatMount .pae-hist-back:hover{background:var(--bg2);color:var(--fg);}',
@@ -1760,8 +1876,25 @@ function mount() {
   const send = el('button', 'primary', '发送');
   send.type = 'button';
   send.disabled = true;
-  form.appendChild(box);
-  form.appendChild(send);
+  const ctxMeter = el('div', 'pae-ctx-meter');
+  ctxMeter.tabIndex = 0;
+  ctxMeter.setAttribute('role', 'button');
+  ctxMeter.setAttribute('aria-label', '上下文用量');
+  ctxMeter.innerHTML = '<span class="pae-ctx-ring"><svg viewBox="0 0 20 20" aria-hidden="true">'
+    + '<circle class="pae-ctx-track" cx="10" cy="10" r="7.5"></circle>'
+    + '<circle class="pae-ctx-bar" cx="10" cy="10" r="7.5"></circle></svg></span>'
+    + '<span class="pae-ctx-pct">0%</span>'
+    + '<span class="pae-ctx-tip">上下文: 0.0%</span>';
+  const ctxBar = ctxMeter.querySelector('.pae-ctx-bar');
+  const ctxPct = ctxMeter.querySelector('.pae-ctx-pct');
+  const ctxTip = ctxMeter.querySelector('.pae-ctx-tip');
+  const ctxRow = el('div', 'pae-ctx-row');
+  ctxRow.appendChild(ctxMeter);
+  const inputRow = el('div', 'pae-chat-input-row');
+  inputRow.appendChild(box);
+  inputRow.appendChild(send);
+  form.appendChild(ctxRow);
+  form.appendChild(inputRow);
   wrap.appendChild(hint);
   wrap.appendChild(storageNote);
   wrap.appendChild(log);
@@ -1791,6 +1924,56 @@ function mount() {
     storageNote.textContent = storageNotice;
     storageNote.classList.toggle('on', !!storageNotice);
   }
+
+  function formatTokenCount(value) {
+    return Math.max(0, Math.round(Number(value) || 0)).toLocaleString('en-US');
+  }
+
+  function renderContextMeter() {
+    const conv = currentConversation();
+    const usage = conv && conv.usage ? conv.usage : null;
+    const view = contextMeterView(usage, {
+      windowTokens: MODEL_CONTEXT_TOKENS,
+      triggerTokens: SUMMARY_TRIGGER_TOKENS,
+      hardTokens: HARD_INPUT_TOKENS,
+    });
+    ctxPct.textContent = view.displayPercent;
+    ctxBar.style.strokeDashoffset = String(47.12 * (1 - Math.min(100, view.pct) / 100));
+    ctxMeter.classList.toggle('warn', view.level === 'warn');
+    ctxMeter.classList.toggle('danger', view.level === 'danger');
+    const model = usage && usage.model ? usage.model : activeModelName();
+    const calibration = calibrationForModel(model);
+    const calText = calibration
+      ? '×' + calibration.ratio.toFixed(2) + '（最近 ' + calibration.samples + ' 次）'
+      : '尚未校准';
+    const windowText = formatTokenCount(view.windowTokens);
+    const lines = [];
+    if (!usage || !view.tokens) {
+      lines.push('上下文: 0.0%（0 / ' + windowText + ' tokens）');
+      lines.push('发送一条消息后显示真实用量');
+    } else if (usage.source === 'actual') {
+      lines.push('上下文: ' + view.oneDecimal + '%（' + formatTokenCount(view.tokens) + ' / ' + windowText + ' tokens）');
+      lines.push('最近请求：输入 ' + formatTokenCount(usage.lastInputTokens) + ' · 输出 ' + formatTokenCount(usage.lastOutputTokens) + ' · 缓存命中 ' + formatTokenCount(usage.cachedTokens));
+      lines.push('本轮 ' + formatTokenCount(usage.requests) + ' 次模型请求：累计输入 ' + formatTokenCount(usage.runInputTokens) + ' · 输出 ' + formatTokenCount(usage.runOutputTokens));
+      lines.push('发送前估算 ' + formatTokenCount(usage.estimatedInputTokens) + ' · 校准 ' + calText);
+    } else {
+      lines.push('上下文: ' + view.oneDecimal + '%（估算 ' + formatTokenCount(view.tokens) + ' / ' + windowText + ' tokens）');
+      lines.push('模型未返回真实 usage，当前显示校准后的估算值');
+      lines.push('发送前估算 ' + formatTokenCount(usage.estimatedInputTokens) + ' · 校准 ' + calText);
+    }
+    lines.push('模型 ' + model + ' · 摘要触发线 ' + formatTokenCount(view.triggerTokens) + ' · 硬上限 ' + formatTokenCount(view.hardTokens));
+    ctxTip.textContent = lines.join('\n');
+    ctxMeter.setAttribute('aria-label', lines[0]);
+  }
+
+  ctxMeter.addEventListener('click', () => ctxMeter.classList.toggle('open'));
+  ctxMeter.addEventListener('blur', () => ctxMeter.classList.remove('open'));
+  ctxMeter.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      ctxMeter.classList.toggle('open');
+    }
+  });
 
   function renderHistory() {
     const md = window.PA && window.PA.md;
@@ -1840,6 +2023,8 @@ function mount() {
     if (wrap.classList.contains('hist-open')) renderHistoryList();
   };
   renderStorageNote();
+  contextUiHook = renderContextMeter;
+  renderContextMeter();
 
   function deleteConversation(id) {
     if (busy) return;
@@ -1858,6 +2043,7 @@ function mount() {
     persistSession();
     if (storageState.dirty) void ensureStorageFits();
     renderHistoryList();
+    renderContextMeter();
   }
 
   function showHistory(open) {
@@ -1878,6 +2064,7 @@ function mount() {
     openConversation(target);
     log.innerHTML = '';
     renderHistory();
+    renderContextMeter();
     if (storageState.dirty) void ensureStorageFits();
   }
 
@@ -1889,6 +2076,7 @@ function mount() {
     openConversation(conv);
     showHistory(false);
     log.innerHTML = '';
+    renderContextMeter();
     persistSession();
     if (storageState.dirty) void ensureStorageFits();
   }
@@ -1921,18 +2109,24 @@ function mount() {
       const d = await r.json();
       if (r.ok) {
         configured = !!d.configured;
+        configuredModel = configured ? String(d.model || '').trim() : '';
       } else if (r.status === 401) {
         configured = null;
+        configuredModel = '';
         if (riskAcked()) hint.textContent = '会话未就绪，请刷新页面后再试对话。';
         syncInput();
+        refreshContextMeter();
         return;
       } else {
         configured = false;
+        configuredModel = '';
       }
     } catch (e) {
       configured = false;
+      configuredModel = '';
     }
     syncInput();
+    refreshContextMeter();
   }
 
   async function ask() {
@@ -1973,6 +2167,7 @@ function mount() {
       conv = currentConversation();
       if (!conv) throw new Error('当前对话未就绪，请刷新页面后再试。');
       itemsBefore = conv.items.length;
+      const estimatedBeforeRun = estimateTurnStaticTokens(text);
       const agent = makeAgent();
       const session = createAgentSession(conv, persistSession);
       const stream = await run(agent, [{ role: 'user', content: text }], { maxTurns: MAX_TURNS, stream: true, session });
@@ -2016,6 +2211,8 @@ function mount() {
       cancelPaint();
       await stream.completed;
       if (stream.error) throw stream.error;
+      const runUsage = extractRunUsage(stream.rawResponses, stream.state && stream.state.usage);
+      recordRunUsage(conv, runUsage, estimatedBeforeRun);
       const out = String(stream.finalOutput || acc || '').trim() || '（没有生成回答）';
       syncChatTurnView();
       committed = true;
@@ -2075,6 +2272,7 @@ function mount() {
   };
   syncSessionSid();
   renderHistory();
+  renderContextMeter();
   checkCfg();
   loadCatalog().then(refillSkillTools);
 }

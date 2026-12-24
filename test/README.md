@@ -18,6 +18,7 @@ test/
     conversation_store.js       助手多对话列表：切换、标题、数量上限、旧单会话数据迁移
     conversation_summary.js     对话摘要纯函数：解析模型 JSON、字段归一、提示构建、裁剪时平移覆盖条数
     context_budget.js           1M 上下文模型的预算参数：窗口推导、四块字符上限、token 粗估
+    context_usage.js            上下文真实用量：SDK/DeepSeek usage 解析、滑动校准、圆环百分比与阈值
     tool_result_guard.js        工具结果守卫：超预算结构化压缩（保前丢尾、保留标量、附说明）与单轮累计上限
     snapshot_view.js            快照轻量化与结构化缩减：去 chunk 明细/整文件热算子，超预算按序丢并保证合法 JSON
     system_prompt.js            系统提示回归：通用约束保留、细节路由留在 Skill、字数 ≤1600
@@ -62,6 +63,7 @@ node test/agent/session_store.js
 node test/agent/conversation_store.js
 node test/agent/conversation_summary.js
 node test/agent/context_budget.js
+node test/agent/context_usage.js
 node test/agent/tool_result_guard.js
 node test/agent/snapshot_view.js
 node test/agent/system_prompt.js
