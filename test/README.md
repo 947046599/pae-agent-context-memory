@@ -30,7 +30,7 @@ test/
     live_cross_tab.js           跨标签页与归档验收（可选、不调用模型）：A 写 IndexedDB → B 读到并显示历史 → B 新建后 A 自动刷新 → 归档条展示只读原文
     snapshot_view.js            快照状态卡：只保留数据组/模型/层/chunk/卡数/defaultCard/版本（≤1200 字），不含耗时明细
     system_prompt.js            系统提示回归：通用约束保留、细节路由留在 Skill、字数 ≤1600
-    context_guard.js            发送前总账闸门：工具 schema 估算、600K（窗口 60%）触发摘要、784K 硬线、摘要切分规划
+    context_guard.js            发送前总账闸门：工具 schema 估算、750K（窗口 75%）触发摘要、784K 硬线、摘要切分规划
     fetch_view.js               抓取暂存：目录/预览与 10 轮空闲过期（系统提示只注入目录，正文走 read_fetch）
   query/
     core.js                     查询总线 register / get / list（含 profiling.js 不得覆盖总线）
@@ -112,7 +112,7 @@ node test/workload-analysis/accept-smoke.js
 node test/agent/live_long_conversation.js
 # 压小字符预算跑 2 轮，验证裁剪出的旧轮次自动进入只读归档
 LIVE_TURNS=2 LIVE_AGENT_CONFIG='{"contextWindowTokens":32000,"contextBudgetRatio":0.02}' LIVE_EXPECT_ARCHIVE=1 node test/agent/live_long_conversation.js
-# 默认 1M 预算（60% 触发线）下用 40 卡 Mock 数据跑 16 轮长对话（真实模型、耗时与计费；默认预算下不会触发摘要/归档）
+# 默认 1M 预算（75% 触发线）下用 40 卡 Mock 数据跑 16 轮长对话（真实模型、耗时与计费；默认预算下不会触发摘要/归档）
 LIVE_TURNS=16 LIVE_TIMEOUT_MS=300000 node test/agent/live_long_conversation.js
 # 只校验 window.PAE_AGENT_CONFIG 运行时窗口显示（不调用模型）
 LIVE_PROBE_ONLY=1 LIVE_WINDOW=256000 node test/agent/live_long_conversation.js

@@ -6,7 +6,7 @@ import {
 } from '../../frontend/agent/src/context_guard.js';
 
 const base = resolveContextBudget();
-assert.equal(base.summaryTriggerTokens, 600_000, '总账触发线 600K tokens（1M 的 60%）');
+assert.equal(base.summaryTriggerTokens, 750_000, '总账触发线 750K tokens（1M 的 75%）');
 assert.equal(base.toolLoopReserveTokens, 100_000);
 assert.equal(base.hardInputTokens, 784_000);
 
@@ -41,13 +41,13 @@ assert.equal(base.hardInputTokens, 784_000);
   assert.ok(withTool > plainText, '工具结果比一条短问题大');
 }
 
-// 预算动作：静态 + 工具预留 对比 600K 触发线；超 784K 硬线拦截
+// 预算动作：静态 + 工具预留 对比 750K 触发线；超 784K 硬线拦截
 {
   assert.equal(decideBudgetAction(10_000), 'ok');
-  assert.equal(decideBudgetAction(500_000), 'ok', '500000 + 100000 刚好等于触发线，不触发');
-  assert.equal(decideBudgetAction(500_001), 'summarize', '超过触发线先摘要');
-  assert.equal(decideBudgetAction(300_000), 'ok', '不到 60% 窗口（含工具预留）不提前摘要');
-  assert.equal(decideBudgetAction(600_000), 'summarize', '未到硬线仍可摘要处理');
+  assert.equal(decideBudgetAction(650_000), 'ok', '650000 + 100000 刚好等于触发线，不触发');
+  assert.equal(decideBudgetAction(650_001), 'summarize', '超过触发线先摘要');
+  assert.equal(decideBudgetAction(300_000), 'ok', '远不到 75% 窗口不提前摘要');
+  assert.equal(decideBudgetAction(700_000), 'summarize', '未到硬线仍可摘要处理');
   assert.equal(decideBudgetAction(784_000), 'summarize', '硬线本身就还没到 block');
   assert.equal(decideBudgetAction(784_001), 'block', '超过硬线拦截');
   assert.equal(decideBudgetAction(60_000, { trigger: 80_000, hard: 90_000, reserve: 10_000 }), 'ok', '可传自定义阈值');
@@ -69,13 +69,12 @@ assert.equal(base.hardInputTokens, 784_000);
 
 // 运行时换 256K 窗口：总账阈值跟着窗口走
 configureContextBudget({ contextWindowTokens: 256_000 });
-assert.equal(decideBudgetAction(127_999), 'ok', '127999 + 25600 预留比 153600 触发线少 1');
-assert.equal(decideBudgetAction(128_000), 'ok', '128000 + 25600 刚好等于 153600 触发线，不触发');
-assert.equal(decideBudgetAction(128_001), 'summarize', '超过 256K 窗口的触发线先摘要');
-assert.equal(decideBudgetAction(188_800), 'summarize', '未到 188800 硬线仍可摘要');
+assert.equal(decideBudgetAction(163_200), 'ok', '163200 + 25600 刚好等于 188800 触发线，不触发');
+assert.equal(decideBudgetAction(163_201), 'summarize', '超过 256K 窗口的触发线先摘要');
+assert.equal(decideBudgetAction(188_800), 'summarize', '恰好等于 188800 硬线仍可摘要');
 assert.equal(decideBudgetAction(188_801), 'block', '超过 256K 窗口的硬线拦截');
 configureContextBudget(null);
-assert.equal(decideBudgetAction(500_000), 'ok', '恢复默认 1M 窗口阈值：正好在触发线');
-assert.equal(decideBudgetAction(500_001), 'summarize', '恢复默认 1M 窗口阈值：超线先摘要');
+assert.equal(decideBudgetAction(650_000), 'ok', '恢复默认 1M 窗口阈值：正好在触发线');
+assert.equal(decideBudgetAction(650_001), 'summarize', '恢复默认 1M 窗口阈值：超线先摘要');
 
 console.log('test/agent/context_guard.js 通过');

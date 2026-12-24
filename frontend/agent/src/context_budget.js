@@ -7,15 +7,15 @@ export const SUMMARY_TRIGGER_RATIO = 0.6;
 
 const MIN_WINDOW_TOKENS = 32_000;
 const MAX_RATIO = 0.3;
-const MAX_WINDOW_RATIO = 0.6;
+const MAX_WINDOW_RATIO = 0.75;
 const MIN_HARD_SHARE = 0.25;
 const FALLBACK_CONFIG = {
   contextWindowTokens: 1_000_000,
   outputReserveTokens: 16_000,
   safetyMarginRatio: 0.10,
   toolLoopReserveRatio: 0.10,
-  summaryTriggerRatio: 0.60,
-  contextBudgetRatio: 0.40,
+  summaryTriggerRatio: 0.75,
+  contextBudgetRatio: 0.50,
 };
 
 function positiveNumber(value, fallback) {
@@ -63,9 +63,8 @@ export function resolveContextBudget(overrides) {
   const skill = Math.floor(contextBudgetChars * BUDGET_RATIO.skill);
   const fetch = Math.floor(contextBudgetChars * BUDGET_RATIO.fetch);
   const history = Math.max(0, contextBudgetChars - snap - skill - fetch);
-  // 小窗口时触发线必须落在“硬上限 − 工具预留”之前，否则永远轮不到摘要就已被硬线拦截。
-  const maxSummaryTriggerTokens = Math.max(0, hardInputTokens - toolLoopReserveTokens);
-  const summaryTriggerTokens = Math.min(Math.floor(windowTokens * cfg.summaryTriggerRatio), maxSummaryTriggerTokens);
+  // 触发线不高于硬上限：静态量落在 (触发线 − 工具预留, 硬上限] 时仍会先走摘要，而不是直接撞硬线。
+  const summaryTriggerTokens = Math.min(Math.floor(windowTokens * cfg.summaryTriggerRatio), hardInputTokens);
   return {
     windowTokens,
     outputReserveTokens,

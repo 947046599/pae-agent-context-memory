@@ -23,7 +23,7 @@ npm run build
 - 存储迁移与并发：启动时自动把旧版 `paeAgent:conversations:<sid>` / `paeAgent:<sid>` 合并进 IndexedDB 并清理旧键；不同对话分条写入互不覆盖，同一对话同时在两个标签页编辑时最后写入者生效
 - 只读原文归档：摘要压缩、预算裁剪或存储清理裁掉的旧轮次原文追加写入 IndexedDB 的 `archives` 表（按对话 id 分条，不进入模型上下文、不计入 1.5M 字符对话预算）；聊天区顶部显示「更早 N 条消息已归档（只读，不发送给模型）」，可展开查看旧问答原文；删除对话或清理淘汰时一并删除其归档；IndexedDB 不可用时归档仅保留在当前页面内存
 - 本地存储守卫：IndexedDB 主存按浏览器配额自适应字符预算（`navigator.storage.estimate().quota` 的 1/20，默认上限 12M 字符约 24MB、下限 1.5M），sessionStorage 降级模式仍为 1.5M 字符；抓取暂存写入本地时只留 2000 字预览（内存仍保留全文）；超预算时先给旧对话补摘要，再只裁摘要覆盖的整轮，摘要失败不硬删并给出页面提示
-- 上下文预算：窗口与阈值集中在 `agent.config.js`（默认 1M 窗口 → 摘要触发线 600K token 即窗口 60%、硬上限 784K、可变内容约 400K 字符即窗口 40%，全部按窗口比例推导；窗口较小时触发线自动收紧到硬上限 − 工具预留之前）；换模型改 `contextWindowTokens` 后重新构建，或运行时不重新打包直接设 `window.PAE_AGENT_CONFIG = { contextWindowTokens: 256000 }`；模型名由后端 `/api/v1/profiling-openai/status` 返回
+- 上下文预算：窗口与阈值集中在 `agent.config.js`（默认 1M 窗口 → 摘要触发线 750K token 即窗口 75%、硬上限 784K、可变内容约 500K 字符即窗口 50%，全部按窗口比例推导；窗口较小时触发线自动收紧到不超过硬上限）；换模型改 `contextWindowTokens` 后重新构建，或运行时不重新打包直接设 `window.PAE_AGENT_CONFIG = { contextWindowTokens: 256000 }`；模型名由后端 `/api/v1/profiling-openai/status` 返回
 - 上下文真实用量：读取 SDK `rawResponses` 中每次模型请求的真实 `usage`（输入、输出、缓存命中），把最近一次请求的 `inputTokens` 存入对话 `usage`；发送前估算按“真实首轮输入 ÷ 估算”的最近 5 次滑动比例校准；输入区小圆环显示相对当前配置窗口的占比，悬停/聚焦显示明细
 - 工具结果瘦身：查询工具结果进上下文前经 `tool_result_view.js` 裁剪长列表（概览卡 ≤16、模块 ≤12、算子 ≤50、跨卡对比默认每卡 3 个热算子、chunk 对比 ≤16 卡/6 段差异/8 段明细），按需展开 `topN` 并保留 `durUs` 等精确数字与省略计数
 - 快照与抓取按需：每轮系统提示只放 ≤1200 字快照状态卡（数据组/模型/层/chunk/卡数/defaultCard/版本）和抓取目录（id/URL/字数），不含耗时明细与网页正文；概览/热算子/模块/分卡走已有查询工具，网页正文用 `read_fetch` 按需分页，工具结果由 SDK Session 保存复用
