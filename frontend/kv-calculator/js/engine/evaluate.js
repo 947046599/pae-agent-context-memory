@@ -196,17 +196,10 @@
     return sweep;
   }
 
-  /** 计算 async_scheduling 在飞批次深度(vllm/config/vllm.py:589-599 & platform.py:952-958)。 */
-  function resolveAsyncDepth(profile, deviceType, asyncScheduling, useV2ModelRunner, pipelineParallelSize) {
-    const isV41A5 = Boolean(profile && isV41(profile))
-      && normalizeDeviceFamily(deviceType || "") === "A5";
-    const useV2Default = (useV2ModelRunner !== undefined && useV2ModelRunner !== null)
-      ? Boolean(useV2ModelRunner)
-      : isV41A5;
-    const asyncOn = asyncScheduling === null || asyncScheduling === undefined || Boolean(asyncScheduling);
-    const pp = Math.max(1, Math.trunc(pipelineParallelSize || 1));
-    if (!asyncOn) return pp;
-    return useV2Default ? pp + 1 : (pp <= 1 ? 2 : pp);
+  // vLLM 0.35 VllmConfig.max_concurrent_batches
+  function resolveAsyncDepth(pp, asyncScheduling, depth = 2) {
+    if (!Number.isInteger(depth) || depth < 2) throw new Error("async_scheduling_depth 必须是 ≥ 2 的整数");
+    return Math.max(1, Math.trunc(pp || 1)) + (asyncScheduling === false ? 0 : depth - 1);
   }
 
   /** 解析单卡预算名义链与结构估算分量(peak activation / non-torch / HCCL 明细)。 */
@@ -215,7 +208,7 @@
     const tp = Math.trunc(combo.tp);
     const hbm = parseFloat(dget(defaults, "npu_hbm_gb", null) !== null ? defaults.npu_hbm_gb : 64);
     const osRes = parseFloat(dget(defaults, "os_reserved_gb", null) !== null ? defaults.os_reserved_gb : 3.5);
-    const util = parseFloat(dget(defaults, "gpu_memory_utilization", null) !== null ? defaults.gpu_memory_utilization : 0.9);
+    const util = parseFloat(dget(defaults, "gpu_memory_utilization", null) !== null ? defaults.gpu_memory_utilization : 0.92);
     const dims = opts.memModelDims || {};
     const extraDims = (KVC.memModel && KVC.memModel.extractActivationDims)
       ? KVC.memModel.extractActivationDims(opts.rawModelConfig || profile, profile) : {};
@@ -843,7 +836,9 @@
     if (groups && overheadBlocks > overheadRt && opts.blockLayout?.mamba_cache_mode === "align") {
       const state = groups.find(g => g.kind === "fixed_overhead");
       if (state) {
-        state.alignGroups = overheadBlocks - overheadRt;
+        // Prefill checkpoint reserves affect sizing, not the number of state groups.
+        state.alignGroups = opts.profile.num_linear_groups || (overheadBlocks - overheadRt);
+        state.prefillCheckpoint = opts.profile.model_type === "bailing_hybrid";
         state.blockSize = blockSize;
       }
     }
@@ -1098,7 +1093,7 @@
 
     if (profile.model_type === "glm5_next_text") {
       const layout = KVC.glm5Next.layout(profile, tp, specTok, opts.kvCacheDtype,
-        opts.launchBlockSize, blockLayout.mamba_cache_mode);
+        opts.launchBlockSize, blockLayout.mamba_cache_mode, opts.indexerKvDtype);
       const rank = layout.bytes_per_block / layout.block_size;
       return finalizeUniformPoolBranch({
         combo, opts, ctx, mem, asyncDepth, mns, mnsSource, hrs,
@@ -1217,23 +1212,23 @@
     const fullGroupPageBytes = perLayerBptRank
       ? Math.round(blockSize * (fullWidth * (perLayerBptRank + step5SummaryBptPerFullLayer)))
       : 0;
-    const bytesPerBlock = Math.max(swaGroupPageBytes, fullGroupPageBytes);
+    // Step5CSATailRing creates one main-sized page per full layer for the same ring id.
+    const ringGroupBytes = step5ProxyDim ? fullLayersEff * blockSize * perLayerBptRank : 0;
+    const bytesPerBlock = Math.max(swaGroupPageBytes, fullGroupPageBytes, ringGroupBytes);
     // 有效长上下文每 token KV（仅 full 层 + Step-5 FP8 summary；SWA 层受窗口封顶，不随上下文线性增长）
     const effectiveKvBpt = Math.round(fullLayersEff * perLayerBptAll + step5SummaryTotalBpt);
 
-    // Ascend worker.py:582–597,724–759。手工池是 planner 预算，自动池才缩放。
-    // V2 can_share_full_and_sliding_kv_cache 仅对 Gemma4 放行，不能据 V2 推断 Step-5 共享。
+    // Ascend V2 的标准紧凑布局共享物理池。非共享布局下手动和自动预算都需折算。
     const mtLeg = String(profile.model_type || "").toLowerCase();
-    const isSharedBacking = opts.sharedKvBacking ?? ["step3p5", "step3p7"].includes(mtLeg);
+    const isSharedBacking = opts.sharedKvBacking ?? ["step3p5", "step3p7", "step5"].includes(mtLeg);
     const sumGroupPages = fullLayersEff * blockSize * (perLayerBptRank + step5SummaryBptPerFullLayer)
-      + swLayersEff * blockSize * perLayerBptRank;
+      + swLayersEff * blockSize * perLayerBptRank + ringGroupBytes;
     const physicalStride = isSharedBacking ? bytesPerBlock : Math.max(bytesPerBlock, sumGroupPages);
-    const manual = opts.kvCacheMemoryGb != null;
-    const kvBudgetScale = !manual && physicalStride > 0 ? bytesPerBlock / physicalStride : 1;
+    const kvBudgetScale = physicalStride > 0 ? bytesPerBlock / physicalStride : 1;
     // 与 worker 的 int(available_memory * scale) 一致，保留规划池内不足一块的尾数。
     const effectivePoolBytes = Math.floor(mem.poolBytes * kvBudgetScale);
     const kvBackingMode = isSharedBacking ? "shared_backing"
-      : (manual ? "per_layer_manual" : "per_layer_scaled");
+      : "per_layer_scaled";
     const workloadLen = Math.trunc(inputLen) + Math.trunc(outputLen);
     return finalizeUniformPoolBranch({
       combo, opts, ctx, mem, asyncDepth, mns, mnsSource, hrs,
@@ -1243,7 +1238,7 @@
       alignFactor: dget(bl, "kv_page_alignment_factor", null),
       overheadBlocks, overheadRt,
       numFullGroups, numSwGroups, swWin, hasSwaHybrid: true,
-      needTruncate: false,
+      needTruncate: true,
       kvCacheSizeSource: "swa_hybrid_admission",
       ecFormula: "swa_hybrid_block: min((usableN−shared(p))/held, 1+(usableN−adm−shared(p))/held)",
       extraFields: { all_layers_kv_bytes_per_token: opts.kvBpt },
@@ -1279,8 +1274,10 @@
     const physicalBytes = c.num_blocks * stride;
     const reserved = mem.osRes + mem.weightPerNpu + mem.nonTorch + mem.peakAct + mem.npuGraphGb;
     const headroom = mem.hbm - reserved - physicalBytes / GIB;
-    const required = meta.startup_blocks ?? c.per_request_blocks_at_max_model_len
+    const requestBlocks = meta.startup_blocks ?? c.per_request_blocks_at_max_model_len
       ?? c.effective_concurrency?.admission_at_max_model_len ?? c.num_blocks_per_request;
+    // kv_cache_planning reserves BlockPool's null block only for the capacity check.
+    const required = requestBlocks > 0 ? requestBlocks + 1 : 0;
     const startup = required > 0 && c.num_blocks >= required;
     const reasons = [];
     if (headroom < -1e-9) reasons.push("物理显存不足，含图捕获预计超出 " + (-headroom).toFixed(3) + " GiB");
@@ -1297,9 +1294,6 @@
     };
     meta.enable_expert_parallel = Boolean(opts.enableExpertParallel);
     meta.warnings = [];
-    if (opts.profile?.model_type === "step5") {
-      meta.warnings.push("本地 vLLM 与 Ascend 未提供 Step-5 原生缓存实现，物理池和并发按配置估算");
-    }
     if (opts.requestedBlock && opts.requestedBlock !== c.block_size) {
       meta.warnings.push("请求块长 " + opts.requestedBlock + "，按后端有效块长 " + c.block_size + " 计算");
     }
@@ -1321,9 +1315,8 @@
     const glmDsa = opts.glmDsa || null;
     const runtimeSpecTokens = opts.runtimeSpecTokens || 0;
     const profile = opts.profile || null;
-    const pipelineParallelSize = opts.pipelineParallelSize !== undefined ? opts.pipelineParallelSize : null;
-    const asyncDepth = resolveAsyncDepth(
-      profile, opts.deviceType, opts.asyncScheduling, opts.useV2ModelRunner, pipelineParallelSize);
+    const asyncDepth = opts.maxConcurrentBatches ?? resolveAsyncDepth(
+      opts.pipelineParallelSize ?? combo.pp, opts.asyncScheduling, opts.asyncSchedulingDepth);
     const maxNumSeqs = opts.maxNumSeqs !== undefined ? opts.maxNumSeqs : null;
     const ctx = contextLen !== null ? contextLen : (inputLen + outputLen);
 
@@ -1379,7 +1372,7 @@
     const gpuMemoryUtilization = "gpuMemoryUtilization" in opts ? opts.gpuMemoryUtilization : null;
 
     const asyncScheduling = "asyncScheduling" in opts ? opts.asyncScheduling : null;
-    const pipelineParallelSize = "pipelineParallelSize" in opts ? opts.pipelineParallelSize : null;
+    const pipelineParallelSize = opts.pipelineParallelSize ?? parallel.pipeline_parallel_size ?? 1;
     const enablePrefixCaching = "enablePrefixCaching" in opts ? opts.enablePrefixCaching : null;
 
     const deviceType = String(dget(parallel, "device_type", null) || "").toLowerCase();
@@ -1471,7 +1464,7 @@
     const enableDsaCp = (dsaCpRaw === null || dsaCpRaw === undefined) ? true : Boolean(dsaCpRaw);
     const outputLen = Math.trunc(dget(parallel, "output_len", null) || 0);
     // 各模型按缓存布局处理精度和跳过量化的层。
-    const kvRes = kvBytesPerToken(profile, model, defaults, runtimeSpec, kvCacheDtype);
+    const kvRes = kvBytesPerToken(profile, model, defaults, runtimeSpec, kvCacheDtype, indexerKvDtype);
     const kvBpt = kvRes.bpt, kvSource = kvRes.source;
     // The model-wide logical size includes MSA's replicated index once.
     // The per-rank branch adds it after sharding attention heads.
@@ -1480,9 +1473,10 @@
     const prefixOn = enablePrefixCaching === null ? true : Boolean(enablePrefixCaching);
     // Ascend refresh_block_size runs before the cache specs are built.
     const requestedBlock = dget(parallel, "launch_block_size", null);
-    const specialBlocks = profile.has_linear_attention || profile.compress_ratios || isV41(profile);
-    const v4LaunchBs = !specialBlocks && (prefixOn || parallel.enable_chunked_prefill !== false)
-      ? 128 : requestedBlock;
+    const specialBlocks = profile.has_linear_attention || (profile.compress_ratios && !isV41(profile));
+    const v4LaunchBs = profile.model_type === "deepseek_v4"
+      ? (requestedBlock ?? 64)
+      : (!specialBlocks && (prefixOn || parallel.enable_chunked_prefill !== false) ? 128 : requestedBlock);
     const blockDefaults = (v4LaunchBs && Math.trunc(v4LaunchBs) > 0)
       ? Object.assign({}, defaults, { kv_block_size: Math.trunc(v4LaunchBs) })
       : defaults;
@@ -1509,20 +1503,9 @@
     const zeroIndex = hitRates.indexOf(0);
     if (zeroIndex > 0) hitRates.splice(zeroIndex, 1);
     if (zeroIndex !== 0) hitRates.unshift(0);
-    // async scheduling 决定在飞批次深度(max_concurrent_batches):
-    //   V2 → pp+1; V1 → pp<=1?2:pp; async 关 → pp。
-    //   vllm-ascend 默认 False(V1),仅 A5 DeepSeek V4.1 强制 V2 (platform.py:952-958)。
-    const useV2Arg = ("useV2ModelRunner" in opts && opts.useV2ModelRunner !== undefined && opts.useV2ModelRunner !== null)
-      ? opts.useV2ModelRunner : dget(parallel, "use_v2_model_runner", null);
-    const useV2ForBatches = (useV2Arg !== null && useV2Arg !== undefined)
-      ? Boolean(useV2Arg)
-      : (isV41(profile) && normalizeDeviceFamily(deviceType) === "A5");
-    const asyncOnAll = asyncScheduling === null || asyncScheduling === undefined
-      ? true : Boolean(asyncScheduling);
-    const ppx = Math.max(1, Math.trunc(pipelineParallelSize || 1));
-    const asyncDepthAll = asyncOnAll
-      ? (useV2ForBatches ? ppx + 1 : (ppx <= 1 ? 2 : ppx))
-      : ppx;
+    const asyncOnAll = asyncScheduling == null || Boolean(asyncScheduling);
+    const asyncDepthAll = resolveAsyncDepth(pipelineParallelSize, asyncOnAll,
+      Number(parallel.async_scheduling_depth ?? 2));
     const specMethodParallel = dget(parallel, "spec_method", null);
     const enableEpParallel = dget(parallel, "enable_expert_parallel", null);
     const v41Layout = isV41(profile) ? v41kvLayout(profile, defaults, v4LaunchBs, seqLen, {
@@ -1592,7 +1575,7 @@
         runtimeSpecTokens: runtimeSpec,
         quantization: dget(parallel, "quantization", null) || "",
         kvCacheDtype: kvCacheDtype,
-        useV2ModelRunner: useV2ForBatches,
+        maxConcurrentBatches: asyncDepthAll,
         sharedKvBacking: parallel.shared_kv_backing,
         enableExpertParallel: enableEpParallel !== null ? Boolean(enableEpParallel) : Boolean(profile && profile.is_moe),
         expertDtype: expertDtype,
@@ -1651,12 +1634,6 @@
             return embPart + bodyGb * (stL / totalWeightedL);
           });
         }
-        // V4.1 PP tuple 切片（若每个 stage 都有 kv_source_layer_ids）
-        const v41KvSrc = v41Layout ? dget(profile, "kv_source_layer_ids", null) : null;
-        const v41IdxSrc = v41Layout ? dget(profile, "index_source_layer_ids", null) : null;
-        const v41CandSrc = v41Layout ? dget(profile, "candidate_source_layer_id", null) : null;
-        const v41AllStagesHaveKvSrc = Array.isArray(v41KvSrc) && v41KvSrc.length > 0
-          && views.every((v) => v41KvSrc.some((id) => id >= v._pp_stage.start && id < v._pp_stage.end));
         if (stageWeightsOverride && (stageWeightsOverride.length !== pp ||
           stageWeightsOverride.some(w => !Number.isFinite(w) || w < 0))) {
           throw new Error("pp_stage_weights_gb 需要 PP 个非负数");
@@ -1673,27 +1650,12 @@
             sEpWeight = stageCkptWeights[vi];
             sEpSrc = "checkpoint_actual_stage_scaled";
           }
-          if (v41Layout && !v41AllStagesHaveKvSrc) {
-            throw new Error("V4.1 当前 PP 分段存在无 KV 源层的阶段，无法建立本地缓存槽。请调整 PP 分段。");
+          if (v41Layout) {
+            view._pp_global_slots = v41Layout.tuple_slots;
+            view._pp_swa_groups = v41Layout.sliding_window_groups;
+            view._pp_state_group = v41Layout.state_blocks_per_request > 0;
           }
-          if (v41AllStagesHaveKvSrc) {
-            view._pp_swa_groups = KVC.layoutV41.swaGroupCount(profile, runtimeSpec);
-            view._pp_state_group = v41KvSrc.some(i => profile.compress_ratios[i] === 2);
-            // 平移到 stage 内局部层索引(0..layers-1),匹配 slice 后的 compress_ratios
-            view.kv_source_layer_ids = v41KvSrc
-              .filter((id) => id >= st.start && id < st.end)
-              .map((id) => id - st.start);
-            if (Array.isArray(v41IdxSrc)) {
-              view.index_source_layer_ids = v41IdxSrc
-                .filter((id) => id >= st.start && id < st.end)
-                .map((id) => id - st.start);
-            }
-            if (v41CandSrc !== null && v41CandSrc !== undefined) {
-              const cid = Math.trunc(v41CandSrc);
-              view.candidate_source_layer_id = (cid >= st.start && cid < st.end) ? (cid - st.start) : null;
-            }
-          }
-          const sKv = kvBytesPerToken(view, model, defaults, runtimeSpec, kvCacheDtype);
+          const sKv = kvBytesPerToken(view, model, defaults, runtimeSpec, kvCacheDtype, indexerKvDtype);
           const sBl = resolveBlockLayout(view, blockDefaults, runtimeSpec, prefixOn);
           const sV41 = v41Layout ? v41kvLayout(view, defaults, v4LaunchBs, seqLen, {
             maxNumBatchedTokens: maxNumBatchedTokens,
@@ -1840,6 +1802,7 @@
           available_kv_gb: stageResults[i].available_kv_gb,
           num_blocks: stageResults[i].num_blocks,
           local_num_blocks: limits[i],
+          bytes_per_block: stageResults[i].bytes_per_block,
           ...(stageResults[i].glm5_next_layout ? {
             glm5_next_layout: stageResults[i].glm5_next_layout,
             vision_activation_bytes: stageResults[i].mem_components.activationVisionBytes,
@@ -2101,6 +2064,22 @@
     if (profile.attention_type !== "mla" && kvHeads && kvHeads % tp && tp % kvHeads) {
       throw new Error("KV heads=" + kvHeads + " 和 TP=" + tp + " 必须能整除分片或复制");
     }
+    if (profile.model_type === "step5") {
+      if (!["auto", "bf16", "bfloat16"].includes(selectedKvDtype || "auto")) {
+        throw new Error("Step-5 主 KV 仅支持 auto / BF16，摘要精度独立");
+      }
+      if (Math.max(1, Math.floor(kvHeads / tp)) !== 1) {
+        throw new Error("Step-5 DSA 每个 rank 必须恰有 1 个 KV 头，请调整 TP");
+      }
+    }
+    const tpLimit = isV41(profile) || (profile.model_type === "deepseek_v4" && profile.n_routed_experts === 256)
+      ? 8 : (profile.model_type === "deepseek_v4" && profile.n_routed_experts === 384 ? 16 : null);
+    if (tpLimit && tp > tpLimit) throw new Error(model + " 最大支持 TP=" + tpLimit);
+    const visionHeads = rawChatCfg?.vision_config?.num_heads ?? rawChatCfg?.vision_config?.num_attention_heads;
+    if (/^qwen3_5(_moe)?_text$/.test(profile.model_type) && visionHeads && visionHeads % tp &&
+        (input.mm_encoder_tp_mode ?? serving.mm_encoder_tp_mode) !== "data") {
+      throw new Error("视觉注意力头数 " + visionHeads + " 无法均分给 TP=" + tp + "，请调整 TP 或视觉并行模式");
+    }
     const partitionRaw = dget(serving, "pp_layer_partition", null);
     let dp;
     if (pp > 1) {
@@ -2165,10 +2144,13 @@
       kv_cache_dtype: selectedKvDtype,
       // experts 量化:auto / fp4 / fp8 / w8a8 / w4a8(默认取 model_config.expert_dtype)
       expert_dtype: dget(input, "expert_dtype", null),
-      launch_block_size: dget(serving, "block_size", null),
+      launch_block_size: serving.block_size == null ? null : Number(serving.block_size),
+      async_scheduling_depth: cliOrServing("async_scheduling_depth") ?? 2,
       enable_chunked_prefill: input.enable_chunked_prefill ?? serving.enable_chunked_prefill,
       indexer_kv_dtype: input.indexer_kv_dtype ?? input.attention_config?.indexer_kv_dtype
-        ?? serving.indexer_kv_dtype ?? serving.attention_config?.indexer_kv_dtype,
+        ?? serving.indexer_kv_dtype ?? serving.attention_config?.indexer_kv_dtype
+        ?? (flash && input.weight_repo && !input.enable_sparse_li_c8
+          ? KVC.catalog?.defaultIndexerDtype(input.device_type, input.weight_repo) : undefined),
       // 模型目录(visualizer)权重仓库的实测总量(GiB,全模型);引擎按自身分片比例缩放到每卡
       weight_full_gb: dget(input, "weight_full_gb", null),
       // checkpoint 实读的每卡权重(GiB):UI 权重清单加载完后给出,直接替代结构推导
@@ -2238,8 +2220,6 @@
         : dget(serving, "async_scheduling", null),
       pipelineParallelSize: cliOrServing("pipeline_parallel_size"),
       enablePrefixCaching: enablePrefixCaching,
-      useV2ModelRunner: ov("use_v2_model_runner") !== undefined ? overrides.use_v2_model_runner
-        : dget(parallel, "use_v2_model_runner", null),
     };
     const evaluateAt = (maxModelLen) => evaluateFromParallelJson(parallel, effectiveDefaults,
       { ...engineOptions, maxModelLen });

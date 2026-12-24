@@ -30,7 +30,8 @@
   /** 选 DSV4 页表。kvCacheDtype: 'auto' | 'fp8' | 'bf16'。
    *  A5: auto/fp8 → 压缩表;bf16 → A5_BF16。非 A5: 恒用 base(A2/A3 主 KV 固定 bf16)。 */
   function dsv4BlockSizes(blockSize, deviceFamily, kvCacheDtype) {
-    // 显式 --block-size ∈ [32,64,128] 保留;缺失/非法 → 32。
+    // 显式 --block-size ∈ [32,64,128] 保留;未指定时 CacheConfig 默认 64，非法值回退到 32。
+    blockSize ??= 64;
     const bs = (blockSize === 32 || blockSize === 64 || blockSize === 128) ? blockSize : 32;
     const fam = String(deviceFamily || "").toUpperCase();
     const dtype = String(kvCacheDtype || "auto").toLowerCase();

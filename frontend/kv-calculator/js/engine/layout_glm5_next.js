@@ -22,7 +22,7 @@
     }
   }
 
-  function structure(p, spec, dtype) {
+  function structure(p, spec, dtype, indexDtype = "auto") {
     const layers = p.layer_types;
     if (!Array.isArray(layers) || layers.length !== p.num_hidden_layers
         || !p.index_kpool_compress || !(p.index_kpool > 0) || !(p.index_head_dim > 0)
@@ -44,11 +44,16 @@
     // PP 视图在非末段将 mtp_num_layers 归零。MTP 循环复用同一层。
     const mtp = spec && (p.mtp_num_layers ?? p.num_nextn_predict_layers) ? 1 : 0;
     const full = layers.length - linear + mtp;
-    const logical = full * (mla + 2 * p.index_head_dim / p.index_kpool);
+    if (!["auto", "bf16", "fp8", "int8"].includes(indexDtype)) {
+      throw new Error("GLM-5.3-Flash 不支持 KPool 索引精度 " + indexDtype);
+    }
+    const scale = indexDtype === "fp8" ? 4 : indexDtype === "int8" ? 2 : 0;
+    const indexRow = p.index_head_dim * (scale ? 1 : 2) + scale;
+    const logical = full * (mla + indexRow / p.index_kpool);
     if (p._pp_state_sizes) groups = p._pp_state_sizes.length;
     const groupSizes = p._pp_state_sizes || Array.from({ length: groups }, (_, i) => Math.ceil((linear - i) / groups));
     const slots = Math.max(full, ...groupSizes);
-    return { c8, mla, linear, groups, full, mtp, logical, groupSizes, slots };
+    return { c8, mla, linear, groups, full, mtp, logical, groupSizes, slots, indexRow, scale };
   }
 
   function hybridLayout(p, spec) {
@@ -56,8 +61,8 @@
     return [slots, groups, linear ? (slots * groups - linear) / linear : 0];
   }
 
-  function layout(p, tp, spec, dtype, requested, mode) {
-    const { c8, mla, linear, groups, full, mtp, logical, groupSizes, slots } = structure(p, spec, dtype);
+  function layout(p, tp, spec, dtype, requested, mode, indexDtype = "auto") {
+    const { c8, mla, linear, groups, full, mtp, logical, groupSizes, slots, indexRow, scale } = structure(p, spec, dtype, indexDtype);
     const h = p.linear_num_key_heads ?? p.linear_attn_config?.num_heads;
     const d = p.linear_key_head_dim ?? p.linear_attn_config?.head_dim;
     const kernel = p.linear_conv_kernel_dim ?? p.linear_attn_config?.short_conv_kernel_size;
@@ -71,9 +76,14 @@
     const min = Math.ceil(state / mla);
     const block = Math.ceil((c8 ? min : Math.max(requested || 128, min)) / align) * align;
     const main = Math.max(block * mla, state);
-    const index = block / r * dim * 2;
-    const tail = 2 * (r + spec) * dim * 4;
-    const small = Math.max(index, tail);
+    const states = block / r;
+    const index = states * indexRow;
+    const tailRow = 2 * dim * 4;
+    const tail = (r + spec) * tailRow;
+    // _align_glm5_next_cache_specs: KPool 量化页同时满足尾部行和整组 scale 的对齐。
+    const scaleBytes = states * scale;
+    const alignment = scale ? tailRow / gcd(tailRow, scaleBytes) * scaleBytes : 1;
+    const small = Math.ceil(Math.max(index, tail) / alignment) * alignment;
     // MLA 与压缩索引共用一组，未完成池的 tail 始终私有且只占一个块。
     const fullGroups = Number(full > 0 || Boolean(p._pp_state_sizes));
     const fixed = fullGroups + groups * (1 + spec);
@@ -81,6 +91,7 @@
       block_size: block, bytes_per_block: slots * main + full * small,
       mla_layers: full, mtp_layers: mtp, kda_layers: linear, kda_groups: groupSizes,
       mla_bytes_per_token: mla, logical_bytes_per_token: logical, kda_state_bytes: state,
+      indexer_kv_dtype: indexDtype, index_row_bytes: indexRow,
       index_page_bytes: index, tail_page_bytes: tail, main_page_bytes: main, small_page_bytes: small,
       main_slots: slots, small_slots: full, full_groups: fullGroups,
       overhead_runtime: fixed, overhead_blocks: fixed + (mode === "align" ? groups : 0),

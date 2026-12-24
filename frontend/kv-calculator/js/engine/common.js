@@ -146,10 +146,10 @@
     return { mainPerTok, indexerKPerTok, indexerScalePerTok: dim ? indexerScalePerTok : 0 };
   }
 
-  function kvBytesPerToken(profile, model, defaults, runtimeSpecTokens, kvCacheDtype) {
+  function kvBytesPerToken(profile, model, defaults, runtimeSpecTokens, kvCacheDtype, indexerKvDtype) {
     if (runtimeSpecTokens === undefined) runtimeSpecTokens = 0;
     if (profile.model_type === "glm5_next_text") {
-      const s = KVC.glm5Next.structure(profile, runtimeSpecTokens, kvCacheDtype || "auto");
+      const s = KVC.glm5Next.structure(profile, runtimeSpecTokens, kvCacheDtype || "auto", indexerKvDtype);
       return { bpt: s.logical, source: "glm5_next_mla_kpool" };
     }
     // MLA / DSA-MLA 结构推导(替代原 mla_kv_bytes_per_token_overrides 硬编码表):

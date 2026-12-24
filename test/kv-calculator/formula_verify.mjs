@@ -7,7 +7,7 @@
      5. layout_v4 in_flight_tokens = asyncDepth × mnbts 与 evalV4Branch 一致
      6. GLM-DSA index_topk_freq / index_topk_pattern / FP8 4B scale / MTP Indexer
      7. MiniMax-M3 MSA 复制索引（不除以 TP）
-     8. Step-5 FP8 Index Summary 与 worker.py:724-760 V1 非共享多组预算缩放
+     8. Step-5 FP8 Index Summary 与 Ascend V2 共享多组物理池
      9. LinearHybrid launchBlockSize > 128 与 mamba_cache_mode="all" 对齐
     10. checkpoint.js 新增 4 个 MLA 模型复制规则与 useSequenceParallelMoe
     11. solveMaxSingleSeqLen 精确单请求最长上下文求解
@@ -211,20 +211,21 @@ console.log("5. Step-5 FP8 Summary & 多组预算:");
     model_config: step5.model_config, checkpoint_weight_gb_per_npu: 40,
     ...overrides,
   }, {}).combinations[0];
-  const auto = evaluate({use_v2_model_runner: false});
-  const shared = evaluate({shared_kv_backing: true});
-  const manual = evaluate({kv_cache_memory_gb: 20, use_v2_model_runner: true});
-  const manualShared = evaluate({kv_cache_memory_gb: 20, shared_kv_backing: true});
+  const auto = evaluate({});
+  const manual = evaluate({kv_cache_memory_gb: 20});
+  const separate = evaluate({kv_cache_memory_gb: 20, shared_kv_backing: false});
   eq(auto.runtime_meta.step5_summary_bpt_per_rank, 23 * 32, "Step-5 FP8 summary = 23 × 32");
-  eq(auto.runtime_meta.sliding_window.kv_backing_mode, "per_layer_scaled", "自动非共享池按组缩放");
-  eq(shared.runtime_meta.sliding_window.kv_backing_mode, "shared_backing", "显式共享池");
-  eq(evaluate({use_v2_model_runner: true}).num_blocks, auto.num_blocks, "V2 仍默认非共享");
-  ok(auto.num_blocks < shared.num_blocks, "自动非共享池规划块数较少");
-  eq(manual.runtime_meta.sliding_window.kv_backing_mode, "per_layer_manual", "手工池跳过缩放");
-  eq(manual.num_blocks, Math.floor(20 * 2 ** 30 / manual.bytes_per_block), "手工池按指定预算取整");
-  eq(manual.num_blocks, manualShared.num_blocks, "手工两种布局规划块数相同");
-  ok(manual.runtime_meta.allocated_bytes > manualShared.runtime_meta.allocated_bytes, "物理分配反映多组开销");
-  eq(manual.runtime_meta.feasibility.physical_fit, false, "物理超额标记不可行");
+  eq(auto.runtime_meta.sliding_window.kv_backing_mode, "shared_backing", "默认共享池");
+  const stride = 23 * 128 * (192 * 4 + 32);
+  eq(manual.bytes_per_block, stride, "Full + summary 共用 id");
+  eq(manual.num_blocks, Math.floor(20 * 2 ** 30 / stride), "手动池容量");
+  eq(manual.runtime_meta.allocated_bytes, manual.num_blocks * stride, "物理池按最大组计费");
+  eq(manual.runtime_meta.feasibility.physical_fit, true, "无重复物理开销");
+  eq(separate.runtime_meta.sliding_window.kv_backing_mode, "per_layer_scaled", "非共享池单独折算");
+  eq(separate.runtime_meta.physical_bytes_per_block, stride + (69 + 23) * 128 * 768,
+    "非共享时计入 69 层滑窗和 23 层环形页");
+  ok(separate.num_blocks < manual.num_blocks, "非共享布局池容量较少");
+  ok(separate.runtime_meta.allocated_bytes <= 20 * 2 ** 30, "手动预算也约束非共享物理池");
 }
 
 // 6. LinearHybrid launchBlockSize & mambaCacheMode="all" & BailingV2_5 ssm_only

@@ -224,6 +224,17 @@ function report(name, diffs) {
   if (diffs.length > 20) console.log(`    …另有 ${diffs.length - 20} 处`);
 }
 
+// Historical v4 fixtures used the pre-0.35 default. Pin it explicitly for replay.
+// New implicit block sizes are checked independently in capacity.cjs.
+function replayInput(config, expected) {
+  const input = withCkpt(config);
+  if (expected.v4_structural?.block_size_resolved === 32 && input.serving?.block_size == null) {
+    expected.v4_structural.launch_block_size = 32;
+    return { ...input, serving: { ...input.serving, block_size: 32 } };
+  }
+  return input;
+}
+
 // ---------- ① profiles fixture ----------
 console.log("== profiles 中间层对拍 ==");
 {
@@ -270,7 +281,7 @@ if (!EVAL_READY) {
         ? JSON.parse(readFileSync(path.join(SRC, "tests/golden/expected", preset.id, "kv-capacity.json"), "utf8"))
         : snapshot[preset.id];
       assert.ok(expected, "缺失 golden " + preset.id);
-      const evaluate = () => KVC.evaluate.evaluateFromConfig(withCkpt(preset.input));
+      const evaluate = () => KVC.evaluate.evaluateFromConfig(replayInput(preset.input, expected));
       // 旧快照的 16k 输入 + 1k 输出超过固定 16k 上限。
       if (preset.id === "glm-5.2-w4a8c8-a2-16k1k") {
         assert.throws(evaluate, /超出 max_model_len=16384/);
@@ -312,7 +323,7 @@ if (!EVAL_READY) {
           report(name + "(预期错误)", diffs);
         }
       } else {
-        const got = KVC.evaluate.evaluateFromConfig(withCkpt(input));
+        const got = KVC.evaluate.evaluateFromConfig(replayInput(input, expected));
         const diffs = [];
         diff(expected, got, name, diffs);
         report(name, diffs);

@@ -22,15 +22,11 @@ function reference(k, tp, b) {
     extra = 3;
     trunc = 1;
   } else if (type === "deepseek_v4") {
-    full = [128, 4096];
-    windows = [
-      [32, 128],
-      [32, 128],
-      [2, 8],
-      [4, 128],
-    ];
+    assert.equal(b, 64);
+    full = [256, 8192];
+    windows = [[64, 128], [64, 128], [4, 8], [8, 128]];
     trunc = 1;
-    bytes = ceil(L / 2) * (4224 + 19456);
+    bytes = ceil(L / 2) * (8448 + 38912);
   } else if (type === "deepseek_v41") {
     fixed = 1;
     trunc = 1;
@@ -40,6 +36,8 @@ function reference(k, tp, b) {
     f = k.layer_types.slice(0, L).filter((s) => s === "full_attention").length;
     windows = Array(ceil((L - f) / f)).fill([128, 512]);
     const summary = type === "step5" ? 32 : 0;
+    fixed = Number(type === "step5");
+    trunc = 1;
     bytes = f * b * (4 * k.head_dim + summary);
   } else {
     if (type === "kimi_linear")
@@ -80,8 +78,8 @@ function reference(k, tp, b) {
     return total;
   }
   const prompt = 4096 - trunc,
-    // align 会在最后一个块边界切分，续批时旧状态尚未释放，Ascend 额外检查一页。
-    adm = held(prompt, 0) + (prompt > b && prompt % b ? 2 * extra : 0),
+    // 本地续算只需保留上一状态块。外部 KV 同步加载的检查不适用于 P。
+    adm = held(prompt, 0) + (prompt > b ? extra : 0),
     resident = held(prompt, prompt);
   let peak = resident;
   for (let n = 4096; n < 5120; n++) {
@@ -132,8 +130,8 @@ for (const [name, peak, concurrency] of [["Qwen3.5-9B", 20, 341], ["GLM-5.3-Flas
 }
 // SlidingWindowSpec.max_memory_usage_bytes 在窗口边界保留一个额外块。
 for (const [name, old, needed] of [
-  ["Step-3.5-Flash", 256, 259], ["Step-3.7-Flash", 256, 259],
-  ["DeepSeek-V4.1-Flash", 705, 715], ["DeepSeek-V4.1-Flash-1017", 705, 715],
+  ["Step-3.5-Flash", 259, 260], ["Step-3.7-Flash", 259, 260],
+  ["DeepSeek-V4.1-Flash", 715, 716], ["DeepSeek-V4.1-Flash-1017", 715, 716],
 ]) {
   const i = input(get(name));
   i.input_len = 4096;
@@ -184,7 +182,7 @@ let devices = 0,
   variants = 0;
 for (const m of ms) {
   const k = inn(m),
-    tp = k.num_attention_heads % 8 ? 4 : 8,
+    tp = k.num_attention_heads % 8 || m.name === "Qwen3.5-0.8B" ? 4 : 8,
     i = input(m, tp);
   i.input_len = 4096;
   i.serving.async_scheduling = true;
@@ -263,6 +261,7 @@ const m = get("DeepSeek-V4-Flash");
 const v = C.variantOptions(m).find((v) => /DSpark/i.test(v.repo));
 const ds = input(m, 8, v);
 ds.spec_method = "dspark";
+ds.serving.block_size = 32; // Historical DSpark deployment
 ds.serving.num_speculative_tokens = 3;
 const ratios = ds.model_config.compress_ratios;
 assert.equal(ratios.length, 46);
@@ -290,6 +289,45 @@ assert.equal(
   128,
 );
 
+// v0.35 rank-local capacity, admission and launch constraints.
+function fixedPool(name, tp = 8) {
+  const i = input(get(name), tp);
+  i.input_len = 4096;
+  i.kv_cache_memory_gb = 20;
+  i.serving.max_model_len = 8192;
+  return i;
+}
+const step = fixedPool("Step-5-Preview");
+const stepResult = combo(step);
+assert.deepEqual([brief(stepResult).P, brief(stepResult).D], [200, 162]);
+assert.equal(stepResult.runtime_meta.feasibility.required_blocks, 261);
+assert.equal(brief(combo({ ...step, input_len: 4097 })).P, 200);
+assert.throws(() => combo({ ...step, kv_cache_dtype: "fp8" }), /Step-5/);
+assert.throws(() => combo(fixedPool("Step-5-Preview", 2)), /KV 头/);
+assert.throws(() => combo(fixedPool("DeepSeek-V4-Flash", 16)), /TP=8/);
+assert.throws(() => combo(fixedPool("DeepSeek-V4.1-Flash", 16)), /TP=8/);
+const v41PP = fixedPool("DeepSeek-V4.1-Flash");
+v41PP.num_npus = 32;
+v41PP.serving.pipeline_parallel_size = 4;
+const stages41 = combo(v41PP).pp_stages;
+assert.equal(stages41[3].bytes_per_block, 7 * 131072 + 3 * 69632);
+assert.equal(stages41[0].num_blocks, Math.min(...stages41.map(s => s.local_num_blocks)));
+const swPP = fixedPool("Step-3.5-Flash", 4);
+swPP.num_npus = 8;
+Object.assign(swPP.serving, { pipeline_parallel_size: 2, max_num_batched_tokens: 1024, max_model_len: 32768 });
+assert.equal(combo(swPP).runtime_meta.feasibility.required_blocks, 344);
+for (const [name, blocks] of [["Ling-2.5-1T", 54], ["Ling-3.0-flash", 48], ["Qwen3-8B", 65]]) {
+  const i = fixedPool(name);
+  const stride = combo(i).bytes_per_block;
+  for (const n of [blocks - 1, blocks]) {
+    const f = combo({ ...i, kv_cache_memory_gb: n * stride / 2 ** 30 }).runtime_meta.feasibility;
+    assert.equal(f.required_blocks, blocks);
+    assert.equal(f.startup_fit, n === blocks);
+  }
+}
+const implicit = fixedPool("Qwen3-8B");
+delete implicit.serving.gpu_memory_utilization;
+assert.equal(combo(implicit).gpu_memory_utilization, 0.92);
 const solver = K.poolSolver;
 const aligned = [
   { kind: "full", blockSize: 640 },
@@ -297,8 +335,8 @@ const aligned = [
 ];
 // Scheduler._mamba_block_aligned_split + AscendMambaManager 的冷启动与续批。
 for (const [budget, tokens, chunks, allocated, gate] of [
-  [512, 512, 1, 5, 5], [512, 513, 2, 5, 8], [512, 641, 3, 9, 12],
-  [512, 1280, 4, 9, 12], [8192, 1280, 1, 6, 6], [8192, 1281, 2, 10, 13],
+  [512, 512, 1, 5, 5], [512, 513, 2, 5, 5], [512, 641, 3, 9, 9],
+  [512, 1280, 4, 9, 9], [8192, 1280, 2, 9, 9], [8192, 1281, 2, 10, 10],
 ]) {
   const a = solver.evalAdmissionAndChunkPeak(aligned, tokens, 0, { mnbts: budget, admOverheadDelta: 3 });
   assert.deepEqual([a.chunks, a.multi_chunk_peak, a.required], [chunks, allocated, gate]);
@@ -307,7 +345,7 @@ for (const truncate of [false, true]) {
   const pd = solver.solveMaxSingleSeqLenPD(aligned, 6, {
     mnbts: 8192, maxModelLen: 3000, admOverheadDelta: 3, needTruncate: truncate,
   });
-  assert.equal(pd.prefill.max_tokens, 1280 + Number(truncate));
+  assert.equal(pd.prefill.max_tokens, 640 + Number(truncate));
 }
 
 const groups = solver.buildV41Groups(128, 128, 11, true);
@@ -375,6 +413,13 @@ const expertTensor = [{ name: "model.layers.0.mlp.experts.0.up_proj.weight", dty
 assert.equal(total(shard(expertTensor, { ep: 24, numExperts: 128 })), 6 * 1024);
 assert.equal(total(shard([{ name: "mlp1.1.weight", dtype: "BF16", shape: [32, 64], bytes: 4096 }],
   { modelType: "internvl_chat" })), 4096);
+const vector = name => ({ name, shape: [128, 64], bytes: 16384, dtype: "BF16" });
+const tied = [vector("model.embed_tokens.weight"), vector("lm_head.weight")];
+assert.equal(total(shard(tied, { tieWordEmbeddings: true })), 2048);
+assert.deepEqual(shard(tied, { tieWordEmbeddings: true, ppPartition: [24, 24] }).stageBytes, [2048, 2048]);
+const visual = ["attn.qkv.weight", "ls1", "mlp.fc2.bias"].map(n => vector("vision_model.encoder.layers.0." + n));
+assert.equal(total(shard(visual, { visionHeads: 25 })), 3 * 16384);
+assert.equal(total(shard(visual, { visionHeads: 24 })), 2 * 16384 + 2048);
 const sliced = shard(weights, { ppPartition: [16, 32] });
 assert.equal(total(sliced), 48 * 2 ** 20);
 assert.deepEqual(sliced.stageBytes, [16 * 2 ** 20, 32 * 2 ** 20]);

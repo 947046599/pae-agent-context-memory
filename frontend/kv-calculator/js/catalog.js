@@ -201,6 +201,11 @@
     ] };
   }
 
+  function defaultIndexerDtype(device, variant) {
+    const key = (typeof variant === "string" ? variant : variantKey(variant || {})).toLowerCase();
+    return device === "950DT" && key === "eco-tech/glm-5.3-flash-w8a8-mxfp8" ? "fp8" : "auto";
+  }
+
   function defaultKvDtype(device, variant) {
     const key = (typeof variant === "string" ? variant : variantKey(variant || {})).toLowerCase();
     if (device === "950DT" && key === "eco-tech/glm-5.3-flash-w8a8-mxfp8") return "fp8";
@@ -373,7 +378,7 @@
   KVC.catalog = {
     QUANT_OPTIONS, MODEL_WHITELIST, OFFICIAL_VARIANTS,
     installOfficialVariants, patchGeneratedModels, synthCatalogEntry,
-    visibleFamilies, defaultKvDtype, variantKey, variantOptions, pickDefaultVariant,
+    visibleFamilies, defaultKvDtype, defaultIndexerDtype, variantKey, variantOptions, pickDefaultVariant,
     activeModelConfig, activeInnerConfig, capsFromModel,
   };
 })(globalThis);

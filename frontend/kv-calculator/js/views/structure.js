@@ -126,6 +126,8 @@
       modelType: String(cfg.model_type || ""),
       numKeyValueHeads: cfg.num_key_value_heads, numAttentionHeads: cfg.num_attention_heads,
       isMla: Boolean(cfg.kv_lora_rank || cfg.compress_ratios),
+      tieWordEmbeddings: Boolean(cfg.tie_word_embeddings),
+      visionHeads: KVC.catalog?.activeModelConfig(st.currentModel, st)?.vision_config?.num_attention_heads,
       // DSA CP：开 = wq_b 复制，关 = ÷TP（deepseek_v41/model.py:407）
       dsaCp: st.enableDsaCp !== false,
       useSequenceParallelMoe: Boolean(st.useSequenceParallelMoe),

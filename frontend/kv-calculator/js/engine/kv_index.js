@@ -145,15 +145,15 @@
 
     if (cfg.model_type === "glm5_next_text") {
       const spec = Math.max(0, Math.trunc(o.numSpeculativeTokens || 0));
-      const l = KVC.glm5Next.layout(cfg, tp, spec, kvB === 1 ? "fp8" : "bf16");
+      const l = KVC.glm5Next.layout(cfg, tp, spec, kvB === 1 ? "fp8" : "bf16", null, null, o.indexerKvDtype);
       const mla = sequences * tokens * l.mla_layers * l.mla_bytes_per_token;
       const kda = sequences * l.kda_layers * l.kda_state_bytes;
       const index = sequences * l.mla_layers * (Math.floor(tokens / cfg.index_kpool)
-        * cfg.index_head_dim * 2 + l.tail_page_bytes);
+        * l.index_row_bytes + l.tail_page_bytes);
       return build("glm5_next", mla + kda, index, [
         bytesRow("MLA", "稀疏层 × tokens × MLA 字节", mla),
         bytesRow("KDA", "线性层 × 单层状态", kda),
-        bytesRow("Indexer", "每 4 token 一个 BF16 向量，另含私有尾部", index),
+        bytesRow("Indexer", "每 4 token 一个索引向量，含量化比例和私有尾部", index),
       ], "按序列汇总逻辑大小，物理块对齐及组间复用由容量引擎计算。");
     }
 

@@ -400,16 +400,17 @@
           const swaHeld = num(swMeta.swa_held_per_group) || 0;
           const win = num(swMeta.window) || 512;
           const fullAlloc = bs > 0 ? Math.ceil(slotLen / bs) : 0;
-          const ohSym = overheadRt > 0 ? " + B_{\\text{lin}}" : "";
+          const ohSym = overheadRt > 0 ? " + B_{\\text{ring}}" : "";
           const ohNum = overheadRt > 0 ? ` + ${numTxt(overheadRt)}` : "";
           endDesc += ` 其中全量注意分组数 G_full = ${numTxt(fg)}，滑窗分组数 G_swa = ${numTxt(sg)}，单组滑窗当前持有 B_swa,1 = ${numTxt(swaHeld)} 块。`;
           endTexLines = [
             `B_{D,\\text{end}} = G_{\\text{full}} \\cdot \\left\\lceil \\frac{${slotTex}}{b} \\right\\rceil + G_{\\text{swa}} \\cdot B_{\\text{swa},1}${ohSym}`,
             `= ${numTxt(fg)} \\times ${numTxt(fullAlloc)} + ${numTxt(sg)} \\times ${numTxt(swaHeld)}${ohNum} = ${numTxt(dEnd)}`,
           ];
+          if (rm.step5_summary_bpt_per_rank) endDesc += " 每请求的环形缓存另占 1 块。";
           endSubnoteHtml = `每组滑窗窗口 ${numTxt(win)} tokens，每块 ${numTxt(bs)} tokens`
-            + (swMeta.kv_backing_mode === "v1_per_layer_scaled"
-              ? `；已按 V1 非共享池系数 ×${swMeta.kv_budget_scale} 折算可用块数` : "");
+            + (swMeta.kv_backing_mode === "per_layer_scaled"
+              ? `；已按非共享池系数 ×${swMeta.kv_budget_scale} 折算可用块数` : "");
         } else {
           const ohSym = overheadRt > 0 ? " + B_{\\text{lin}}" : "";
           const ohNum = overheadRt > 0 ? ` + ${numTxt(overheadRt)}` : "";

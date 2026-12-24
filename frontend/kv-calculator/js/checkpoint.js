@@ -572,6 +572,11 @@
     const name = t.name;
     if (mod === "vision") {
       if (opts.visionMode === "off") return ["off", Infinity];
+      // InternViT 在视觉头数不能均分时复制整层注意力。行并行偏置和层缩放始终复制。
+      if (name.includes("vision_model.encoder.") &&
+          ((name.includes(".attn.") && opts.visionHeads % tp) || /\.(ls1|ls2|fc2\.bias)$/.test(name))) {
+        return ["replicated", 1];
+      }
       // InternVL's projector and patch/position embeddings are ordinary torch modules.
       if (/(?:^|\.)(?:mlp1|vision_model\.embeddings)\./i.test(name)) return ["replicated", 1];
       if (/^glm5_next(_text)?$/.test(opts.modelType) && /(?:norm\d*|downsample)\./.test(name)) return ["replicated", 1];
@@ -594,6 +599,7 @@
 
   // 对磁盘 dtype 和加载后 dtype 不同的参数，保留 checkpoint 字节用于清单核对。
   function glm5ResidentBytes(name, numel, bytes) {
+    if (name.includes(".indexer.k_norm.")) return numel * 4;
     if (/\.indexer\.wk\.weight_scale(?:_inv)?$/.test(name)) return 0;
     if (/\.indexer\.(wk\.weight|index_kpool_compress_gate)$/.test(name)) return numel * 2;
     if (/\.[qkv]_conv1d\.weight$/.test(name)) return numel * (4 + 2); // FP32 参数 + 合并 BF16 常驻副本
@@ -626,6 +632,8 @@
       const mtp = isMtpTensor(t.name, mainLayers) || (flash && t.name === "rot.weight");
       if (mtp && !enableMtp) continue;
       const mod = classifyTensor(t.name);
+      // Tied output is backed by embed_tokens. PP counts the last-stage copy below.
+      if (!mtp && opts.tieWordEmbeddings && mod === "lm_head" && t.name.endsWith("lm_head.weight")) continue;
       const category = mtp ? "MTP" : mod;
       let shardKind = shardKindFor(category, mod, isMoe, tp, ep,
         {

@@ -286,7 +286,10 @@
 
     // Check ①: full_sequence_must_fit (kv_cache_manager.py:508-524)
     const aligned = groups.find(g => g.alignGroups);
-    const initialExtra = aligned && !shLen ? 0 : admOverheadDelta;
+    const stateBlock = aligned?.blockSize || 0;
+    const checkpoint = aligned?.prefillCheckpoint && !spec;
+    const initialExtra = aligned && !shLen
+      ? (checkpoint && fullPrompt > stateBlock ? aligned.alignGroups : 0) : admOverheadDelta;
     let check1 = initialExtra;
     for (const g of groups) {
       const cnt = Math.max(1, Math.trunc(g.count || 1));
@@ -305,12 +308,13 @@
     const privPrompt = Math.max(0, fullPrompt - cachedTokens);
     const idleBudget = mnbts > 0 ? Math.max(1, mnbts - draftSlots) : privPrompt;
     let chunk1Main = Math.min(privPrompt, idleBudget);
-    const stateBlock = aligned?.blockSize || 0;
     if (stateBlock && !spec && chunk1Main >= stateBlock) {
-      chunk1Main -= chunk1Main % stateBlock;
+      if (chunk1Main < privPrompt) chunk1Main -= chunk1Main % stateBlock;
+      else if (!checkpoint && privPrompt > stateBlock) chunk1Main = Math.floor((privPrompt - 1) / stateBlock) * stateBlock;
     }
     const chunk1Need = mml > 0 ? Math.min(Math.max(0, mml - cachedTokens), chunk1Main + spec) : chunk1Main + spec;
-    let check2 = initialExtra;
+    const firstChunkExtra = checkpoint && chunk1Main < privPrompt && !shLen ? 0 : initialExtra;
+    let check2 = firstChunkExtra;
     for (const g of groups) {
       const cnt = Math.max(1, Math.trunc(g.count || 1));
       if (g.kind === "full" || g.kind === "swa") {
@@ -327,14 +331,18 @@
       : privPrompt;
     // Scheduler._mamba_block_aligned_split stops at the last cacheable boundary.
     const splitAlign = stateBlock && !spec && stepBudget >= stateBlock;
+    // Reserve the last token for logits. At an exact multiple the final chunk
+    // is a whole block, unless the backend can export a checkpoint internally.
+    const lastBudget = stepBudget;
     if (splitAlign) stepBudget -= stepBudget % stateBlock;
-    const tail = splitAlign ? privPrompt % stateBlock : 0;
+    const tail = splitAlign && !checkpoint && privPrompt ? (privPrompt - 1) % stateBlock + 1 : 0;
     // A sub-block prefill budget must stop at every state boundary. For example,
     // block=640 and budget=512 split 1280 tokens into 512,128,512,128.
     const subBlock = stateBlock && !spec && stepBudget < stateBlock && stepBudget > 0;
     const perBlock = subBlock ? cdiv(stateBlock, stepBudget) : 0;
     const totalChunks = subBlock
       ? Math.floor(privPrompt / stateBlock) * perBlock + cdiv(privPrompt % stateBlock, stepBudget)
+      : checkpoint && privPrompt ? 1 + cdiv(Math.max(0, privPrompt - lastBudget), stepBudget)
       : privPrompt ? cdiv(privPrompt - tail, stepBudget) + Number(tail > 0) : 0;
     function chunkEnd(k) {
       if (k <= 0) return cachedTokens;
@@ -353,10 +361,11 @@
       const need = mml > 0 ? Math.min(mml, needRaw) : needRaw;
       const proc = asyncOn ? Math.max(0, computed - prevStep) : computed;
 
-      // AscendMambaManager adds one check-only block per group on continuation.
+      // 本地续算的 computed 已包含在 local_hit_tokens 中。仅跨状态页时保留上一页。
       let stepBlocks = aligned && !spec
-        ? (k === 1 ? initialExtra : aligned.alignGroups * (1 + Number(computed % stateBlock === 0)))
+        ? (k === 1 ? firstChunkExtra : aligned.alignGroups * Number(computed % stateBlock === 0))
         : admOverheadDelta;
+      if (checkpoint && isLast && k > 1 && step > stateBlock) stepBlocks += aligned.alignGroups;
       for (const g of groups) {
         const cnt = Math.max(1, Math.trunc(g.count || 1));
         if (g.kind === "full") {
@@ -373,8 +382,7 @@
           stepBlocks += cnt * Math.max(0, Math.trunc(g.blocks || 0));
         }
       }
-      const checkOnly = k > 1 && aligned && !spec ? aligned.alignGroups : 0;
-      allocationPeak = Math.max(allocationPeak, stepBlocks - checkOnly);
+      allocationPeak = Math.max(allocationPeak, stepBlocks);
       return stepBlocks;
     }
 
@@ -650,7 +658,7 @@
     return lo;
   }
 
-  // align 在整块末尾可省去尾批，整块与带尾批的准入开销分别单调。
+  // align 下分别搜索整块与带尾批的边界。
   // 先搜索可行的最大整块，再检查紧接着的尾段。P 节点可能截去最后一个输入 token。
   function maxPrefillLength(limit, groups, spec, truncate, fits) {
     const block = !spec && groups.find(g => g.alignGroups)?.blockSize;
@@ -696,7 +704,7 @@
       const held = evalPrefillResidentBlocks(groups, effL, 0).total;
       return { adm, held };
     }
-    // A block-aligned last chunk may need fewer pages than a split tail.
+    // Resolve the aligned and partial-block cases separately.
     const pMax = maxPrefillLength(upperBound, groups, spec, needTruncate, (L) => {
       const m = pMetrics(L);
       return m.adm <= U && m.held <= U;

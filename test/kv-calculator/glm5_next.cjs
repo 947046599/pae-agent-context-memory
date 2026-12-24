@@ -74,7 +74,7 @@ for (const [tp, s, dt, state, size, bytes, n] of [
   assert.deepEqual([l.kda_state_bytes, c.block_size, c.bytes_per_block, c.num_blocks], [state, size, bytes, n]);
   assert.deepEqual(l.kda_groups, [12, 11, 11]);
   assert.deepEqual([result.kv_group_size, result.num_linear_groups, result.qk_rope_head_dim], [12, 3, 0]);
-  assert.equal(c.runtime_meta.feasibility.required_blocks, Math.ceil(1048576 / size) + 1 + 3 * (2 + s));
+  assert.equal(c.runtime_meta.feasibility.required_blocks, Math.ceil(1048576 / size) + 2 + 3 * (2 + s));
   assert.equal(l.mla_layers, s ? 12 : 11);
   assert.equal(l.mtp_layers, Number(s > 0));
   assert.equal(c.runtime_meta.rank_page_bytes_per_token, bytes / size);
@@ -117,6 +117,20 @@ for (const tokens of [3, 4, 5]) {
   assert.equal(r.indexBytes, 11 * (4096 + (tokens < 4 ? 0 : 256)));
   assert.equal(r.kvBytes, 11 * tokens * 1024 + 34 * 542720);
 }
+for (const v of variants) {
+  for (const s of [0, 5]) {
+    for (const indexer of ["auto", "int8", "fp8"]) {
+      const i = { ...sample(8, s, "fp8"), weight_repo: C.variantKey(v),
+        model_config: C.activeModelConfig(model, { currentVariant: v }), indexer_kv_dtype: indexer };
+      const c = combo(i), page = indexer === "auto" ? 73728 : 46080;
+      const stride = 12 * 1152 * 528 + (s ? 12 : 11) * page;
+      assert.equal(c.glm5_next_layout.small_page_bytes, page);
+      assert.equal(c.bytes_per_block, stride);
+      assert.equal(c.num_blocks, Math.floor(20 * 2 ** 30 / stride));
+    }
+  }
+}
+assert.throws(() => combo({ ...sample(), indexer_kv_dtype: "mxfp4" }), /KPool/);
 const hot = combo({ ...x, input_len: 1280, output_len: 0, defaults: { prefix_cache_hit_rates: [0, 1] } });
 assert.equal(hot.effective_concurrency.sweep.at(-1).peak_held_blocks, 4);
 assert.equal(combo({ ...x, enable_prefix_caching: false }).overhead_blocks, 4);

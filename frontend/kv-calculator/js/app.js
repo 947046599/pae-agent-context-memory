@@ -43,7 +43,7 @@
       ],
       title: "V4.1 的 packed 布局取决于设备能力。V4 在 A5 上显式选择 bf16 时使用 BF16 页表。" },
     { key: "indexer_kv_dtype", label: "DSA 索引精度", type: "select",
-      options: ["auto", "int8", "fp8", "mxfp4"] },
+      options: ["auto", "bf16", "int8", "fp8", "mxfp4"] },
     { key: "device_type", label: "芯片选择", type: "select", options: ["A2", "A3", "950PR", "950DT"] },
     { key: "npu_hbm_gb", label: "芯片显存 (GiB)", type: "number", min: 1, step: 0.01,
       title: "默认填写标称容量。填写运行时可见总显存时，请勾选下方选项以免重复扣除系统预留。" },
@@ -141,6 +141,7 @@
     el("f-max_model_len").addEventListener("input", () => { state.manualLength = true; });
     el("f-npu_hbm_gb").addEventListener("input", () => { state.manualHbm = true; });
     // 芯片选择变化时,芯片显存跟随该芯片的标称值(可再手改)
+    el("f-indexer_kv_dtype").addEventListener("change", () => { state.manualIndexerDtype = true; });
     el("f-kv_cache_dtype").addEventListener("change", () => { state.manualKvDtype = true; });
     const devNode = el("f-device_type");
     if (devNode) devNode.addEventListener("change", syncChipHbm);
@@ -350,10 +351,19 @@
     const node = el("f-kv_cache_dtype");
     const flash = state.currentModel?.name === "GLM-5.3-Flash";
     const lightning = state.currentModel && KVC.common.hasLightningIndexer(modelInnerConfig(state.currentModel));
-    el("fw-indexer_kv_dtype").style.display = lightning ? "" : "none";
-    el("f-indexer_kv_dtype").disabled = !lightning;
+    const indexer = el("f-indexer_kv_dtype");
+    const step5 = modelInnerConfig(state.currentModel)?.model_type === "step5";
+    el("fw-indexer_kv_dtype").style.display = lightning || flash ? "" : "none";
+    indexer.disabled = !(lightning || flash);
+    for (const item of Array.from(indexer.options || [])) {
+      item.hidden = item.disabled = flash ? item.value === "mxfp4" : item.value === "bf16";
+    }
+    if (flash && !state.manualIndexerDtype) {
+      indexer.value = C.defaultIndexerDtype(el("f-device_type").value, state.currentVariant);
+    }
     el("f-input_len").title = flash ? "请输入文字和图像 token 总数，模板开销另计" : "";
     for (const item of Array.from(node.options || [])) {
+      if (item.value === "fp8") item.hidden = item.disabled = step5;
       if (item.value === "int8") item.hidden = item.disabled = !(flash || lightning);
     }
     if (!state.manualKvDtype) {
@@ -434,6 +444,7 @@
     const serving = d.serving || {};
     // 量化格式 / 专家量化跟着权重仓库走(见 applyVariantInfo),不再有输入框
     state.manualKvDtype = false;
+    state.manualIndexerDtype = false;
     el("f-indexer_kv_dtype").value = d.indexer_kv_dtype ?? serving.indexer_kv_dtype
       ?? (d.enable_sparse_li_c8 ? "int8" : "auto");
     el("f-device_type").value = deviceDisplay(d.device_type);
@@ -455,9 +466,9 @@
       node.value = (v !== undefined && v !== null) ? v : "";
     }
     // 两个字段不取模型参考部署值：
-    //   · gpu_memory_utilization 默认固定 0.9
+    //   · 常规 KV 使用 CacheConfig 默认值；GLM-5.3 官方部署示例显式使用 0.9。
     //   · max_model_len 默认取 config.json 的 max_position_embeddings
-    el("f-gpu_memory_utilization").value = "0.9";
+    el("f-gpu_memory_utilization").value = m.name === "GLM-5.3-Flash" ? "0.9" : "0.92";
     // NPU graph 张数 / CANN+PTA+算子预估:默认 5 张 / 1 GiB
     el("f-aclgraph_count").value = "5";
     el("f-cann_gb").value = "1";
@@ -641,6 +652,7 @@
       hbm_is_visible: el("f-hbm_is_visible").checked,
       weight_repo: variantKey(state.currentVariant),
       manual_kv_dtype: Boolean(state.manualKvDtype),
+      manual_indexer_dtype: Boolean(state.manualIndexerDtype),
       num_npus: Math.ceil(world / diesPerCard),
       input_len: state.promptTokens,
       output_len: numFromForm("output_len"),
@@ -1013,6 +1025,7 @@
       numKeyValueHeads: cfg.num_key_value_heads, numAttentionHeads: cfg.num_attention_heads,
       isMla: Boolean(cfg.kv_lora_rank || cfg.compress_ratios),
       tieWordEmbeddings: Boolean(cfg.tie_word_embeddings),
+      visionHeads: C.activeModelConfig(m, state)?.vision_config?.num_attention_heads,
       ppPartition: pp > 1 ? KVC.pp.resolvePartition(o.partition, cfg.num_hidden_layers, pp) : null,
       tp: tp,
       ep: ep,
@@ -1214,10 +1227,11 @@
     if (data.max_model_len != null) state.manualLength = true;
     if (data.indexer_kv_dtype != null) {
       const indexer = el("f-indexer_kv_dtype");
-      if (indexer.disabled || !Array.from(indexer.options).some(o => o.value === data.indexer_kv_dtype)) {
+      if (indexer.disabled || !Array.from(indexer.options).some(o => !o.disabled && o.value === data.indexer_kv_dtype)) {
         throw new Error("当前模型不支持索引精度 " + data.indexer_kv_dtype);
       }
       indexer.value = data.indexer_kv_dtype;
+      state.manualIndexerDtype = true;
     }
     if (data.kv_cache_dtype != null) {
       const dtype = String(data.kv_cache_dtype);

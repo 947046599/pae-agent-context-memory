@@ -28,6 +28,10 @@
           && global.KVC?.catalog?.defaultKvDtype) {
         input.kv_cache_dtype = global.KVC.catalog.defaultKvDtype(input.device_type, input.weight_repo);
       }
+      if (input.model === "GLM-5.3-Flash" && !input.manual_indexer_dtype && input.weight_repo
+          && global.KVC?.catalog?.defaultIndexerDtype) {
+        input.indexer_kv_dtype = global.KVC.catalog.defaultIndexerDtype(input.device_type, input.weight_repo);
+      }
       if (!input.manual_hbm) delete input.npu_hbm_override_gb;
     }
     for (const k of ["num_npus", "input_len", "output_len", "npu_hbm_override_gb", "kv_cache_memory_gb"]) {
@@ -37,7 +41,7 @@
       if (args[k] != null) input[k] = args[k];
     }
     for (const k of ["tp", "max_model_len", "max_num_seqs", "max_num_batched_tokens",
-      "gpu_memory_utilization", "num_speculative_tokens", "block_size"]) {
+      "gpu_memory_utilization", "num_speculative_tokens", "block_size", "async_scheduling_depth"]) {
       if (args[k] != null) serving[k] = Number(args[k]);
     }
     if (args.async_scheduling != null) serving.async_scheduling = args.async_scheduling;

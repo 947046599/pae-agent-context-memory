@@ -37,7 +37,7 @@
 
   function isV41(profile) {
     const mt = String(dget(profile, "model_type", null) || "").toLowerCase();
-    if (mt === "deepseek_v41") return true;
+    if (["deepseek_v41", "deepseek_v41_text", "deepseek_v4.1", "deepseek_v4.1_text"].includes(mt)) return true;
     const arch = dget(profile, "architectures", null);
     return Array.isArray(arch) && arch.some((a) => String(a).includes("V41"));
   }
@@ -173,6 +173,38 @@
     });
   }
 
+  // Ascend _get_worker_layer_tuples projects padded scheduler groups onto each PP worker.
+  function projectWorkerSlots(profile, globalSlots, spec) {
+    const { start, end, last } = profile._pp_stage;
+    const sources = globalSlots.filter(s => start <= s.layer && s.layer < end);
+    const width = globalSlots.length;
+    const windows = [];
+    for (let i = start; i < end; i++) {
+      windows.push({ layer: i - start, capacity: globalSlots[i % width].capacity, has_state: false });
+    }
+    if (last && spec > 0) {
+      for (let i = 0; i < profile._pp_draft_layers; i++) {
+        windows.push({ layer: end - start + i, capacity: globalSlots[i % width].capacity, has_state: false });
+      }
+    }
+    // A stage with only SWA specs keeps one independent slot per layer.
+    if (!sources.length) return windows;
+    const slots = sources.map(s => ({ ...s, layer: s.layer - start }));
+    function overlay(i, page) {
+      if (!slots[i]) slots[i] = { ...page };
+      else slots[i].capacity = Math.max(slots[i].capacity, page.capacity);
+    }
+    sources.filter(s => s.has_state).forEach((s, i) => overlay(i, s));
+    const columns = new Map();
+    for (const page of windows) {
+      const group = start + page.layer >= end ? "draft" : Math.floor((start + page.layer) / width);
+      const index = columns.get(group) || 0;
+      overlay(index, page);
+      columns.set(group, index + 1);
+    }
+    return slots;
+  }
+
   function v41kvLayout(profile, defaults, blockSize, seqLen, opts) {
     if (opts === undefined) opts = {};
     const kvCacheDtype = "kvCacheDtype" in opts ? opts.kvCacheDtype : "auto";
@@ -187,8 +219,10 @@
     const window = Math.trunc(dget(profile, "sliding_window", null) || 128);
     const nL = Math.trunc(dget(profile, "num_hidden_layers", null) || 40);
     const ratios = _ratios(profile);
-    const draft = Math.max(0, ratios.length - nL);
-    const slots = v41TupleCapacities(profile, bs, kvCacheDtype, deviceFamily);
+    const draft = profile._pp_draft_layers ?? Math.max(0, ratios.length - nL);
+    const slots = profile._pp_global_slots
+      ? projectWorkerSlots(profile, profile._pp_global_slots, spec)
+      : v41TupleCapacities(profile, bs, kvCacheDtype, deviceFamily);
     const tuples = slots.length || 4;
     const tupleCap = slots.reduce((a, s) => Math.max(a, s.capacity), 0);
     const pool = slots.reduce((a, s) => a + s.capacity, 0);
