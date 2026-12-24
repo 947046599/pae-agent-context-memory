@@ -14,13 +14,23 @@ function memoryStorage(seed) {
 
 function fakeDb() {
   const rows = new Map();
+  const archives = new Map();
   return {
     rows,
+    archives,
     openDb: async () => ({ name: 'fake' }),
     loadRows: async () => Array.from(rows.values()).map((r) => JSON.parse(JSON.stringify(r))),
     writeRows: async (_db, put, del) => {
       for (const row of put) rows.set(row.id, JSON.parse(JSON.stringify(row)));
       for (const id of del) rows.delete(id);
+    },
+    loadArchive: async (_db, id) => (archives.get(String(id)) || []).map((x) => JSON.parse(JSON.stringify(x))),
+    appendArchive: async (_db, id, items) => {
+      const key = String(id);
+      archives.set(key, (archives.get(key) || []).concat(JSON.parse(JSON.stringify(items))));
+    },
+    deleteArchive: async (_db, ids) => {
+      for (const id of Array.isArray(ids) ? ids : [ids]) archives.delete(String(id));
     },
   };
 }
@@ -142,6 +152,36 @@ const rowOf = (over) => ({
   assert.equal(called, 1, '忽略自己发出的通知');
   repo.close();
   assert.equal(FakeChannel.instances[0].closed, true);
+}
+
+// 只读原文归档：按对话追加/读取/删除；删对话时归档一起清理；无 IndexedDB 时归档留在内存
+{
+  const db = fakeDb();
+  const repo = createConversationRepository({
+    storage: memoryStorage(), sid, openDb: db.openDb, loadRows: db.loadRows, writeRows: db.writeRows,
+    loadArchive: db.loadArchive, appendArchive: db.appendArchive, deleteArchive: db.deleteArchive,
+    window: null, localStorage: null,
+  });
+  await repo.open();
+  assert.deepEqual(await repo.loadArchive('conv-a'), [], '没有归档返回空数组');
+  assert.equal(await repo.appendArchive('conv-a', []), 0, '空归档不写');
+  assert.equal(await repo.appendArchive('conv-a', [{ role: 'user', content: '旧问题一' }]), 1);
+  assert.equal(await repo.appendArchive('conv-a', [{ role: 'user', content: '旧问题二' }]), 1);
+  assert.deepEqual((await repo.loadArchive('conv-a')).map((m) => m.content), ['旧问题一', '旧问题二'], '追加不覆盖旧归档');
+  assert.deepEqual(await repo.loadArchive('conv-b'), [], '归档按对话 id 隔离');
+  await repo.removeArchive('conv-a');
+  assert.deepEqual(await repo.loadArchive('conv-a'), [], '删除归档后读不到');
+
+  await repo.appendArchive('conv-del', [{ role: 'user', content: '将被删除' }]);
+  await repo.flush([], ['conv-del']);
+  assert.deepEqual(await repo.loadArchive('conv-del'), [], '对话记录被删时归档一起清理');
+
+  const memRepo = createConversationRepository({ storage: memoryStorage(), sid, openDb: async () => null, window: null, localStorage: null });
+  await memRepo.open();
+  await memRepo.appendArchive('m1', [{ role: 'user', content: '内存归档' }]);
+  assert.deepEqual((await memRepo.loadArchive('m1')).map((m) => m.content), ['内存归档'], '降级模式内存归档可读');
+  await memRepo.removeArchive('m1');
+  assert.deepEqual(await memRepo.loadArchive('m1'), [], '降级模式归档可删');
 }
 
 console.log('test/agent/conversation_repository.js 通过');

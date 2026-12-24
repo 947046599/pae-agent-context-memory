@@ -211,7 +211,71 @@ async function main() {
       throw new Error('B 标签页刷新后历史列表不是 3 条');
     }
 
-    console.log('跨标签页存档验收通过：A 启动对话 1 条 → 新建后 2 条 → B 读到 2 条并选中最新 → B 新建后 A 自动变 3 条 → B 刷新仍恢复原对话');
+    // 只读原文归档：写入一条归档后刷新，归档条可展开查看；归档不混入会话 items（不进模型上下文）
+    const archiveConvId = await evalJS(cdpB, `(async () => {
+      const convId = sessionStorage.getItem('paeAgent:activeConv') || '';
+      if (!convId) return '';
+      await new Promise((resolve, reject) => {
+        const req = indexedDB.open('paeAgentStore');
+        req.onerror = () => reject(req.error || new Error('打开 IndexedDB 失败'));
+        req.onsuccess = () => {
+          const db = req.result;
+          try {
+            const tx = db.transaction('archives', 'readwrite');
+            tx.objectStore('archives').put({
+              id: convId,
+              items: [
+                { role: 'user', content: '归档里的旧问题' },
+                { role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: '归档里的旧回答 41200' }] },
+              ],
+              updatedAt: Date.now(),
+            });
+            tx.oncomplete = () => { db.close(); resolve(true); };
+            tx.onerror = () => { db.close(); reject(tx.error || new Error('写归档失败')); };
+          } catch (e) { try { db.close(); } catch (e2) {} reject(e); }
+        };
+      });
+      return convId;
+    })()`, true);
+    if (!archiveConvId) throw new Error('B 标签页没有当前对话 id，无法验收归档');
+    await cdpB.send('Page.reload');
+    if (!await waitFor(cdpB, READY, 20_000)) throw new Error('B 标签页写入归档后刷新未就绪');
+    if (!await waitFor(cdpB, `(() => {
+      const bar = document.querySelector('#chatMount .pae-archive-bar');
+      return !!(bar && bar.classList.contains('on') && /2 条消息/.test(bar.textContent || ''));
+    })()`, 6000)) {
+      throw new Error('归档提示条没有显示「已归档 2 条消息」');
+    }
+    const archiveBarText = await evalJS(cdpB, `(document.querySelector('#chatMount .pae-archive-text') || {}).textContent || ''`);
+    if (!/只读/.test(archiveBarText)) throw new Error('归档提示没有标明只读：' + archiveBarText);
+    await evalJS(cdpB, `(() => { document.querySelector('#chatMount .pae-archive-toggle').click(); return true; })()`);
+    if (!await waitFor(cdpB, `(() => {
+      const box = document.querySelector('#chatMount .pae-archive-box');
+      return !!(box && box.classList.contains('on') && /归档里的旧回答 41200/.test(box.textContent || ''));
+    })()`, 4000)) {
+      throw new Error('展开归档后没有看到旧回答原文');
+    }
+    const archiveBoxText = await evalJS(cdpB, `(document.querySelector('#chatMount .pae-archive-box') || {}).textContent || ''`);
+    if (!/归档里的旧问题/.test(archiveBoxText)) throw new Error('展开归档后没有看到旧问题原文');
+    const convItemsCount = await evalJS(cdpB, `(async () => new Promise((resolve, reject) => {
+      const req = indexedDB.open('paeAgentStore');
+      req.onerror = () => reject(req.error || new Error('打开 IndexedDB 失败'));
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction('conversations', 'readonly');
+        const all = tx.objectStore('conversations').getAll();
+        all.onsuccess = () => {
+          const rows = all.result || [];
+          db.close();
+          const row = rows.find((r) => r.id === ${JSON.stringify(archiveConvId)});
+          resolve(row && Array.isArray(row.items) ? row.items.length : -1);
+        };
+        all.onerror = () => { db.close(); reject(all.error || new Error('读会话失败')); };
+      };
+    }))()`, true);
+    if (convItemsCount !== 0) throw new Error('归档内容混进了会话 items（应保持 0 条）');
+
+    console.log('跨标签页与归档验收通过：A 启动对话 1 条 → 新建后 2 条 → B 读到 2 条并选中最新 → B 新建后 A 自动变 3 条 → B 刷新仍恢复原对话 → 归档条显示并可展开只读原文，且不进入会话 items');
   } catch (err) {
     failed = 1;
     console.error('跨标签页存档验收失败：' + (err && err.message ? err.message : err));

@@ -161,6 +161,7 @@ let remoteReloadPending = false;
 let remoteReloadPromise = null;
 let turnBusy = false;
 let conversationsUiHook = null;
+let archiveUiHook = null;
 
 function activeModelName() {
   return String(configuredModel || 'default').trim() || 'default';
@@ -389,6 +390,22 @@ function handleStoreFlushError() {
   setStorageNotice('本地存储写入失败：刷新后可能丢失最新内容，请检查浏览器存储设置。');
 }
 
+/** 把被裁掉的旧轮次原文追加到只读归档（不进入模型上下文）；归档失败不影响压缩与回答。 */
+async function archiveTrimmedItems(convId, items) {
+  if (!convId || !Array.isArray(items) || !items.length || !storeRepo) return;
+  try {
+    await storeRepo.appendArchive(convId, items);
+    if (archiveUiHook) archiveUiHook(convId);
+  } catch (e) {
+    /* 归档失败不阻断对话 */
+  }
+}
+
+async function removeConversationArchive(convIds) {
+  if (!storeRepo) return;
+  try { await storeRepo.removeArchive(convIds); } catch (e) { /* 清理失败不影响对话 */ }
+}
+
 /** 把待写对话与待删 id 串行提交到 IndexedDB；写入期间的新改动合并到下一轮。 */
 function scheduleStoreFlush(forceAll) {
   if (storeMode !== 'idb' || !storeRepo) return;
@@ -511,17 +528,21 @@ function syncChatTurnView() {
   conv.history = chatHistory;
 }
 
-function finishChatTurn() {
+async function finishChatTurn() {
   const conv = currentConversation();
   if (!conv) return;
-  const before = historyFromItems(conv.items || []).length;
-  conv.items = trimAgentItems(conv.items || [], contextCaps().history);
+  const beforeItems = Array.isArray(conv.items) ? conv.items : [];
+  const before = historyFromItems(beforeItems).length;
+  const trimmedItems = trimAgentItems(beforeItems, contextCaps().history);
+  const removedItems = beforeItems.slice(0, Math.max(0, beforeItems.length - trimmedItems.length));
+  conv.items = trimmedItems;
   syncCurrentSkillsFromHistory(conv);
   chatHistory = historyFromItems(conv.items);
   conv.history = chatHistory;
   adjustSummaryOnTrim(Math.max(0, before - chatHistory.length));
   fetchScratch = ageFetchScratch(fetchScratch, fetchTouchedThisTurn);
   persistSession();
+  if (removedItems.length) await archiveTrimmedItems(conv.id, removedItems);
 }
 
 function adjustSummaryOnTrim(dropped) {
@@ -629,6 +650,7 @@ async function compactHistoryWithSummary() {
     chatHistory = historyFromItems(conv.items);
     conv.history = chatHistory;
     persistSession();
+    await archiveTrimmedItems(conv.id, toSummarizeItems);
     return true;
   } catch (e) {
     return false;
@@ -686,16 +708,19 @@ async function cleanupStorageToFit() {
         c.summary = {
           ...result.summary, covered: plan.coveredTarget, mode: result.mode, updatedAt: Date.now(),
         };
-    storeDirtyIds.add(c.id);
+        storeDirtyIds.add(c.id);
         target = c;
         break;
       }
     }
     if (!target) break;
     if (target.id === activeConvId) { skipped.add(target.id); continue; }
+    const turnsBefore = splitAgentTurns(target.items || []);
+    const removedItems = turnsBefore.length ? turnsBefore[0] : [];
     if (!dropOneCoveredTurn(target)) { skipped.add(target.id); continue; }
     syncStoredSkillsFromHistory(target);
     storeDirtyIds.add(target.id);
+    await archiveTrimmedItems(target.id, removedItems);
     res = writeSessionNow();
     storageState.lastResult = res;
     if (res.ok) {
@@ -720,6 +745,7 @@ async function cleanupStorageToFit() {
       conversations = conversations.filter((c) => c.id !== victim.id);
       storeRemovedIds.add(victim.id);
       storeDirtyIds.delete(victim.id);
+      await removeConversationArchive(victim.id);
       evicted.push(victim.title || '新对话');
       res = writeSessionNow();
       storageState.lastResult = res;
@@ -777,11 +803,13 @@ async function ensureTurnFitsBudget(questionText, onCompacting) {
       const groups = splitAgentTurns(conv.items || []);
       if (groups.length <= 1) break;
       const before = historyFromItems(conv.items).length;
+      const removedItems = groups[0] || [];
       conv.items = groups.slice(1).flat();
       syncCurrentSkillsFromHistory(conv);
       chatHistory = historyFromItems(conv.items);
       conv.history = chatHistory;
       dropped += Math.max(0, before - chatHistory.length);
+      await archiveTrimmedItems(conv.id, removedItems);
       tokens = tokenEstimate();
     }
     if (dropped) adjustSummaryOnTrim(dropped);
@@ -1984,11 +2012,24 @@ function ensureChatInputStyle() {
     '#chatMount .pae-chat.hist-open .pae-chat-history{display:flex;}',
     '#chatMount .pae-chat.hist-open .pae-chat-hint,',
     '#chatMount .pae-chat.hist-open .pae-chat-storage,',
+    '#chatMount .pae-chat.hist-open .pae-archive-bar,',
+    '#chatMount .pae-chat.hist-open .pae-archive-box,',
     '#chatMount .pae-chat.hist-open .pae-chat-log,',
     '#chatMount .pae-chat.hist-open .pae-chat-form{display:none;}',
     '#chatMount .pae-chat-storage{display:none;margin:0 12px 8px;padding:7px 10px;border:1px solid rgba(217,119,6,.38);border-radius:8px;',
     '  background:rgba(217,119,6,.08);color:var(--fg2);font-size:12px;line-height:1.45;flex:none;}',
     '#chatMount .pae-chat-storage.on{display:block;}',
+    '#chatMount .pae-archive-bar{display:none;align-items:center;justify-content:space-between;gap:8px;margin:8px 12px 0;padding:6px 10px;flex:none;',
+    '  border:1px dashed var(--bd);border-radius:8px;background:var(--bg1);color:var(--fg2);font-size:11.5px;line-height:1.4;}',
+    '#chatMount .pae-archive-bar.on{display:flex;}',
+    '#chatMount .pae-archive-toggle{flex:none;border:0;background:transparent;color:var(--acc);font-size:11.5px;cursor:pointer;padding:2px 5px;border-radius:6px;}',
+    '#chatMount .pae-archive-toggle:hover{background:var(--bg2);}',
+    '#chatMount .pae-archive-box{display:none;flex:none;max-height:40%;overflow:auto;margin:6px 12px 0;padding:8px 10px;',
+    '  border:1px solid var(--bd);border-radius:8px;background:var(--bg1);}',
+    '#chatMount .pae-archive-box.on{display:block;}',
+    '#chatMount .pae-archive-note{font-size:11px;color:var(--fg3);margin-bottom:6px;}',
+    '#chatMount .pae-archive-box .pae-chat-msg{margin:0 0 8px;opacity:.82;}',
+    '#chatMount .pae-archive-box .pae-chat-msg:last-child{margin-bottom:0;}',
     '#chatMount .pae-chat-form{display:flex;flex-direction:column;align-items:stretch;gap:6px;padding:8px 12px 10px;}',
     '#chatMount .pae-chat-input-row{display:flex;gap:8px;align-items:flex-end;min-width:0;}',
     '#chatMount .pae-ctx-row{display:flex;align-items:center;min-height:20px;}',
@@ -2045,6 +2086,13 @@ function mount() {
   const wrap = el('div', 'pae-chat');
   const hint = el('div', 'pae-chat-hint', '可问负载分析、显存或调度。聚合结果会发给外网模型分析。');
   const storageNote = el('div', 'pae-chat-storage');
+  const archiveBar = el('div', 'pae-archive-bar');
+  const archiveText = el('span', 'pae-archive-text', '');
+  const archiveToggle = el('button', 'pae-archive-toggle', '查看原文');
+  archiveToggle.type = 'button';
+  archiveBar.appendChild(archiveText);
+  archiveBar.appendChild(archiveToggle);
+  const archiveBox = el('div', 'pae-archive-box');
   const log = el('div', 'pae-chat-log');
   const form = el('div', 'pae-chat-form');
   const box = document.createElement('textarea');
@@ -2110,6 +2158,8 @@ function mount() {
   form.appendChild(inputRow);
   wrap.appendChild(hint);
   wrap.appendChild(storageNote);
+  wrap.appendChild(archiveBar);
+  wrap.appendChild(archiveBox);
   wrap.appendChild(log);
   wrap.appendChild(form);
   wrap.appendChild(histPanel);
@@ -2197,6 +2247,62 @@ function mount() {
     }
   }
 
+  let archiveState = { convId: '', items: null, expanded: false, seq: 0 };
+
+  function renderArchivePanel() {
+    const msgs = historyFromItems(archiveState.items || []);
+    if (!msgs.length) {
+      archiveBar.classList.remove('on');
+      archiveBox.classList.remove('on');
+      return;
+    }
+    archiveBar.classList.add('on');
+    archiveText.textContent = '更早 ' + msgs.length + ' 条消息已归档（只读，不发送给模型）';
+    archiveToggle.textContent = archiveState.expanded ? '收起' : '查看原文';
+    archiveToggle.setAttribute('aria-expanded', archiveState.expanded ? 'true' : 'false');
+    archiveBox.innerHTML = '';
+    archiveBox.classList.toggle('on', archiveState.expanded);
+    if (!archiveState.expanded) return;
+    archiveBox.appendChild(el('div', 'pae-archive-note', '以下为已归档的原文，只读，不进入模型上下文。'));
+    const md = window.PA && window.PA.md;
+    for (const m of msgs) {
+      const node = el('div', 'pae-chat-msg ' + (m.role === 'user' ? 'user' : 'md'), m.content);
+      if (m.role !== 'user' && md && md.render) node.innerHTML = md.render(m.content);
+      archiveBox.appendChild(node);
+    }
+  }
+
+  async function refreshArchivePanel(reload) {
+    const convId = activeConvId;
+    if (!convId) {
+      archiveBar.classList.remove('on');
+      archiveBox.classList.remove('on');
+      return;
+    }
+    if (archiveState.convId !== convId) {
+      archiveState = { convId, items: null, expanded: false, seq: archiveState.seq + 1 };
+      archiveBar.classList.remove('on');
+      archiveBox.classList.remove('on');
+    } else if (reload) {
+      archiveState.items = null;
+    }
+    if (archiveState.items !== null) {
+      renderArchivePanel();
+      return;
+    }
+    const seq = archiveState.seq;
+    let items = [];
+    try { items = storeRepo ? await storeRepo.loadArchive(convId) : []; } catch (e) { items = []; }
+    if (seq !== archiveState.seq || activeConvId !== convId) return;
+    archiveState.items = Array.isArray(items) ? items : [];
+    renderArchivePanel();
+  }
+
+  archiveToggle.onclick = () => {
+    archiveState.expanded = !archiveState.expanded;
+    renderArchivePanel();
+  };
+
   function renderHistoryList() {
     const sorted = conversations.slice().sort((a, b) => b.updatedAt - a.updatedAt);
     const total = sorted.reduce((n, c) => n + (c.history || []).length, 0);
@@ -2238,6 +2344,9 @@ function mount() {
   };
   renderStorageNote();
   contextUiHook = renderContextMeter;
+  archiveUiHook = (convId) => {
+    if (!convId || convId === activeConvId) void refreshArchivePanel(true);
+  };
   renderContextMeter();
 
   function deleteConversation(id) {
@@ -2249,6 +2358,7 @@ function mount() {
     conversations = removeConversation({ activeId: activeConvId, conversations }, id).conversations;
     storeRemovedIds.add(id);
     storeDirtyIds.delete(id);
+    void removeConversationArchive(id);
     if (!conversations.length) conversations.push(newConversation());
     if (deletingActive) {
       const recent = conversations.slice().sort((a, b) => b.updatedAt - a.updatedAt)[0];
@@ -2260,6 +2370,7 @@ function mount() {
     if (storageState.dirty) void ensureStorageFits();
     renderHistoryList();
     renderContextMeter();
+    void refreshArchivePanel();
   }
 
   function showHistory(open) {
@@ -2281,6 +2392,7 @@ function mount() {
     log.innerHTML = '';
     renderHistory();
     renderContextMeter();
+    void refreshArchivePanel();
     if (storageState.dirty) void ensureStorageFits();
   }
 
@@ -2299,6 +2411,7 @@ function mount() {
     showHistory(false);
     log.innerHTML = '';
     renderContextMeter();
+    void refreshArchivePanel();
     persistSession();
     if (storageState.dirty) void ensureStorageFits();
   }
@@ -2448,7 +2561,7 @@ function mount() {
       if (md && md.render) pending.innerHTML = md.render(out);
       else pending.textContent = out;
       await maybeSummarize();
-      finishChatTurn();
+      await finishChatTurn();
       if (storageState.dirty) {
         cleanupAttempted = true;
         await ensureStorageFits();
@@ -2512,6 +2625,7 @@ function mount() {
     renderHistoryList();
     renderContextMeter();
     syncInput();
+    void refreshArchivePanel(true);
   };
   syncInput();
   renderContextMeter();

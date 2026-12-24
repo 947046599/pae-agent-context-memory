@@ -6,7 +6,8 @@
  * 做法：无头浏览器打开壳页，注入一套 40 张卡的 Mock Profiling 查询源，走真实 UI 连续提问，
  * 记录每轮真实 usage、工具调用次数、工具结果字符数、对话条目占用、摘要状态与答案关键数字。
  * 环境变量：LIVE_TURNS（只跑前 N 轮，1-6）、LIVE_TIMEOUT_MS（单轮超时，默认 240000）、CHROME、
- *   LIVE_WINDOW（模拟 window.PAE_AGENT_CONFIG 的上下文窗口）、LIVE_PROBE_ONLY=1（只校验窗口显示，不调用模型）。
+ *   LIVE_WINDOW（模拟 window.PAE_AGENT_CONFIG 的上下文窗口）、LIVE_AGENT_CONFIG（JSON 形式的完整预算覆盖，如压小预算验证归档）、
+ *   LIVE_EXPECT_ARCHIVE=1（要求跑完后当前对话有只读原文归档）、LIVE_PROBE_ONLY=1（只校验窗口显示，不调用模型）。
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -311,26 +312,29 @@ function installMock() {
 }
 
 const READ_STATE = `(async () => {
-  const convs = await new Promise((resolve) => {
+  const readStore = (storeName, key) => new Promise((resolve) => {
     let req;
-    try { req = indexedDB.open('paeAgentStore'); } catch (e) { resolve([]); return; }
-    req.onerror = () => resolve([]);
+    try { req = indexedDB.open('paeAgentStore'); } catch (e) { resolve(null); return; }
+    req.onerror = () => resolve(null);
     req.onsuccess = () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains('conversations')) { db.close(); resolve([]); return; }
+      if (!db.objectStoreNames.contains(storeName)) { db.close(); resolve(null); return; }
       try {
-        const tx = db.transaction('conversations', 'readonly');
-        const all = tx.objectStore('conversations').getAll();
-        all.onsuccess = () => { const rows = all.result || []; db.close(); resolve(rows); };
-        all.onerror = () => { db.close(); resolve([]); };
-      } catch (e) { try { db.close(); } catch (e2) {} resolve([]); }
+        const tx = db.transaction(storeName, 'readonly');
+        const request = key == null ? tx.objectStore(storeName).getAll() : tx.objectStore(storeName).get(key);
+        request.onsuccess = () => { const result = request.result; db.close(); resolve(result == null ? null : result); };
+        request.onerror = () => { db.close(); resolve(null); };
+      } catch (e) { try { db.close(); } catch (e2) {} resolve(null); }
     };
   });
+  const convs = (await readStore('conversations', null)) || [];
   if (!convs.length) return null;
   const active = sessionStorage.getItem('paeAgent:activeConv') || '';
   const conv = convs.find((c) => c.id === active)
     || convs.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
   if (!conv) return null;
+  const archiveRow = await readStore('archives', conv.id);
+  const archivedItems = archiveRow && Array.isArray(archiveRow.items) ? archiveRow.items : [];
   const items = Array.isArray(conv.items) ? conv.items : [];
   const toolResults = items.filter((i) => i && i.type === 'function_call_result');
   const toolCalls = items.filter((i) => i && i.type === 'function_call');
@@ -342,6 +346,8 @@ const READ_STATE = `(async () => {
     summary: conv.summary ? { mode: conv.summary.mode || 'model', covered: conv.summary.covered || 0 } : null,
     usage: conv.usage || null,
     skills: conv.skills || [],
+    archivedItems: archivedItems.length,
+    archivedChars: JSON.stringify(archivedItems).length,
   };
 })()`;
 
@@ -406,6 +412,8 @@ async function askTurn(cdp, turn, index) {
       runOutputTokens: usage.runOutputTokens || 0,
       cachedTokens: usage.cachedTokens || 0,
     },
+    archivedItems: state.archivedItems || 0,
+    archivedChars: state.archivedChars || 0,
     answerPreview: after.text.replace(/\s+/g, ' ').slice(0, 120),
     missing,
     timedOut: !ok,
@@ -434,9 +442,12 @@ async function main() {
     cdp = await connect(page.webSocketDebuggerUrl);
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
-    const windowOverride = WINDOW_OVERRIDE
-      ? 'window.PAE_AGENT_CONFIG = { contextWindowTokens: ' + WINDOW_OVERRIDE + ' };'
-      : '';
+    let agentConfig = null;
+    if (process.env.LIVE_AGENT_CONFIG) {
+      try { agentConfig = JSON.parse(process.env.LIVE_AGENT_CONFIG); } catch (e) { throw new Error('LIVE_AGENT_CONFIG 不是合法 JSON'); }
+    }
+    if (WINDOW_OVERRIDE) agentConfig = { ...(agentConfig || {}), contextWindowTokens: WINDOW_OVERRIDE };
+    const windowOverride = agentConfig ? 'window.PAE_AGENT_CONFIG = ' + JSON.stringify(agentConfig) + ';' : '';
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: windowOverride + '(' + installMock.toString() + ')();' });
     await cdp.send('Page.navigate', { url: BASE + '#home' });
     const ready = await waitFor(cdp, `(() => {
@@ -460,7 +471,9 @@ async function main() {
     const tip = await evalJS(cdp, `(document.querySelector('#chatMount .pae-ctx-tip') || {}).textContent || ''`);
     const winMatch = /\/\s*([\d,]+)\s*tokens/.exec(tip);
     const shownWindow = winMatch ? Number(winMatch[1].replace(/,/g, '')) : 0;
-    const expectedWindow = WINDOW_OVERRIDE || 1_000_000;
+    const expectedWindow = Number(agentConfig && agentConfig.contextWindowTokens) > 0
+      ? Math.floor(Number(agentConfig.contextWindowTokens))
+      : 1_000_000;
     if (shownWindow !== expectedWindow) {
       throw new Error('上下文窗口显示不符：实际 ' + shownWindow + '，期望 ' + expectedWindow + '（' + tip + '）');
     }
@@ -487,7 +500,7 @@ async function main() {
         '#' + r.index + ' [' + r.label + '] ' + (r.elapsedMs / 1000).toFixed(1) + 's | ' + status +
         ' | 本轮 ' + u.requests + ' 次请求，输入 ' + u.runInputTokens + ' / 输出 ' + u.runOutputTokens + ' tokens | 工具消息 ' + r.newToolMsgs +
         ' | 条目 ' + r.items + ' / ' + r.itemsChars + ' 字 | 摘要 ' + (r.summary ? r.summary.mode + '(覆盖' + r.summary.covered + ')' : '无') +
-        ' | 最近请求输入 ' + u.lastInputTokens + ' | 答：' + r.answerPreview
+        ' | 归档 ' + r.archivedItems + ' 条 | 最近请求输入 ' + u.lastInputTokens + ' | 答：' + r.answerPreview
       );
       if (!r.ok) failed++;
       if (process.env.LIVE_SHOW_ANSWER === '1') console.log(r.answer);
@@ -496,9 +509,14 @@ async function main() {
     const totalIn = results.reduce((n, r) => n + r.usage.runInputTokens, 0);
     const totalOut = results.reduce((n, r) => n + r.usage.runOutputTokens, 0);
     const totalRequests = results.reduce((n, r) => n + r.usage.requests, 0);
+    if (process.env.LIVE_EXPECT_ARCHIVE === '1' && !(last && last.archivedItems > 0)) {
+      failed++;
+      console.error('归档断言失败：超出预期，当前对话没有只读原文归档');
+    }
     console.log('汇总：' + results.length + ' 轮，失败 ' + failed + '；累计 ' + totalRequests + ' 次模型请求，输入 ' + totalIn + ' / 输出 ' + totalOut + ' tokens；末轮最近请求输入 ' +
       (last ? last.usage.lastInputTokens : 0) + '；对话条目 ' + (last ? last.items + ' 条 / ' + last.itemsChars + ' 字' : '-') +
-      '；摘要 ' + (last && last.summary ? last.summary.mode + ' 覆盖 ' + last.summary.covered : '未触发'));
+      '；摘要 ' + (last && last.summary ? last.summary.mode + ' 覆盖 ' + last.summary.covered : '未触发') +
+      '；归档 ' + (last ? last.archivedItems + ' 条 / ' + last.archivedChars + ' 字' : '0 条'));
   } finally {
     if (cdp) {
       try { await cdp.send('Browser.close'); } catch (e) { /* 忽略关闭失败 */ }

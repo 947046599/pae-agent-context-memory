@@ -2,7 +2,10 @@ import {
   loadConversations, clearConversations, migrateLegacySession, takeLegacySessionConversation,
   conversationsFromRows,
 } from './conversation_store.js';
-import { openConversationDb, loadConversationRows, writeConversationRows } from './conversation_idb.js';
+import {
+  openConversationDb, loadConversationRows, writeConversationRows,
+  loadArchiveItems, appendArchiveItems, deleteArchiveRecords,
+} from './conversation_idb.js';
 
 /** 当前标签页选中的对话 id（随刷新保留，不跨标签页）。 */
 export const ACTIVE_CONVERSATION_KEY = 'paeAgent:activeConv';
@@ -38,6 +41,9 @@ export function createConversationRepository(options) {
   const openDb = typeof opts.openDb === 'function' ? opts.openDb : openConversationDb;
   const loadRows = typeof opts.loadRows === 'function' ? opts.loadRows : loadConversationRows;
   const writeRows = typeof opts.writeRows === 'function' ? opts.writeRows : writeConversationRows;
+  const loadArchiveRows = typeof opts.loadArchive === 'function' ? opts.loadArchive : loadArchiveItems;
+  const appendArchiveRows = typeof opts.appendArchive === 'function' ? opts.appendArchive : appendArchiveItems;
+  const deleteArchiveRows = typeof opts.deleteArchive === 'function' ? opts.deleteArchive : deleteArchiveRecords;
   const tabId = randomTabId();
   let db = null;
   let mode = 'session';
@@ -45,6 +51,7 @@ export function createConversationRepository(options) {
   let storageListener = null;
   let lastPing = '';
   const recentRemote = [];
+  const memoryArchives = new Map();
   let listeners = [];
 
   function emit() {
@@ -154,8 +161,49 @@ export function createConversationRepository(options) {
     const del = Array.isArray(removedIds) ? removedIds : [];
     if (!put.length && !del.length) return true;
     await writeRows(db, put, del);
+    if (del.length) {
+      try { await deleteArchiveRows(db, del); } catch (e) { /* 归档清理失败不影响对话写入 */ }
+    }
     broadcast();
     return true;
+  }
+
+  /** 追加只读原文归档：IndexedDB 模式写 archives 表并广播；降级模式放内存。 */
+  async function appendArchive(convId, items) {
+    const add = (Array.isArray(items) ? items : []).filter((item) => item && typeof item === 'object');
+    if (!convId || !add.length) return 0;
+    if (mode === 'idb' && db) {
+      await appendArchiveRows(db, convId, add);
+      broadcast();
+      return add.length;
+    }
+    const key = String(convId);
+    memoryArchives.set(key, (memoryArchives.get(key) || []).concat(add));
+    return add.length;
+  }
+
+  async function loadArchive(convId) {
+    if (!convId) return [];
+    if (mode === 'idb' && db) {
+      try {
+        const items = await loadArchiveRows(db, convId);
+        return Array.isArray(items) ? items : [];
+      } catch (e) {
+        return [];
+      }
+    }
+    return (memoryArchives.get(String(convId)) || []).slice();
+  }
+
+  /** 删除对话或清理淘汰时同步删掉其归档。 */
+  async function removeArchive(convIds) {
+    const ids = (Array.isArray(convIds) ? convIds : [convIds]).filter(Boolean).map(String);
+    if (!ids.length) return 0;
+    for (const id of ids) memoryArchives.delete(id);
+    if (mode === 'idb' && db) {
+      try { await deleteArchiveRows(db, ids); } catch (e) { return 0; }
+    }
+    return ids.length;
   }
 
   function subscribe(fn) {
@@ -177,5 +225,6 @@ export function createConversationRepository(options) {
   return {
     get mode() { return mode; },
     open, load, reload, flush, subscribe, close, broadcast, rememberActive, storedActiveId,
+    appendArchive, loadArchive, removeArchive,
   };
 }
