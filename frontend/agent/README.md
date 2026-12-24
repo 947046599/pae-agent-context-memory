@@ -19,8 +19,9 @@ npm run build
 ## 运行时
 
 - OpenAI 兼容网关：`/api/v1/profiling-openai`（密钥只在 backend）
-- 会话历史：每条对话是一个 SDK `Session`，条目（问题、工具调用、工具结果、回答）由 `@openai/agents` 的 `run(..., { session })` 读写并存入 sessionStorage；平台只负责按轮裁剪、摘要和渲染问答视图
-- 本地存储守卫：整个 sid 预算 1.5M 字符，抓取暂存写入本地时只留 2000 字预览（内存仍保留全文）；超预算时先给旧对话补摘要，再只裁摘要覆盖的整轮，摘要失败不硬删并给出页面提示
+- 会话历史：每条对话是一个 SDK `Session`，条目（问题、工具调用、工具结果、回答）由 `@openai/agents` 的 `run(..., { session })` 读写，对话记录存入浏览器级 IndexedDB（`paeAgentStore`，按对话 id 分条，同源多标签页/浏览器重启可见）；写入后经 BroadcastChannel + localStorage ping 通知其他标签页重读，当前标签页选中的对话 id 存 sessionStorage；IndexedDB 不可用时降级回旧 sessionStorage 按 sid 存储
+- 存储迁移与并发：启动时自动把旧版 `paeAgent:conversations:<sid>` / `paeAgent:<sid>` 合并进 IndexedDB 并清理旧键；不同对话分条写入互不覆盖，同一对话同时在两个标签页编辑时最后写入者生效
+- 本地存储守卫：整个浏览器存档预算 1.5M 字符，抓取暂存写入本地时只留 2000 字预览（内存仍保留全文）；超预算时先给旧对话补摘要，再只裁摘要覆盖的整轮，摘要失败不硬删并给出页面提示
 - 上下文预算：窗口与阈值集中在 `agent.config.js`（默认 1M 窗口 → 摘要触发线 150K、硬上限 784K、可变内容约 100K 字符，全部按窗口比例推导）；换模型改 `contextWindowTokens` 后重新构建，或运行时不重新打包直接设 `window.PAE_AGENT_CONFIG = { contextWindowTokens: 256000 }`；模型名由后端 `/api/v1/profiling-openai/status` 返回
 - 上下文真实用量：读取 SDK `rawResponses` 中每次模型请求的真实 `usage`（输入、输出、缓存命中），把最近一次请求的 `inputTokens` 存入对话 `usage`；发送前估算按“真实首轮输入 ÷ 估算”的最近 5 次滑动比例校准；输入区小圆环显示相对当前配置窗口的占比，悬停/聚焦显示明细
 - 工具结果瘦身：查询工具结果进上下文前经 `tool_result_view.js` 裁剪长列表（概览卡 ≤16、模块 ≤12、算子 ≤50、跨卡对比默认每卡 3 个热算子、chunk 对比 ≤16 卡/6 段差异/8 段明细），按需展开 `topN` 并保留 `durUs` 等精确数字与省略计数

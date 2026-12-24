@@ -112,6 +112,23 @@ function repairList(list, now) {
   return out.slice(0, MAX_CONVERSATIONS);
 }
 
+/** 浏览器级存档（IndexedDB 行）还原为完整对话列表：校验、去重、排序并派生 history。 */
+export function conversationsFromRows(rows, now) {
+  return repairList(Array.isArray(rows) ? rows : [], now == null ? Date.now() : now);
+}
+
+function storedRow(c) {
+  return {
+    id: c.id, title: c.title, createdAt: c.createdAt, updatedAt: c.updatedAt,
+    items: c.items, skills: c.skills, fetch: previewFetchForStorage(c.fetch), summary: c.summary, usage: c.usage,
+  };
+}
+
+/** 归一后用于落盘的对话行：只含存储字段，抓取正文截成预览，不带派生 history。 */
+export function storedConversationRows(list, now) {
+  return repairList(Array.isArray(list) ? list : [], now == null ? Date.now() : now).map(storedRow);
+}
+
 export function loadConversations(storage, sid) {
   if (!storage) return null;
   let raw;
@@ -150,10 +167,7 @@ export function writeConversations(storage, sid, state, options) {
   if (!conversations.length) return { ok: false, reason: 'empty', chars: 0, maxChars };
   const wanted = text(state && state.activeId);
   const activeId = conversations.some((c) => c.id === wanted) ? wanted : conversations[0].id;
-  const stored = conversations.map((c) => ({
-    id: c.id, title: c.title, createdAt: c.createdAt, updatedAt: c.updatedAt,
-    items: c.items, skills: c.skills, fetch: previewFetchForStorage(c.fetch), summary: c.summary, usage: c.usage,
-  }));
+  const stored = conversations.map(storedRow);
   let serialized;
   try {
     serialized = JSON.stringify({ v: CONVERSATION_VERSION, activeId, conversations: stored });
@@ -196,17 +210,12 @@ export function clearConversations(storage, sid) {
   }
 }
 
-/** 旧版每个 sid 只存一条会话，这里把它包装成第一条对话并删除旧 key，避免重复迁移。 */
-export function migrateLegacySession(storage, sid) {
-  const legacy = loadSession(storage, sid);
-  if (!legacy) return null;
-  const hasContent = legacy.history.length || legacy.skills.length || legacy.fetch.length;
-  if (!hasContent) {
-    clearSession(storage, sid);
-    return null;
-  }
-  const now = Date.now();
-  const conv = {
+function legacyHasContent(legacy) {
+  return !!(legacy.history.length || legacy.skills.length || legacy.fetch.length);
+}
+
+function legacyToConversation(legacy, now) {
+  return {
     id: makeConversationId(),
     title: titleFromHistory(legacy.history),
     createdAt: now,
@@ -215,7 +224,29 @@ export function migrateLegacySession(storage, sid) {
     history: legacy.history,
     skills: legacy.skills,
     fetch: legacy.fetch,
+    summary: null,
+    usage: null,
   };
+}
+
+/** 取出旧版单会话数据并清掉旧 key（供浏览器级存档迁移使用）。 */
+export function takeLegacySessionConversation(storage, sid) {
+  const legacy = loadSession(storage, sid);
+  if (!legacy) return null;
+  clearSession(storage, sid);
+  if (!legacyHasContent(legacy)) return null;
+  return legacyToConversation(legacy, Date.now());
+}
+
+/** 旧版每个 sid 只存一条会话，这里把它包装成第一条对话并删除旧 key，避免重复迁移。 */
+export function migrateLegacySession(storage, sid) {
+  const legacy = loadSession(storage, sid);
+  if (!legacy) return null;
+  if (!legacyHasContent(legacy)) {
+    clearSession(storage, sid);
+    return null;
+  }
+  const conv = legacyToConversation(legacy, Date.now());
   if (!saveConversations(storage, sid, { activeId: conv.id, conversations: [conv] })) return null;
   clearSession(storage, sid);
   return { activeId: conv.id, conversations: [conv] };

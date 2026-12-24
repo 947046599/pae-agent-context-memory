@@ -1,6 +1,6 @@
 import { historyFromItems, splitAgentTurns } from './agent_history.js';
 
-/** 整个 sid 的浏览器持久化预算：按 sessionStorage 约 5MB 留一倍余量。 */
+/** 整个浏览器对话存档的字符预算（IndexedDB 主存、sessionStorage 降级通用），沿用 sessionStorage 约 5MB 的安全值。 */
 export const STORAGE_TOTAL_CHARS = 1_500_000;
 /** 抓取全文只在当前页面内存里保留；写入本地时只存前 2000 字预览。 */
 export const FETCH_PERSIST_PREVIEW_CHARS = 2000;

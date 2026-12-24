@@ -3,9 +3,10 @@ import OpenAI from 'openai';
 import { z } from 'zod';
 import { normalizeCardArgs } from './card_arg.js';
 import {
-  loadConversations, writeConversations, migrateLegacySession, newConversation, titleFromHistory, relativeTime,
-  removeConversation,
+  CONVERSATION_VERSION, writeConversations, newConversation, titleFromHistory, relativeTime,
+  removeConversation, storedConversationRows,
 } from './conversation_store.js';
+import { createConversationRepository } from './conversation_repository.js';
 import {
   adjustSummaryCovered, buildSummaryPrompt, parseSummaryText,
 } from './conversation_summary.js';
@@ -148,6 +149,18 @@ let storageUiHook = null;
 const CONTEXT_CALIBRATION_KEY = 'paeAgent:ctxCalibration:v1';
 let configuredModel = '';
 let contextUiHook = null;
+let storeRepo = null;
+let storeMode = 'session';
+let storeReady = false;
+let storeDirtyIds = new Set();
+let storeRemovedIds = new Set();
+let storeFlushPromise = null;
+let storeFlushQueued = false;
+let storeFlushFull = false;
+let remoteReloadPending = false;
+let remoteReloadPromise = null;
+let turnBusy = false;
+let conversationsUiHook = null;
 
 function activeModelName() {
   return String(configuredModel || 'default').trim() || 'default';
@@ -296,6 +309,7 @@ function loadConversationState(conv) {
 
 function openConversation(conv) {
   activeConvId = conv ? conv.id : '';
+  if (storeRepo) storeRepo.rememberActive(activeConvId);
   resetSessionState();
   loadConversationState(conv);
 }
@@ -317,9 +331,31 @@ function writeSessionNow() {
   conv.fetch = fetchScratch.map((e) => ({ ...e }));
   conv.title = titleFromHistory(conv.history);
   conv.updatedAt = Date.now();
-  return writeConversations(agentStore(), chatHistorySid, { activeId: activeConvId, conversations }, {
-    maxChars: STORAGE_TOTAL_CHARS,
-  });
+  if (storeMode !== 'idb' || !storeRepo) {
+    return writeConversations(agentStore(), chatHistorySid, { activeId: activeConvId, conversations }, {
+      maxChars: STORAGE_TOTAL_CHARS,
+    });
+  }
+  let rows;
+  let chars;
+  try {
+    rows = storedConversationRows(conversations);
+    chars = JSON.stringify({ v: CONVERSATION_VERSION, activeId: activeConvId, conversations: rows }).length;
+  } catch (e) {
+    return { ok: false, reason: 'error', chars: 0, maxChars: STORAGE_TOTAL_CHARS };
+  }
+  if (chars > STORAGE_TOTAL_CHARS) return { ok: false, reason: 'budget', chars, maxChars: STORAGE_TOTAL_CHARS };
+  // IndexedDB 按对话记录落盘：只提交当前对话的变更，超过 30 条上限的旧记录随后删除。
+  storeDirtyIds.add(conv.id);
+  const kept = new Set(rows.map((row) => row.id));
+  for (const item of conversations) {
+    if (item && item.id && !kept.has(item.id)) {
+      storeRemovedIds.add(item.id);
+      storeDirtyIds.delete(item.id);
+    }
+  }
+  scheduleStoreFlush();
+  return { ok: true, chars, maxChars: STORAGE_TOTAL_CHARS };
 }
 
 function persistSession() {
@@ -339,24 +375,132 @@ function persistSession() {
   return false;
 }
 
-/** 会话 = 平台 sid（同一标签页刷新不变，新标签页即新会话）；每个 sid 下有多条对话，按 activeId 恢复当前这条。 */
-function syncSessionSid() {
+function safeBrowserStorage(name) {
+  try {
+    if (typeof window === 'undefined' || !window) return null;
+    return window[name] || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function handleStoreFlushError() {
+  storageState.dirty = true;
+  setStorageNotice('本地存储写入失败：刷新后可能丢失最新内容，请检查浏览器存储设置。');
+}
+
+/** 把待写对话与待删 id 串行提交到 IndexedDB；写入期间的新改动合并到下一轮。 */
+function scheduleStoreFlush(forceAll) {
+  if (storeMode !== 'idb' || !storeRepo) return;
+  if (forceAll) storeFlushFull = true;
+  storeFlushQueued = true;
+  if (storeFlushPromise) return;
+  storeFlushPromise = (async () => {
+    try {
+      while (storeFlushQueued) {
+        storeFlushQueued = false;
+        const full = storeFlushFull;
+        storeFlushFull = false;
+        const rows = storedConversationRows(conversations);
+        const byId = new Map(rows.map((row) => [row.id, row]));
+        const dirtyIds = Array.from(storeDirtyIds);
+        const removedIds = Array.from(storeRemovedIds);
+        storeDirtyIds.clear();
+        storeRemovedIds.clear();
+        let putRows;
+        if (full) putRows = rows;
+        else {
+          putRows = [];
+          for (const id of dirtyIds) {
+            const row = byId.get(id);
+            if (row) putRows.push(row);
+          }
+        }
+        try {
+          await storeRepo.flush(putRows, removedIds);
+        } catch (e) {
+          if (full) for (const row of rows) storeDirtyIds.add(row.id);
+          else for (const id of dirtyIds) if (byId.has(id)) storeDirtyIds.add(id);
+          for (const id of removedIds) storeRemovedIds.add(id);
+          handleStoreFlushError();
+          break;
+        }
+      }
+    } finally {
+      storeFlushPromise = null;
+      if (storeFlushQueued) scheduleStoreFlush();
+    }
+  })();
+}
+
+/** 其他标签页写入后重读 IndexedDB；忙时等本轮结束再同步，避免打断当前回答。 */
+async function handleRemoteStoreChange() {
+  if (!storeRepo || storeMode !== 'idb' || !storeReady) return;
+  if (turnBusy) {
+    remoteReloadPending = true;
+    return;
+  }
+  if (remoteReloadPromise) {
+    remoteReloadPending = true;
+    return remoteReloadPromise;
+  }
+  remoteReloadPending = false;
+  remoteReloadPromise = (async () => {
+    try {
+      if (storeFlushPromise) { try { await storeFlushPromise; } catch (e) { /* 下一轮再试 */ } }
+      const list = await storeRepo.reload();
+      if (!Array.isArray(list) || !list.length) return;
+      const previousActiveId = activeConvId;
+      const previousItems = JSON.stringify((currentConversation() || {}).items || []);
+      conversations = list;
+      let active = conversations.find((c) => c.id === previousActiveId);
+      if (!active) active = conversations[0];
+      activeConvId = active.id;
+      const nextItems = JSON.stringify(active.items || []);
+      if (active.id !== previousActiveId || nextItems !== previousItems) openConversation(active);
+      else storeRepo.rememberActive(active.id);
+      if (conversationsUiHook) conversationsUiHook();
+    } catch (e) {
+      /* 下一次广播或刷新再同步 */
+    } finally {
+      remoteReloadPromise = null;
+      if (remoteReloadPending && !turnBusy) {
+        remoteReloadPending = false;
+        void handleRemoteStoreChange();
+      }
+    }
+  })();
+  return remoteReloadPromise;
+}
+
+/** 启动时加载浏览器级对话存档（IndexedDB），并合并当前标签页里旧版的 sessionStorage 数据。 */
+async function initConversationStore() {
   const s = sid();
-  if (s === chatHistorySid) return;
   chatHistorySid = s;
-  resetSessionState();
-  const store = agentStore();
-  const saved = loadConversations(store, s) || migrateLegacySession(store, s);
-  conversations = saved ? saved.conversations : [];
+  storeRepo = createConversationRepository({
+    storage: safeBrowserStorage('sessionStorage'),
+    localStorage: safeBrowserStorage('localStorage'),
+    sid: s,
+    window: typeof window !== 'undefined' ? window : null,
+  });
+  storeMode = await storeRepo.open();
+  let saved = null;
+  try { saved = await storeRepo.load(); } catch (e) { saved = null; }
+  conversations = saved && Array.isArray(saved.conversations) ? saved.conversations : [];
   if (!conversations.length) {
     const conv = newConversation();
     conversations = [conv];
     activeConvId = conv.id;
-    return;
+    storeDirtyIds.add(conv.id);
+  } else {
+    const wanted = saved && saved.activeId ? saved.activeId : '';
+    activeConvId = conversations.some((c) => c.id === wanted) ? wanted : conversations[0].id;
   }
-  const wanted = saved.activeId;
-  activeConvId = conversations.some((c) => c.id === wanted) ? wanted : conversations[0].id;
+  storeRepo.rememberActive(activeConvId);
   loadConversationState(currentConversation());
+  storeReady = true;
+  storeRepo.subscribe(() => { void handleRemoteStoreChange(); });
+  if (storeMode === 'idb') scheduleStoreFlush(!!(saved && saved.imported));
 }
 
 /** 本轮由 SDK Session 写入完整条目：先同步纯文本视图，摘要后再裁剪。 */
@@ -542,6 +686,7 @@ async function cleanupStorageToFit() {
         c.summary = {
           ...result.summary, covered: plan.coveredTarget, mode: result.mode, updatedAt: Date.now(),
         };
+    storeDirtyIds.add(c.id);
         target = c;
         break;
       }
@@ -550,6 +695,7 @@ async function cleanupStorageToFit() {
     if (target.id === activeConvId) { skipped.add(target.id); continue; }
     if (!dropOneCoveredTurn(target)) { skipped.add(target.id); continue; }
     syncStoredSkillsFromHistory(target);
+    storeDirtyIds.add(target.id);
     res = writeSessionNow();
     storageState.lastResult = res;
     if (res.ok) {
@@ -572,6 +718,8 @@ async function cleanupStorageToFit() {
         .sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0))[0];
       if (!victim) break;
       conversations = conversations.filter((c) => c.id !== victim.id);
+      storeRemovedIds.add(victim.id);
+      storeDirtyIds.delete(victim.id);
       evicted.push(victim.title || '新对话');
       res = writeSessionNow();
       storageState.lastResult = res;
@@ -643,7 +791,6 @@ async function ensureTurnFitsBudget(questionText, onCompacting) {
 }
 
 function storeFetchScratch(data) {
-  syncSessionSid();
   fetchTouchedThisTurn = true;
   const text = String((data && data.text) || '');
   fetchScratchSeq += 1;
@@ -660,7 +807,6 @@ function storeFetchScratch(data) {
 }
 
 function findFetchScratch(id) {
-  syncSessionSid();
   if (id == null) return fetchScratch.length ? fetchScratch[fetchScratch.length - 1] : null;
   const n = Number(id);
   for (let i = 0; i < fetchScratch.length; i++) {
@@ -670,7 +816,6 @@ function findFetchScratch(id) {
 }
 
 function fetchPromptBlock(cap) {
-  syncSessionSid();
   if (!fetchScratch.length || cap <= 0) return '';
   return formatFetchIndex(fetchScratch, Math.min(cap, 800));
 }
@@ -2102,6 +2247,8 @@ function mount() {
     if (!window.confirm('删除对话「' + (target.title || '新对话') + '」？删除后不可恢复。')) return;
     const deletingActive = id === activeConvId;
     conversations = removeConversation({ activeId: activeConvId, conversations }, id).conversations;
+    storeRemovedIds.add(id);
+    storeDirtyIds.delete(id);
     if (!conversations.length) conversations.push(newConversation());
     if (deletingActive) {
       const recent = conversations.slice().sort((a, b) => b.updatedAt - a.updatedAt)[0];
@@ -2141,6 +2288,12 @@ function mount() {
     if (busy) return;
     persistSession();
     const conv = newConversation();
+    // 同一毫秒内连开新对话时，保证新对话严格排在旧对话之后（新标签页默认恢复最新一条）。
+    const latest = conversations.reduce((max, item) => Math.max(max, item && item.updatedAt ? item.updatedAt : 0), 0);
+    if (conv.updatedAt <= latest) {
+      conv.createdAt = latest + 1;
+      conv.updatedAt = latest + 1;
+    }
     conversations.push(conv);
     openConversation(conv);
     showHistory(false);
@@ -2152,15 +2305,17 @@ function mount() {
 
   function syncInput() {
     const ack = riskAcked();
-    const on = ack && configured !== false && !busy;
+    const on = ack && configured !== false && !busy && storeReady;
     box.disabled = !on;
     send.disabled = !on;
-    newBtn.disabled = busy;
-    histBtn.disabled = busy;
+    newBtn.disabled = busy || !storeReady;
+    histBtn.disabled = busy || !storeReady;
     if (!ack) {
       hint.textContent = '须知晓外网分析风险后才能使用。提问会把 Profiling 算子名、耗时等聚合结果发给外网大模型。';
     } else if (configured === false) {
       hint.textContent = '未配置 OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL，对话不可用。';
+    } else if (!storeReady) {
+      hint.textContent = '正在读取本地对话记录…';
     } else if (!ready) {
       hint.textContent = '可问显存计算，或先在工作台创建数据组并挂载 Profiling 再问热算子。聚合结果会发给外网模型。';
     } else {
@@ -2200,10 +2355,11 @@ function mount() {
 
   async function ask() {
     const text = String(box.value || '').trim();
-    if (!text || busy || configured === false || !riskAcked()) return;
+    if (!text || busy || !storeReady || configured === false || !riskAcked()) return;
     box.value = '';
     add('user', text);
     busy = true;
+    turnBusy = true;
     syncInput();
     const pending = add('tool', '正在分析…');
     let paintId = 0;
@@ -2219,7 +2375,6 @@ function mount() {
     let committed = false;
     let cleanupAttempted = false;
     try {
-      syncSessionSid();
       toolTurnGuard.reset();
       fetchTouchedThisTurn = false;
       const fits = await ensureTurnFitsBudget(text, () => {
@@ -2312,9 +2467,14 @@ function mount() {
       pending.textContent = String(err && err.message ? err.message : err);
     } finally {
       busy = false;
+      turnBusy = false;
       syncInput();
       log.scrollTop = log.scrollHeight;
       if (storageState.dirty && !cleanupAttempted) void ensureStorageFits();
+      if (remoteReloadPending) {
+        remoteReloadPending = false;
+        void handleRemoteStoreChange();
+      }
     }
   }
 
@@ -2346,11 +2506,28 @@ function mount() {
       syncInput();
     },
   };
-  syncSessionSid();
-  renderHistory();
+  conversationsUiHook = () => {
+    log.innerHTML = '';
+    renderHistory();
+    renderHistoryList();
+    renderContextMeter();
+    syncInput();
+  };
+  syncInput();
   renderContextMeter();
   checkCfg();
   loadCatalog().then(refillSkillTools);
+  initConversationStore().catch(() => {
+    if (!conversations.length) {
+      const conv = newConversation();
+      conversations = [conv];
+      activeConvId = conv.id;
+      loadConversationState(conv);
+    }
+    storeReady = true;
+  }).finally(() => {
+    if (conversationsUiHook) conversationsUiHook();
+  });
 }
 
 function start() {

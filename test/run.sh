@@ -16,6 +16,7 @@ node test/agent/storage_guard.js
 node test/agent/skill_state.js
 node test/agent/session_store.js
 node test/agent/conversation_store.js
+node test/agent/conversation_repository.js
 node test/agent/conversation_summary.js
 node test/agent/summary_digest.js
 node test/agent/summary_pipeline.js

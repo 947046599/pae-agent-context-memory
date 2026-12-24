@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {
   CONVERSATION_VERSION, MAX_CONVERSATIONS, conversationsKey, newConversation,
   titleFromHistory, loadConversations, saveConversations, writeConversations, migrateLegacySession, relativeTime,
-  removeConversation, clearConversations,
+  removeConversation, clearConversations, conversationsFromRows, storedConversationRows,
+  takeLegacySessionConversation,
 } from '../../frontend/agent/src/conversation_store.js';
 import { FETCH_PERSIST_PREVIEW_CHARS } from '../../frontend/agent/src/storage_guard.js';
 import { sessionKey, SESSION_VERSION } from '../../frontend/agent/src/session_store.js';
@@ -261,6 +262,45 @@ assert.equal(saveConversations(null, sidA, { activeId: 'c1', conversations: [con
   const noRemove = { getItem: () => null, setItem: () => {}, removeItem: () => { throw new Error('denied'); } };
   assert.equal(clearConversations(noRemove, sidA), false, '清空抛错返回 false');
   assert.equal(clearConversations(null, sidA), false, '无存储返回 false');
+}
+
+// IndexedDB 行转换：行数据归一后能还原成会话列表；写入行只保留落盘字段
+{
+  const rows = [
+    { id: 'r1', title: '第一条', createdAt: 1000, updatedAt: 1000, items: [{ role: 'user', content: '问题一' }], skills: [], fetch: [], summary: null, usage: null },
+    { id: 'r2', title: '第二条', createdAt: 1000, updatedAt: 3000, items: [{ role: 'user', content: '问题二' }], skills: ['profiling-query'], fetch: [{ id: 1, url: 'https://x', final_url: 'https://x', text: '甲'.repeat(2500) }], summary: null, usage: null },
+    { id: 'r2', title: '重复 id 忽略', createdAt: 1000, updatedAt: 4000, items: [], skills: [], fetch: [] },
+    { id: '', title: '坏 id 忽略' },
+  ];
+  const convs = conversationsFromRows(rows);
+  assert.deepEqual(convs.map((c) => c.id), ['r2', 'r1'], '按 updatedAt 倒序并去重');
+  assert.equal(convs[0].history[0].content, '问题二', '读取时派生 history');
+  assert.equal(convs[0].fetch[0].text.length, 2500, '读回时保留已落盘的抓取文本');
+
+  const outRows = storedConversationRows(convs);
+  assert.deepEqual(outRows.map((r) => r.id), ['r2', 'r1']);
+  assert.equal(outRows[0].history, undefined, '落盘行不带派生 history 字段');
+  assert.equal(outRows[0].fetch[0].text.length, FETCH_PERSIST_PREVIEW_CHARS, '落盘行 fetch 只留预览');
+  assert.equal(outRows[0].updatedAt, 3000);
+  assert.deepEqual(storedConversationRows(null), [], '空入参返回空数组');
+}
+
+// 旧单会话原始数据（未迁移）可直接取出并清理旧 key
+{
+  const legacy = fakeStorage();
+  legacy.setItem(sessionKey(sidA), JSON.stringify({
+    v: SESSION_VERSION,
+    history: [{ role: 'user', content: '旧问题' }],
+    skills: ['web-fetch'],
+    fetch: [],
+  }));
+  const conv = takeLegacySessionConversation(legacy, sidA);
+  assert.ok(conv && conv.id, '生成新对话对象');
+  assert.equal(conv.title, '旧问题');
+  assert.equal(conv.history[0].content, '旧问题');
+  assert.deepEqual(conv.skills, ['web-fetch']);
+  assert.equal(legacy.getItem(sessionKey(sidA)), null, '取出后旧 key 已清理');
+  assert.equal(takeLegacySessionConversation(legacy, sidA), null, '没有旧数据返回 null');
 }
 
 console.log('test/agent/conversation_store.js 通过');

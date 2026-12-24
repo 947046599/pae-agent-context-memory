@@ -310,12 +310,26 @@ function installMock() {
   window.PA.group = window.__mockGroup;
 }
 
-const READ_STATE = `(() => {
-  const key = Object.keys(sessionStorage).find((k) => k.startsWith('paeAgent:conversations:'));
-  if (!key) return null;
-  const data = JSON.parse(sessionStorage.getItem(key) || '{}');
-  const convs = Array.isArray(data.conversations) ? data.conversations : [];
-  const conv = convs.find((c) => c.id === data.activeId) || convs[0];
+const READ_STATE = `(async () => {
+  const convs = await new Promise((resolve) => {
+    let req;
+    try { req = indexedDB.open('paeAgentStore'); } catch (e) { resolve([]); return; }
+    req.onerror = () => resolve([]);
+    req.onsuccess = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('conversations')) { db.close(); resolve([]); return; }
+      try {
+        const tx = db.transaction('conversations', 'readonly');
+        const all = tx.objectStore('conversations').getAll();
+        all.onsuccess = () => { const rows = all.result || []; db.close(); resolve(rows); };
+        all.onerror = () => { db.close(); resolve([]); };
+      } catch (e) { try { db.close(); } catch (e2) {} resolve([]); }
+    };
+  });
+  if (!convs.length) return null;
+  const active = sessionStorage.getItem('paeAgent:activeConv') || '';
+  const conv = convs.find((c) => c.id === active)
+    || convs.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
   if (!conv) return null;
   const items = Array.isArray(conv.items) ? conv.items : [];
   const toolResults = items.filter((i) => i && i.type === 'function_call_result');
@@ -376,7 +390,7 @@ async function askTurn(cdp, turn, index) {
       toolMsgs: log ? [].filter.call(log.querySelectorAll('.pae-chat-msg.tool'), (e) => /^已查询/.test(e.textContent)).length : 0,
     };
   })()`);
-  const state = (await evalJS(cdp, READ_STATE)) || {};
+  const state = (await evalJS(cdp, READ_STATE, true)) || {};
   const usage = state.usage || {};
   const missing = checkExpect(after.text, turn.expect);
   const failed = !ok || /(^|\s)err(\s|$)/.test(after.cls) || missing.length > 0;

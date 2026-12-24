@@ -16,7 +16,9 @@ test/
     storage_guard.js            本地存储守卫：抓取只存 2000 字预览；只裁摘要覆盖的整轮；1.5M 字符总预算
     skill_state.js              技能状态推导：只有历史里仍有 activate_skill 成功调用/结果才算激活
     session_store.js            助手会话按 sid 存取 sessionStorage（刷新可恢复、会话隔离、坏数据兜底）
-    conversation_store.js       助手多对话列表：切换、标题、数量上限、旧单会话数据迁移
+    conversation_store.js       对话列表归一/落盘行转换、标题、数量上限、旧单会话数据迁移
+    conversation_idb.js         IndexedDB 存档薄封装：打开/读取/事务写入对话记录
+    conversation_repository.js  浏览器级对话仓库：IndexedDB 优先、旧 sessionStorage 合并迁移、跨标签页变更广播
     conversation_summary.js     对话摘要纯函数：topic/conclusions/keyData/context/openQuestions/mode 归一、提示构建、裁剪平移
     summary_digest.js           摘要提要与保底：按轮提取问答/工具精确数字/技能摘录、按轮分批、本地 extractive 摘要
     summary_pipeline.js         摘要流水线：模型首次+重试一次，失败整批转本地保底；多批滚动合并不丢前文
@@ -25,6 +27,7 @@ test/
     tool_result_guard.js        工具结果守卫：超预算结构化压缩（保前丢尾、保留标量、附说明）与单轮累计上限
     tool_result_view.js         工具结果瘦身：查询结果进上下文前按工具裁剪长列表并保留精确数字
     live_long_conversation.js   真实模型长对话压测（可选）：无头浏览器 + 40 卡 Mock 查询源 + 真实模型 6 轮，记录每轮 usage/工具/摘要并断言关键数字
+    live_cross_tab.js           跨标签页存档验收（可选、不调用模型）：A 写 IndexedDB → B 读到并显示历史 → B 新建后 A 自动刷新
     snapshot_view.js            快照状态卡：只保留数据组/模型/层/chunk/卡数/defaultCard/版本（≤1200 字），不含耗时明细
     system_prompt.js            系统提示回归：通用约束保留、细节路由留在 Skill、字数 ≤1600
     context_guard.js            发送前总账闸门：工具 schema 估算、150K 触发摘要、784K 硬线、摘要切分规划
@@ -67,6 +70,7 @@ node test/agent/storage_guard.js
 node test/agent/skill_state.js
 node test/agent/session_store.js
 node test/agent/conversation_store.js
+node test/agent/conversation_repository.js
 node test/agent/conversation_summary.js
 node test/agent/summary_digest.js
 node test/agent/summary_pipeline.js
@@ -108,6 +112,9 @@ node test/workload-analysis/accept-smoke.js
 node test/agent/live_long_conversation.js
 # 只校验 window.PAE_AGENT_CONFIG 运行时窗口显示（不调用模型）
 LIVE_PROBE_ONLY=1 LIVE_WINDOW=256000 node test/agent/live_long_conversation.js
+
+# 跨标签页存档验收（需 3000 已启动、本机 Chrome/Edge；不调用模型）
+node test/agent/live_cross_tab.js
 
 # 显存 golden（需要 kv-cache-analyse 源仓库）
 node test/kv-calculator/golden.mjs --src /path/to/kv-cache-analyse
