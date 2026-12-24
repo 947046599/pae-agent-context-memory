@@ -1,15 +1,14 @@
 // 发送前总账与摘要压缩的纯函数：算总量、决定动作（ok/summarize/block）、规划哪些历史进摘要。
 import assert from 'node:assert/strict';
-import {
-  SUMMARY_TRIGGER_TOKENS, TOOL_LOOP_RESERVE_TOKENS, HARD_INPUT_TOKENS,
-} from '../../frontend/agent/src/context_budget.js';
+import { resolveContextBudget, configureContextBudget } from '../../frontend/agent/src/context_budget.js';
 import {
   toolsSchemaText, estimateStaticTokens, decideBudgetAction, planSummarySplit,
 } from '../../frontend/agent/src/context_guard.js';
 
-assert.equal(SUMMARY_TRIGGER_TOKENS, 150_000, '总账触发线 150K tokens');
-assert.equal(TOOL_LOOP_RESERVE_TOKENS, 100_000);
-assert.equal(HARD_INPUT_TOKENS, 784_000);
+const base = resolveContextBudget();
+assert.equal(base.summaryTriggerTokens, 150_000, '总账触发线 150K tokens');
+assert.equal(base.toolLoopReserveTokens, 100_000);
+assert.equal(base.hardInputTokens, 784_000);
 
 // 工具 schema 文本：只算启用的工具
 {
@@ -66,5 +65,14 @@ assert.equal(HARD_INPUT_TOKENS, 784_000);
   assert.equal(planSummarySplit(null, 4), null);
   assert.deepEqual(planSummarySplit(hist(10), 0), { cut: 10, keep: 0 }, 'keepTail=0 可全压');
 }
+
+// 运行时换 256K 窗口：总账阈值跟着窗口走
+configureContextBudget({ contextWindowTokens: 256_000 });
+assert.equal(decideBudgetAction(12_800), 'ok', '12800 + 25600 预留刚好等于 38400 触发线');
+assert.equal(decideBudgetAction(12_801), 'summarize', '超过 256K 窗口的触发线先摘要');
+assert.equal(decideBudgetAction(188_800), 'summarize', '未到 188800 硬线仍可摘要');
+assert.equal(decideBudgetAction(188_801), 'block', '超过 256K 窗口的硬线拦截');
+configureContextBudget(null);
+assert.equal(decideBudgetAction(50_000), 'ok', '恢复默认 1M 窗口阈值');
 
 console.log('test/agent/context_guard.js 通过');

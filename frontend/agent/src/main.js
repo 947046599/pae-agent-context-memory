@@ -23,7 +23,7 @@ import {
   applyCalibration, contextMeterView, extractRunUsage, updateCalibration,
 } from './context_usage.js';
 import {
-  contextCaps, SUMMARY_TRIGGER_RATIO, MODEL_CONTEXT_TOKENS, SUMMARY_TRIGGER_TOKENS, HARD_INPUT_TOKENS,
+  configureContextBudget, contextCaps, getContextBudget, SUMMARY_TRIGGER_RATIO,
 } from './context_budget.js';
 import { createTurnGuard } from './tool_result_guard.js';
 import { SNAPSHOT_BRIEF_CAP, snapshotBriefJson } from './snapshot_view.js';
@@ -33,6 +33,8 @@ import {
 import {
   ageFetchScratch, formatFetchIndex,
 } from './fetch_view.js';
+
+configureContextBudget(globalThis.PAE_AGENT_CONFIG);
 
 // SDK 默认把运行轨迹（含工具返回的算子名与耗时）上报到 OpenAI tracing，与「数据不出浏览器」冲突。
 setTracingDisabled(true);
@@ -1998,10 +2000,11 @@ function mount() {
   function renderContextMeter() {
     const conv = currentConversation();
     const usage = conv && conv.usage ? conv.usage : null;
+    const budget = getContextBudget();
     const view = contextMeterView(usage, {
-      windowTokens: MODEL_CONTEXT_TOKENS,
-      triggerTokens: SUMMARY_TRIGGER_TOKENS,
-      hardTokens: HARD_INPUT_TOKENS,
+      windowTokens: budget.windowTokens,
+      triggerTokens: budget.summaryTriggerTokens,
+      hardTokens: budget.hardInputTokens,
     });
     ctxPct.textContent = view.displayPercent;
     ctxBar.style.strokeDashoffset = String(47.12 * (1 - Math.min(100, view.pct) / 100));

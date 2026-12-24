@@ -1,32 +1,96 @@
-/**
- * 1M token 上下文窗口模型（tencent/deepseek-v4.1-flash）的预算参数。
- * 1M 是模型窗口上限；日常仍把可变内容压在约 100K 字符（约 150K–180K token），控制成本与延迟。
- * 硬上限、日常运行点和前端四块字符预算集中推导，换模型时只改这一处。
- */
-export const MODEL_CONTEXT_TOKENS = 1_000_000;
-export const OUTPUT_RESERVE_TOKENS = 16_000;
-export const SAFETY_MARGIN_RATIO = 0.10;
-export const TOOL_LOOP_RESERVE_RATIO = 0.10;
-export const SOFT_INPUT_TOKENS = 180_000;
+import AGENT_CONFIG from '../agent.config.js';
 
-export const SAFETY_MARGIN_TOKENS = Math.floor(MODEL_CONTEXT_TOKENS * SAFETY_MARGIN_RATIO);
-export const TOOL_LOOP_RESERVE_TOKENS = Math.floor(MODEL_CONTEXT_TOKENS * TOOL_LOOP_RESERVE_RATIO);
-export const HARD_INPUT_TOKENS = MODEL_CONTEXT_TOKENS - SAFETY_MARGIN_TOKENS - OUTPUT_RESERVE_TOKENS - TOOL_LOOP_RESERVE_TOKENS;
-
-/** 前端四块可变内容的总字符预算（快照 + Skill 正文 + 对话历史 + 抓取暂存），按混合中文内容约合 150K–180K token */
-export const CONTEXT_BUDGET = 100 * 1024;
+/** 四块可变内容的字符额度占比（快照 / Skill 正文 / 对话历史 / 抓取暂存）。 */
 export const BUDGET_RATIO = { snap: 0.25, skill: 0.10, history: 0.55, fetch: 0.10 };
+/** 历史字符达到历史额度此比例时后台生成摘要（不影响发送前总账）。 */
 export const SUMMARY_TRIGGER_RATIO = 0.6;
-/** 发送前总账（静态输入 + 工具往返预留）超过此值：先摘要压缩历史，不直接丢内容 */
-export const SUMMARY_TRIGGER_TOKENS = 150_000;
+
+const MIN_WINDOW_TOKENS = 32_000;
+const MAX_RATIO = 0.3;
+const MIN_HARD_SHARE = 0.25;
+const FALLBACK_CONFIG = {
+  contextWindowTokens: 1_000_000,
+  outputReserveTokens: 16_000,
+  safetyMarginRatio: 0.10,
+  toolLoopReserveRatio: 0.10,
+  summaryTriggerRatio: 0.15,
+  contextBudgetRatio: 0.10,
+};
+
+function positiveNumber(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function boundedRatio(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 && n <= MAX_RATIO ? n : fallback;
+}
+
+function normalizeConfig(source, fallback) {
+  const raw = source && typeof source === 'object' ? source : {};
+  const requestedWindow = Math.floor(positiveNumber(raw.contextWindowTokens, fallback.contextWindowTokens));
+  return {
+    contextWindowTokens: requestedWindow >= MIN_WINDOW_TOKENS ? requestedWindow : fallback.contextWindowTokens,
+    outputReserveTokens: Math.floor(positiveNumber(raw.outputReserveTokens, fallback.outputReserveTokens)),
+    safetyMarginRatio: boundedRatio(raw.safetyMarginRatio, fallback.safetyMarginRatio),
+    toolLoopReserveRatio: boundedRatio(raw.toolLoopReserveRatio, fallback.toolLoopReserveRatio),
+    summaryTriggerRatio: boundedRatio(raw.summaryTriggerRatio, fallback.summaryTriggerRatio),
+    contextBudgetRatio: boundedRatio(raw.contextBudgetRatio, fallback.contextBudgetRatio),
+  };
+}
+
+const FILE_CONFIG = normalizeConfig(AGENT_CONFIG, FALLBACK_CONFIG);
+let runtimeOverrides = null;
+let activeBudget = null;
+
+/**
+ * 按窗口推导全部阈值：硬上限 = 窗口 − 安全余量 − 输出预留 − 工具循环预留；
+ * 摘要触发线和四块字符预算按窗口比例缩放，非法配置回落 agent.config.js 的值。
+ */
+export function resolveContextBudget(overrides) {
+  const cfg = normalizeConfig(overrides, FILE_CONFIG);
+  const windowTokens = cfg.contextWindowTokens;
+  const safetyMarginTokens = Math.floor(windowTokens * cfg.safetyMarginRatio);
+  const toolLoopReserveTokens = Math.floor(windowTokens * cfg.toolLoopReserveRatio);
+  const hardBeforeOutput = windowTokens - safetyMarginTokens - toolLoopReserveTokens;
+  const maxOutputReserve = Math.max(0, hardBeforeOutput - Math.floor(windowTokens * MIN_HARD_SHARE));
+  const outputReserveTokens = Math.min(cfg.outputReserveTokens, maxOutputReserve);
+  const hardInputTokens = hardBeforeOutput - outputReserveTokens;
+  const contextBudgetChars = Math.floor(windowTokens * cfg.contextBudgetRatio);
+  const snap = Math.floor(contextBudgetChars * BUDGET_RATIO.snap);
+  const skill = Math.floor(contextBudgetChars * BUDGET_RATIO.skill);
+  const fetch = Math.floor(contextBudgetChars * BUDGET_RATIO.fetch);
+  const history = Math.max(0, contextBudgetChars - snap - skill - fetch);
+  return {
+    windowTokens,
+    outputReserveTokens,
+    safetyMarginRatio: cfg.safetyMarginRatio,
+    safetyMarginTokens,
+    toolLoopReserveRatio: cfg.toolLoopReserveRatio,
+    toolLoopReserveTokens,
+    hardInputTokens,
+    summaryTriggerRatio: cfg.summaryTriggerRatio,
+    summaryTriggerTokens: Math.floor(windowTokens * cfg.summaryTriggerRatio),
+    contextBudgetRatio: cfg.contextBudgetRatio,
+    contextBudgetChars,
+    caps: { snap, skill, history, fetch },
+  };
+}
+
+/** 应用运行时覆盖（window.PAE_AGENT_CONFIG）；传空恢复 agent.config.js 的配置。 */
+export function configureContextBudget(overrides) {
+  runtimeOverrides = overrides && typeof overrides === 'object' ? { ...overrides } : null;
+  activeBudget = null;
+}
+
+export function getContextBudget() {
+  if (!activeBudget) activeBudget = resolveContextBudget(runtimeOverrides);
+  return activeBudget;
+}
 
 export function contextCaps() {
-  return {
-    snap: Math.floor(CONTEXT_BUDGET * BUDGET_RATIO.snap),
-    skill: Math.floor(CONTEXT_BUDGET * BUDGET_RATIO.skill),
-    history: Math.floor(CONTEXT_BUDGET * BUDGET_RATIO.history),
-    fetch: Math.floor(CONTEXT_BUDGET * BUDGET_RATIO.fetch),
-  };
+  return getContextBudget().caps;
 }
 
 const CJK_RE = /[\u3400-\u9fff\u3040-\u30ff\uf900-\ufaff]/;

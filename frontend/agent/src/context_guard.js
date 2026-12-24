@@ -1,6 +1,4 @@
-import {
-  estimateTokens, SUMMARY_TRIGGER_TOKENS, HARD_INPUT_TOKENS, TOOL_LOOP_RESERVE_TOKENS,
-} from './context_budget.js';
+import { estimateTokens, getContextBudget } from './context_budget.js';
 
 /** 把当前启用工具的 schema 拼成文本，用于 token 粗估（未启用或 isEnabled 抛错的跳过）。 */
 export function toolsSchemaText(tools) {
@@ -36,10 +34,11 @@ export function estimateStaticTokens(input) {
 
 /** ok：正常发；summarize：先摘要压缩历史；block：超过硬线不发送。 */
 export function decideBudgetAction(staticTokens, opts) {
+  const budget = getContextBudget();
   const o = opts || {};
-  const trigger = o.trigger == null ? SUMMARY_TRIGGER_TOKENS : o.trigger;
-  const hard = o.hard == null ? HARD_INPUT_TOKENS : o.hard;
-  const reserve = o.reserve == null ? TOOL_LOOP_RESERVE_TOKENS : o.reserve;
+  const trigger = o.trigger == null ? budget.summaryTriggerTokens : o.trigger;
+  const hard = o.hard == null ? budget.hardInputTokens : o.hard;
+  const reserve = o.reserve == null ? budget.toolLoopReserveTokens : o.reserve;
   if (staticTokens > hard) return 'block';
   if (staticTokens + reserve > trigger) return 'summarize';
   return 'ok';

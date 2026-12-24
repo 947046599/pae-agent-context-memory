@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   extractRunUsage, updateCalibration, applyCalibration, contextMeterView,
 } from '../../frontend/agent/src/context_usage.js';
+import { configureContextBudget } from '../../frontend/agent/src/context_budget.js';
 
 // 一次提问内可能调用模型多次：窗口占用取最后一次 input，成本取累计
 {
@@ -90,5 +91,19 @@ import {
   assert.equal(contextMeterView({ lastInputTokens: 784_000 }).level, 'danger');
   assert.equal(contextMeterView({ lastInputTokens: 2_000_000 }).displayPercent, '100%');
 }
+
+// 运行时换 256K 窗口：圆环按新窗口与推导阈值显示
+configureContextBudget({ contextWindowTokens: 256_000 });
+{
+  const warn = contextMeterView({ lastInputTokens: 38_400 });
+  assert.equal(warn.windowTokens, 256_000);
+  assert.equal(warn.triggerTokens, 38_400);
+  assert.equal(warn.hardTokens, 188_800);
+  assert.equal(warn.level, 'warn');
+  assert.equal(warn.oneDecimal, '15.0');
+  assert.equal(contextMeterView({ lastInputTokens: 188_800 }).level, 'danger');
+  assert.equal(contextMeterView({ lastInputTokens: 128_000 }).displayPercent, '50%');
+}
+configureContextBudget(null);
 
 console.log('test/agent/context_usage.js 通过');

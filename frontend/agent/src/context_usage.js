@@ -1,4 +1,4 @@
-import { HARD_INPUT_TOKENS, MODEL_CONTEXT_TOKENS, SUMMARY_TRIGGER_TOKENS } from './context_budget.js';
+import { getContextBudget } from './context_budget.js';
 
 const CALIBRATION_SAMPLES = 5;
 const RATIO_MIN = 0.1;
@@ -145,18 +145,19 @@ export function applyCalibration(estimatedInput, calibration) {
   return Math.max(0, Math.round(estimated * ratio));
 }
 
-/** 圆环显示用数据：按 1M 窗口算占比，150K 触发线标黄，784K 硬线标红。 */
+/** 圆环显示用数据：按当前配置窗口算占比，摘要触发线标黄，硬线标红。 */
 export function contextMeterView(usage, options) {
+  const budget = getContextBudget();
   const opts = options || {};
   const windowTokens = Number.isFinite(+opts.windowTokens) && +opts.windowTokens > 0
     ? Math.floor(+opts.windowTokens)
-    : MODEL_CONTEXT_TOKENS;
+    : budget.windowTokens;
   const triggerTokens = Number.isFinite(+opts.triggerTokens) && +opts.triggerTokens > 0
     ? Math.floor(+opts.triggerTokens)
-    : SUMMARY_TRIGGER_TOKENS;
+    : budget.summaryTriggerTokens;
   const hardTokens = Number.isFinite(+opts.hardTokens) && +opts.hardTokens > 0
     ? Math.floor(+opts.hardTokens)
-    : HARD_INPUT_TOKENS;
+    : budget.hardInputTokens;
   const tokens = usage ? nonNeg(usage.lastInputTokens ?? usage.inputTokens) : 0;
   const pct = windowTokens > 0 ? Math.max(0, Math.min(100, (tokens / windowTokens) * 100)) : 0;
   const level = tokens >= hardTokens ? 'danger' : (tokens >= triggerTokens ? 'warn' : 'ok');
