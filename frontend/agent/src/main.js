@@ -12,6 +12,7 @@ import {
 } from './conversation_summary.js';
 import { summarizeTurns, summaryRequestTimeoutMs } from './summary_pipeline.js';
 import { pageTitle, modelStructureHints, modelPageCtxFor } from './page_context.js';
+import { HISTORY_MESSAGE_CAP, withinBaseMessageBudget } from './chat_message_budget.js';
 import {
   agentItemsChars, historyFromItems, itemsFromHistory, splitAgentTurns, trimAgentItems,
 } from './agent_history.js';
@@ -555,7 +556,7 @@ async function finishChatTurn() {
   if (!conv) return;
   const beforeItems = Array.isArray(conv.items) ? conv.items : [];
   const before = historyFromItems(beforeItems).length;
-  const trimmedItems = trimAgentItems(beforeItems, contextCaps().history);
+  const trimmedItems = trimAgentItems(beforeItems, contextCaps().history, HISTORY_MESSAGE_CAP);
   const removedItems = beforeItems.slice(0, Math.max(0, beforeItems.length - trimmedItems.length));
   conv.items = trimmedItems;
   syncCurrentSkillsFromHistory(conv);
@@ -830,23 +831,24 @@ function ensureStorageFits() {
 async function ensureTurnFitsBudget(questionText, onCompacting) {
   const calibration = calibrationForModel(activeModelName());
   const tokenEstimate = () => applyCalibration(estimateTurnStaticTokens(questionText), calibration);
+  const messagesFit = () => withinBaseMessageBudget((currentConversation() || {}).items || [], questionText);
   for (let round = 0; round < SUMMARY_MAX_ROUNDS; round++) {
     const tokens = tokenEstimate();
-    if (decideBudgetAction(tokens) !== 'summarize') break;
+    if (decideBudgetAction(tokens) !== 'summarize' && messagesFit()) break;
     if (onCompacting) onCompacting();
     const compacted = await compactHistoryWithSummary();
     if (!compacted) break;
   }
   let tokens = tokenEstimate();
   let dropped = 0;
-  if (decideBudgetAction(tokens) === 'summarize') {
+  if (decideBudgetAction(tokens) === 'summarize' || !messagesFit()) {
     if (fetchScratch.length) {
       fetchScratch = [];
       fetchScratchSeq = 0;
       tokens = tokenEstimate();
     }
     const conv = currentConversation();
-    while (decideBudgetAction(tokens) === 'summarize' && conv) {
+    while (conv && (decideBudgetAction(tokens) === 'summarize' || !messagesFit())) {
       const groups = splitAgentTurns(conv.items || []);
       if (groups.length <= 1) break;
       const before = historyFromItems(conv.items).length;
@@ -862,7 +864,7 @@ async function ensureTurnFitsBudget(questionText, onCompacting) {
     if (dropped) adjustSummaryOnTrim(dropped);
   }
   persistSession();
-  return decideBudgetAction(tokens) !== 'block';
+  return decideBudgetAction(tokens) !== 'block' && messagesFit();
 }
 
 function storeFetchScratch(data) {

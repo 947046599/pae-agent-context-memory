@@ -28,6 +28,7 @@ node test/agent/snapshot_view.js
 node test/agent/system_prompt.js
 node test/agent/page_context.js
 node test/agent/context_guard.js
+node test/agent/chat_message_budget.js
 node test/agent/fetch_view.js
 node test/workload-analysis/test.js
 node test/workload-analysis/fixture_rank.js

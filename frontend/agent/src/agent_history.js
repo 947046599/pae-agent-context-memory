@@ -1,3 +1,5 @@
+import { chatMessageCount } from './chat_message_budget.js';
+
 const TYPED_ITEMS = new Set(['function_call', 'function_call_result', 'reasoning', 'unknown', 'hosted_tool_call']);
 
 function messageText(item) {
@@ -83,18 +85,24 @@ export function itemsFromHistory(history) {
   return out;
 }
 
-/** 超预算时按整轮丢掉最早的会话，至少保留最后一轮。 */
-export function trimAgentItems(items, maxChars) {
+/** 超预算时按整轮丢掉最早的会话，至少保留最后一轮；可按字符与估算消息条数双上限裁剪。 */
+export function trimAgentItems(items, maxChars, maxMessages) {
   const groups = splitAgentTurns(items);
   if (groups.length <= 1) return groups.length ? groups[0].slice() : [];
   const limit = Math.max(0, Number.isFinite(+maxChars) ? +maxChars : 0);
+  const msgLimit = maxMessages != null && Number.isFinite(+maxMessages) && +maxMessages > 0
+    ? Math.floor(+maxMessages)
+    : Infinity;
   const sizes = groups.map((g) => {
     try { return JSON.stringify(g).length; } catch (e) { return 0; }
   });
+  const msgSizes = groups.map((g) => chatMessageCount(g));
   let total = sizes.reduce((a, b) => a + b, 0);
+  let totalMsgs = msgSizes.reduce((a, b) => a + b, 0);
   let drop = 0;
-  while (groups.length - drop > 1 && total > limit) {
+  while (groups.length - drop > 1 && (total > limit || totalMsgs > msgLimit)) {
     total -= sizes[drop];
+    totalMsgs -= msgSizes[drop];
     drop += 1;
   }
   return drop ? groups.slice(drop).flat() : groups.flat();
