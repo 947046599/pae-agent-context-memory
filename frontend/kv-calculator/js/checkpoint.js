@@ -624,6 +624,15 @@
     const groups = new Map();
     const partition = opts.ppPartition;
     const stageBytes = partition ? partition.map(() => 0) : null;
+    // The last worker owns the entire draft model. It cannot alias the
+    // first worker's input embedding (utils.spec_decode_needs_target_embed).
+    const draftNeedsEmbedding = stageBytes && enableMtp && !tensors.some(t =>
+      isMtpTensor(t.name, mainLayers) && classifyTensor(t.name) === "embedding");
+    const copyEmbedding = opts.tieWordEmbeddings || draftNeedsEmbedding;
+    // Ascend deepseek_v4/dspark.py and deepseek_v41/dspark.py keep the draft
+    // WKV weights and build a second, unsharded context_wkv_proj on the last rank.
+    const stackedWkv = stageBytes && enableMtp && /^deepseek_v4(1(_text)?)?$/.test(modelType)
+      && (opts.specMethod === "dspark" || tensors.some(t => DSPARK_NAME.test(t.name)));
     const flash = /^glm5_next(_text)?$/.test(modelType);
     let totalFull = 0;
     for (const t of tensors) {
@@ -667,17 +676,6 @@
         ? glm5ResidentBytes(t.name, numel, t.bytes) : t.bytes;
       const bpe = numel ? t.bytes / numel : 0;
       const lm = t.name.match(/(?:^|\.)layers\.(\d+)(?:\.|$)/);
-      if (stageBytes && mod !== "engram") {
-        const last = stageBytes.length - 1;
-        let stage = 0;
-        if (mtp || mod === "lm_head") stage = last;
-        else if (lm && mod !== "vision") {
-          let layer = Number(lm[1]);
-          while (stage < last && layer >= partition[stage]) layer -= partition[stage++];
-        } else if (mod === "norm") stage = last;
-        stageBytes[stage] += resident / divisor;
-        if (last && mod === "embedding" && !mtp && opts.tieWordEmbeddings) stageBytes[last] += t.bytes / divisor;
-      }
       if (lm) g.layers.add(Number(lm[1]));
       const em = t.name.match(/\.experts?\.(\d+)(?:\.|$)/);
       if (em) g.experts.add(Number(em[1]));
@@ -694,6 +692,35 @@
       sig.count += 1;
       sig.bytes += t.bytes;
       sig.resident = (sig.resident || 0) + resident;
+      if (stageBytes && mod !== "engram") {
+        const last = stageBytes.length - 1;
+        const add = i => {
+          if (!sig.stageBytes) sig.stageBytes = partition.map(() => 0);
+          sig.stageBytes[i] += resident / divisor;
+          stageBytes[i] += resident / divisor;
+        };
+        if (mtp || mod === "lm_head") {
+          add(last);
+          if (stackedWkv && /^mtp\.\d+\.attn\.wkv\./.test(t.name)) {
+            sig.stageBytes[last] += resident;
+            stageBytes[last] += resident;
+            sig.contextCopy = true;
+          }
+        }
+        else if (mod === "vision") add(0);
+        else if (lm) {
+          let stage = 0, layer = Number(lm[1]);
+          while (stage < last && layer >= partition[stage]) layer -= partition[stage++];
+          add(stage);
+        } else if (modelType === "deepseek_v4" && /(?:^|\.)hc_head_/.test(t.name)) {
+          // AscendDeepseekV4Model allocates HC parameters outside the last-rank guard.
+          for (let i = 0; i <= last; i++) add(i);
+        } else if (mod === "norm" || /(?:^|\.)hc_head_/.test(t.name)) add(last);
+        else {
+          add(0);
+          if (last && mod === "embedding" && copyEmbedding) add(last);
+        }
+      }
       g.count += 1;
       g.full_bytes += t.bytes;
       g.per_bytes += resident / divisor;
@@ -746,6 +773,8 @@
           else shard = "÷TP" + tp;
           row.shard = shard;
           row.per_bytes = Math.round(sig.resident / g.divisor);
+          if (sig.stageBytes) row.stageBytes = sig.stageBytes;
+          if (sig.contextCopy) row.shard += " + DSpark 上下文投影";
           if (sig.resident !== sig.bytes) {
             row.formula += sig.resident ? " → 加载后 " + sig.resident + " B（分片前）" : " → 加载后释放";
           }
@@ -804,7 +833,10 @@
   function rowsFromCache(owner, repo, opts) {
     const res = resultCache.get(repoKey(owner, repo));
     if (!res) return null;
+    const key = JSON.stringify(opts, Object.keys(opts).sort());
+    if (res.lastSlice?.key === key) return res.lastSlice.out;
     const out = rowsFromTensors(res.tensors, opts);
+    res.lastSlice = { key, out };
     out.caps = capabilitiesFromTensors(res.tensors, Math.trunc(opts.mainLayers || 0));
     return out;
   }

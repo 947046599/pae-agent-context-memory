@@ -516,7 +516,8 @@
       form: d.form || null,
       dp: d.dp,
       tp: d.tp,
-      pp: d.pp,
+      pp: d.pp ?? d.pipeline_parallel_size,
+      pp_layer_partition: d.pp_layer_partition,
       ep: d.ep,
       source: d.label || d.source || 'profiling'
     };

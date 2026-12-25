@@ -1003,9 +1003,14 @@ function makeTools() {
     }),
     tool({
       name: 'estimate_memory',
-      description: '用页面同一套本地公式估算每 rank 可用 KV 与预算链（GiB）。可覆盖 tp / 卡数 / 长度 / 量化。失败则返回 error，不要编造数字。',
+      description: '用页面同一套本地公式估算每 rank 可用 KV 与预算链（GiB）。可覆盖 TP / DP / EP / PP / PP 层数分配 / 卡数 / 长度 / 量化。失败则返回 error，不要编造数字。',
       parameters: z.object({
         tp: z.number().int().positive().optional().nullable(),
+        dp: z.number().int().positive().optional().nullable(),
+        ep: z.number().int().nonnegative().optional().nullable(),
+        pp: z.number().int().positive().optional().nullable(),
+        pipeline_parallel_size: z.number().int().positive().optional().nullable(),
+        pp_layer_partition: z.union([z.string(), z.array(z.number().int().positive())]).optional().nullable(),
         num_npus: z.number().int().positive().optional().nullable(),
         input_len: z.number().int().positive().optional().nullable(),
         output_len: z.number().int().min(0).optional().nullable(),
@@ -1019,7 +1024,9 @@ function makeTools() {
         const api = await waitMemory();
         if (!api) return JSON.stringify({ error: '显存页未加载' });
         const o = {};
-        if (args.tp) o.tp = args.tp;
+        for (const k of ['tp', 'dp', 'ep', 'pp', 'pipeline_parallel_size', 'pp_layer_partition']) {
+          if (args[k] != null) o[k] = args[k];
+        }
         if (args.num_npus) o.num_npus = args.num_npus;
         if (args.input_len) o.input_len = args.input_len;
         if (args.output_len != null) o.output_len = args.output_len;

@@ -42,7 +42,7 @@
     `<col style="width:15%"><col style="width:15%"><col style="width:16%"></colgroup>` +
     `<thead><tr><th style="text-align:left">模块</th>` +
     `<th style="text-align:left">计算公式</th><th>模块权重</th>` +
-    `<th style="text-align:left">分片</th><th>每卡权重</th></tr></thead><tbody>`;
+    `<th style="text-align:left">分片</th><th>每 rank 权重</th></tr></thead><tbody>`;
 
   function tableHtml(rows, totalFullBytes, totalPerBytes) {
     const body = rows.map((r) =>
@@ -85,7 +85,7 @@
       const fullText = rs.length ? (fullKnown ? gibStr(full, 3) : "—") : gibStr(0, 3);
       return `<details class="weight-block">` +
         `<summary><span class="wb-title">${esc(title)}</span>` +
-        `<span class="wb-meta">每卡 ${gibStr(per, 3)} · 全模型 ${fullText}</span></summary>` +
+        `<span class="wb-meta">每 rank ${gibStr(per, 3)} · 全模型 ${fullText}</span></summary>` +
         `${body}</details>`;
     };
     host.innerHTML =
@@ -115,6 +115,8 @@
     const cfg = innerConfig() || {};
     const st = (KVC.app && KVC.app.state) || {};
     return {
+      ppPartition: c.pp_layer_partition || null,
+      specMethod: c.spec_method || null,
       tp: Number(c.tp) || 1,
       ep: Number(c.ep) || Number(c.tp) || 1,
       isMoe: isMoeFromConfig(cfg, kv),
@@ -208,7 +210,12 @@
     if (cached && cached.rows.length) {
       renderSeq += 1;
       inFlightKey = null;
-      renderBlocks(host, cached.rows);
+      // The formula and full_bytes describe the checkpoint; the last column
+      // must reconcile with the rank shown in the memory overview.
+      const rows = c.pp_binding_stage == null ? cached.rows : cached.rows.map(r => ({
+        ...r, per_bytes: r.stageBytes?.[c.pp_binding_stage] || 0,
+      }));
+      renderBlocks(host, rows);
       if (cached.caps && KVC.app && KVC.app.onWeightCaps) KVC.app.onWeightCaps(cached.caps);
       if (KVC.app && KVC.app.endWeightLoad) {
         KVC.app.endWeightLoad({ owner: owner, repo: repo,

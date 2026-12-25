@@ -117,6 +117,8 @@ const SKIP_PATH_RES = [
   /\.effective_concurrency(\.|$)/,
   /\.pp_stages(\.|$)/,
   /\.pp_binding_stage$/,
+  // New PP API fields absent from the Python snapshots, checked in pipeline.cjs.
+  /\.pp_(stage_weights_gb|pool_binding_stages|prefill_binding_stages|decode_binding_stages|failed_stages)$/,
   /\.pp_layer_partition$/,
   // PP 场景顶层 v4_layout 是 binding stage 的切片视图（层数/页表随 stage 变），
   // 与 Python fixture 的聚合口径不同；逐 stage 字段已在上面的 pp_stages 规则里跳过。

@@ -45,12 +45,27 @@
       if (args[k] != null) serving[k] = Number(args[k]);
     }
     if (args.async_scheduling != null) serving.async_scheduling = args.async_scheduling;
-    if (args.pp != null || args.pipeline_parallel_size != null) {
-      serving.pipeline_parallel_size = Number(args.pp ?? args.pipeline_parallel_size);
+    for (const k of ["spec_method", "speculative_config", "attention_config", "cache_config", "additional_config"]) {
+      if (args[k] != null) input[k] = args[k];
     }
-    if (args.pp_layer_partition) serving.pp_layer_partition = args.pp_layer_partition;
-    if (args.dp != null) serving.dp = Number(args.dp);
-    else if (topologyChanged) delete serving.dp;
+    const ppSize = global.KVC.pp.size(args, global.KVC.pp.size(serving));
+    delete serving.pp;
+    if (ppSize !== (serving.pipeline_parallel_size ?? 1)) delete serving.pp_layer_partition;
+    serving.pipeline_parallel_size = ppSize;
+    if (args.pp_layer_partition != null) serving.pp_layer_partition = args.pp_layer_partition;
+    if (topologyChanged) {
+      const dev = global.KVC.device;
+      const dies = dev.diesPerCard(dev.normalizeDeviceFamily(input.device_type));
+      // Legacy TP-only estimates keep the card budget. PP edits keep DP fixed.
+      const cards = args.num_npus ?? (args.dp == null && args.pp == null &&
+        args.pipeline_parallel_size == null && ppSize === 1 ? input.num_npus : null);
+      const topo = global.KVC.pp.topology({
+        tp: serving.tp, pp: ppSize, num_npus: cards,
+        dp: args.dp ?? (cards == null ? serving.dp : null),
+      }, dies);
+      serving.dp = topo.dp;
+      input.num_npus = topo.num_npus;
+    }
     if (args.ep != null && args.ep !== "") {
       serving.enable_expert_parallel = Number(args.ep) !== 0;
       serving.ep = serving.enable_expert_parallel ? Number(args.ep) : (serving.tp || 1);
@@ -65,9 +80,10 @@
       input.chat_template = String(args.chat_template);
     }
     // 并行或 spec 参数覆盖时，从已缓存 checkpoint 张量重切片得到对应每卡权重
-    if (app && (app.resliceCachedWeights || app.resliceCachedWeightGb) &&
-        (topologyChanged || args.ep != null || args.num_speculative_tokens != null ||
-         args.enable_dsa_cp != null || args.pp_layer_partition)) {
+    const reslice = topologyChanged || args.spec_method != null || args.ep != null || args.num_speculative_tokens != null ||
+      args.enable_dsa_cp != null || args.pp_layer_partition != null;
+    if (reslice && !args.pp_stage_weights_gb) delete input.pp_stage_weights_gb;
+    if (reslice && !args.pp_stage_weights_gb && app && (app.resliceCachedWeights || app.resliceCachedWeightGb)) {
       const dev = global.KVC.device;
       const tp = serving.tp || 1;
       const pp = serving.pipeline_parallel_size || 1;
@@ -75,12 +91,12 @@
       const dp = serving.dp ?? world / (tp * pp);
       const ep = serving.ep || (serving.enable_expert_parallel === false ? tp : dp * tp);
       const opts = {tp, ep, pp, enableEp: serving.enable_expert_parallel !== false, partition: serving.pp_layer_partition,
-        num_speculative_tokens: serving.num_speculative_tokens, enable_dsa_cp: input.enable_dsa_cp};
+        num_speculative_tokens: serving.num_speculative_tokens, spec_method: input.spec_method, enable_dsa_cp: input.enable_dsa_cp};
       const weights = app.resliceCachedWeights ? app.resliceCachedWeights(opts)
         : {total: app.resliceCachedWeightGb(opts)};
       if (!Number.isFinite(weights?.total) || weights.total <= 0) throw new Error("权重重分片失败，无法沿用原权重");
       input.checkpoint_weight_gb_per_npu = weights.total;
-      if (!args.pp_stage_weights_gb && weights.stages) input.pp_stage_weights_gb = weights.stages;
+      if (weights.stages) input.pp_stage_weights_gb = weights.stages;
     }
     return input;
   }
@@ -121,7 +137,9 @@
         quantization: input && input.quantization,
         device_type: input && input.device_type,
         num_npus: input && input.num_npus,
-        tp: serving.tp,
+        tp: serving.tp, dp: c.dp, pp: c.pipeline_parallel_size || 1,
+        pipeline_parallel_size: c.pipeline_parallel_size || 1,
+        pp_layer_partition: c.pp_layer_partition,
         input_len: input && input.input_len,
         input_len_effective: result.input_len,
         chat_template: (input && input.chat_template) || "none",
@@ -130,7 +148,7 @@
         max_model_len: result.max_model_len,
         gpu_memory_utilization: serving.gpu_memory_utilization,
       },
-      combo: { dp: c.dp, tp: c.tp, ep: c.ep, label: c.label },
+      combo: { dp: c.dp, tp: c.tp, ep: c.ep, pp: c.pipeline_parallel_size || 1, label: c.label },
       gib: {
         npu_hbm: result.npu_hbm_gb,
         os_reserved: c.os_reserved_gb,
@@ -157,6 +175,12 @@
         pp_pool_binding_stage: c.runtime_meta?.pp_pool_binding_stage,
         pp_binding_stage: c.pp_binding_stage,
         pp_stages: c.pp_stages,
+        pp_stage_weights_gb: c.pp_stage_weights_gb,
+        stage_weight_source: c.runtime_meta?.stage_weight_source,
+        pp_pool_binding_stages: c.pp_pool_binding_stages,
+        pp_prefill_binding_stages: c.pp_prefill_binding_stages,
+        pp_decode_binding_stages: c.pp_decode_binding_stages,
+        pp_failed_stages: c.pp_failed_stages,
         planner_bytes: c.runtime_meta?.planner_bytes,
         single_max_tokens: c.single_max_tokens,
       },
@@ -219,6 +243,7 @@
         var input = null;
         try { input = app.buildEffInput(); } catch (e) { input = null; }
         var serving = (input && input.serving) || {};
+        var c = st.result?.combinations?.[0];
         return {
           model: (st.currentModel && st.currentModel.name) || (input && input.model) || null,
           quantization: input && input.quantization,
@@ -226,7 +251,16 @@
           kv_cache_dtype: input?.kv_cache_dtype || "auto",
           device_type: input && input.device_type,
           num_npus: input && input.num_npus,
-          tp: serving.tp,
+          tp: serving.tp, dp: serving.dp, ep: serving.enable_expert_parallel === false ? 0 : serving.ep,
+          pp: serving.pipeline_parallel_size || 1, pipeline_parallel_size: serving.pipeline_parallel_size || 1,
+          pp_layer_partition: c?.pp_layer_partition ?? serving.pp_layer_partition,
+          ...(c?.pp_stages ? {
+            pp_binding_stage: c.pp_binding_stage,
+            pp_pool_binding_stages: c.pp_pool_binding_stages,
+            pp_prefill_binding_stages: c.pp_prefill_binding_stages,
+            pp_decode_binding_stages: c.pp_decode_binding_stages,
+            pp_failed_stages: c.pp_failed_stages,
+          } : {}),
           input_len: input && input.input_len,
           output_len: input && input.output_len,
           error: st.error || null,
@@ -237,9 +271,10 @@
       },
       estimate: function (args) {
         var st = app.state || {};
+        if (st.weightStatus === "loading") return { error: "权重清单加载中", phase: "weight_loading" };
         var input;
         try { input = JSON.parse(JSON.stringify(app.buildEffInput())); }
-        catch (e) { return { error: "表单未就绪", phase: "form" }; }
+        catch (e) { return { error: e.message || "表单未就绪", phase: "form" }; }
         try {
           input = mergeOverrides(input, args, app);
           var result = evaluate.evaluateFromConfig(input, {});
@@ -260,7 +295,7 @@
           data.modelId = prof.modelId;
           data.dp = prof.dp;
           data.tp = prof.tp;
-          data.pp = prof.pp;
+          data.pp = prof.pp ?? prof.pipeline_parallel_size;
           data.ep = prof.ep;
           data.pp_layer_partition = prof.pp_layer_partition;
           data.source = prof.source || "profiling";
@@ -268,11 +303,18 @@
         if (args.from === "servicelog" || args.source === "servicelog") {
           var logCtx = readServicelog(app);
           if (logCtx && logCtx.ready && logCtx.params) {
+            if (logCtx.params.pp != null && logCtx.params.pp !== data.pp) delete data.pp_layer_partition;
+            if (logCtx.params.num_npus != null && logCtx.params.dp == null) delete data.dp;
             Object.keys(logCtx.params).forEach(function (k) { data[k] = logCtx.params[k]; });
             if (logCtx.name) data.name = logCtx.name;
             if (logCtx.slot) data.slot = logCtx.slot;
             data.source = (useProfiling && prof) ? "servicelog+profiling" : "servicelog";
           }
+        }
+        if (args.num_npus != null && args.dp == null) delete data.dp;
+        if (args.pp != null || args.pipeline_parallel_size != null) {
+          delete data.pp;
+          delete data.pp_layer_partition;
         }
         Object.keys(args).forEach(function (k) { data[k] = args[k]; });
         var modelHit = true;
@@ -291,7 +333,7 @@
         }
         var input;
         try { input = JSON.parse(JSON.stringify(app.buildEffInput())); }
-        catch (e) { return { error: "表单未就绪", phase: "form" }; }
+        catch (e) { return { error: e.message || "表单未就绪", phase: "form" }; }
         try {
           input = mergeOverrides(input, args, app);
           var result = evaluate.evaluateFromConfig(input, {});

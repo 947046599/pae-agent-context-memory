@@ -1372,7 +1372,15 @@
     const gpuMemoryUtilization = "gpuMemoryUtilization" in opts ? opts.gpuMemoryUtilization : null;
 
     const asyncScheduling = "asyncScheduling" in opts ? opts.asyncScheduling : null;
-    const pipelineParallelSize = opts.pipelineParallelSize ?? parallel.pipeline_parallel_size ?? 1;
+    const pipelineParallelSize = KVC.pp.size({ pp: opts.pipelineParallelSize ?? KVC.pp.size(parallel) });
+    // One layout has one in-flight batch count. Split mixed-PP API sweeps before
+    // planning, especially for SWA admission and V4 compressed caches.
+    if (parallel.combinations?.some(c => KVC.pp.size(c, pipelineParallelSize) !== pipelineParallelSize)) {
+      const plans = parallel.combinations.map(c => evaluateFromParallelJson(
+        { ...parallel, combinations: [c] }, { ...defaults },
+        { ...opts, pipelineParallelSize: KVC.pp.size(c, pipelineParallelSize) }));
+      return { ...plans[0], combinations: plans.flatMap(plan => plan.combinations) };
+    }
     const enablePrefixCaching = "enablePrefixCaching" in opts ? opts.enablePrefixCaching : null;
 
     const deviceType = String(dget(parallel, "device_type", null) || "").toLowerCase();
@@ -1585,9 +1593,9 @@
         specMethod: specMethodParallel,
         peakActivationOverride: peakActivationOverride,
         asyncScheduling: asyncScheduling,
-        pipelineParallelSize: pipelineParallelSize,
+        pipelineParallelSize,
         deviceType: deviceType,
-        memModelDims: stageProfile.model_type === "glm5_next_text" && stageProfile._pp_stage?.index > 0
+        memModelDims: stageProfile._pp_stage?.index > 0
           ? { ...memModelDims, isVL: false, visionHidden: 0, visionTokens: 0 } : memModelDims,
         rawModelConfig: rawModelConfig,
       };
@@ -1595,13 +1603,14 @@
 
     for (const combo of (dget(parallel, "combinations", null) || [])) {
       // ---- PP 分stage:切片视图 → 每 stage 全链路评估 → 瓶颈聚合 ----
-      const pp = Math.trunc(dget(combo, "pp", null)
-        || dget(parallel, "pipeline_parallel_size", null) || 1);
+      const pp = pipelineParallelSize;
       if (pp > 1) {
         const totalLayers = Math.trunc(dget(profile, "num_hidden_layers", null) || 0);
         const partition = KVC.pp.resolvePartition(
           dget(parallel, "pp_layer_partition", null), totalLayers, pp);
-        const views = KVC.pp.stageViews(profile, partition);
+        const supportWarning = KVC.pp.compatibility(rawModelConfig, runtimeSpec, specMethodParallel,
+          profile.mtp_num_layers);
+        const views = KVC.pp.stageViews({ ...profile, runtime_spec_tokens: runtimeSpec }, partition);
         const ckptWeightAll = parseFloat(dget(parallel, "checkpoint_weight_gb_per_npu", null));
         const hasCkptAll = Number.isFinite(ckptWeightAll) && ckptWeightAll > 0;
         const stageWeightsOverride = Array.isArray(dget(parallel, "pp_stage_weights_gb", null))
@@ -1614,7 +1623,7 @@
         }
         // 计算各 stage 从 checkpoint 总每卡权重按层数(+emb/lm/mtp)比例分摊的权重
         let stageCkptWeights = null;
-        if (hasCkptAll) {
+        if (hasCkptAll && !stageWeightsOverride) {
           const tpC = Math.max(1, Math.trunc(dget(combo, "tp", null) || 1));
           const hidC = Math.trunc(dget(profile, "hidden_size", null) || 0);
           const vocC = Math.trunc(dget(profile, "vocab_size", null) || 0);
@@ -1699,15 +1708,15 @@
             stageResults[i] = evaluateCombo(combo, { ...stageOptions[i], blockLimit });
           }
         }
-        // 聚合:binding stage = 真实 KV 容量瓶颈级(先比 kv_cache_size,再比 available_kv_gb);并发/kvs = 各 stage 最小值
-        let bindingI = 0;
-        for (let i = 1; i < stageResults.length; i++) {
-          const curKvs = stageResults[i].kv_cache_size || 0;
-          const bestKvs = stageResults[bindingI].kv_cache_size || 0;
-          const curKvGb = stageResults[i].available_kv_gb || 0;
-          const bestKvGb = stageResults[bindingI].available_kv_gb || 0;
-          if (curKvs < bestKvs || (curKvs === bestKvs && curKvGb < bestKvGb)) bindingI = i;
-        }
+        // Select the limiting worker before clamping. Tied workers can have different headroom.
+        const minima = values => {
+          const min = Math.min(...values);
+          return values.flatMap((v, i) => v === min ? [i] : []);
+        };
+        const poolStages = minima(limits);
+        const bindingI = poolStages.reduce((best, i) =>
+          stageResults[i].runtime_meta.feasibility.headroom_gib <
+          stageResults[best].runtime_meta.feasibility.headroom_gib ? i : best);
         const binding = stageResults[bindingI];
         const final = Object.assign({}, binding);
         for (const f of ["max_concurrency_memory", "max_concurrency_typical",
@@ -1786,26 +1795,46 @@
             required_blocks: Math.max(...checks.map(s => s.required_blocks)),
             feasible: !reasons.length, reasons,
           },
-          pp_pool_binding_stage: limits.indexOf(blockLimit),
+          warnings: [...new Set([...stageResults.flatMap(c => c.runtime_meta.warnings),
+            supportWarning, !stageWeightsOverride && "PP 阶段权重按总权重估算"].filter(Boolean))],
+          pp_pool_binding_stage: bindingI,
           stage_weight_source: stageWeightsOverride ? "provided" : "estimated",
         };
         final.single_max_tokens = Math.min(...stageResults.map(c => c.single_max_tokens));
         final.single_max_detail = stageResults.find(c => c.single_max_tokens === final.single_max_tokens).single_max_detail;
+        if (specMethodParallel) final.spec_method = specMethodParallel;
+        final.pp = pp;
         final.pipeline_parallel_size = pp;
         final.pp_layer_partition = partition;
         final.pp_binding_stage = bindingI;
+        final.pp_stage_weights_gb = stageWeightsOverride || stageCkptWeights;
+        final.pp_pool_binding_stages = poolStages;
+        final.pp_prefill_binding_stages = minima(pdStages.map(s => s.prefill.blocks_fit_per_rank));
+        final.pp_decode_binding_stages = minima(pdStages.map(s => s.decode.blocks_fit_per_rank));
+        final.pp_failed_stages = checks.flatMap((c, i) => c.feasible ? [] : [i]);
         final.pp_stages = views.map((view, i) => ({
           index: view._pp_stage.index,
           layers: view._pp_stage.end - view._pp_stage.start,
           layer_range: [view._pp_stage.start, view._pp_stage.end],
           weight_per_npu_gb: stageResults[i].weight_per_npu_gb,
+          peak_activation_gb: stageResults[i].peak_activation_gb,
+          non_torch_gb: stageResults[i].non_torch_gb,
+          os_reserved_gb: stageResults[i].os_reserved_gb,
+          npu_graph_gb: stageResults[i].npu_graph_gb,
+          physical_bytes_per_block: stageResults[i].runtime_meta.physical_bytes_per_block,
+          prefill_per_rank: pdStages[i]?.prefill.blocks_fit_per_rank,
+          decode_per_rank: pdStages[i]?.decode.blocks_fit_per_rank,
+          prefill_total: pdStages[i]?.prefill.blocks_fit_per_rank * combo.dp,
+          decode_total: pdStages[i]?.decode.blocks_fit_per_rank * combo.dp,
           available_kv_gb: stageResults[i].available_kv_gb,
           num_blocks: stageResults[i].num_blocks,
           local_num_blocks: limits[i],
           bytes_per_block: stageResults[i].bytes_per_block,
+          vision_activation_bytes: stageResults[i].mem_components?.activationVisionBytes ?? 0,
+          auto_budget_gib: stageResults[i].runtime_meta.auto_budget_gib,
+          planner_bytes: stageResults[i].runtime_meta.planner_bytes,
           ...(stageResults[i].glm5_next_layout ? {
             glm5_next_layout: stageResults[i].glm5_next_layout,
-            vision_activation_bytes: stageResults[i].mem_components.activationVisionBytes,
           } : {}),
           allocated_bytes: stageResults[i].runtime_meta.allocated_bytes,
           feasibility: stageResults[i].runtime_meta.feasibility,
@@ -1960,7 +1989,24 @@
     if (overrides == null) overrides = {};
     const ov = (k) => (k in overrides && overrides[k] !== null && overrides[k] !== undefined)
       ? overrides[k] : undefined;
-    const serving = dget(input, "serving", null) || {};
+    const serving = { ...input.serving };
+    for (const key of ["tp", "dp", "ep", "pp_layer_partition"]) {
+      if (input[key] != null) serving[key] = input[key];
+    }
+    serving.pipeline_parallel_size = KVC.pp.size(overrides, KVC.pp.size(input, KVC.pp.size(serving)));
+    if (serving.ep != null && Number(serving.ep) === 0) {
+      serving.enable_expert_parallel = false;
+      delete serving.ep;
+    }
+    const dies = KVC.device.diesPerCard(KVC.device.normalizeDeviceFamily(input.device_type));
+    if (input.num_npus == null && serving.tp != null && serving.dp != null) {
+      input = { ...input, num_npus: KVC.pp.topology({
+        ...serving, tp: ov("tp") ?? serving.tp, pp: serving.pipeline_parallel_size,
+      }, dies).num_npus };
+    }
+    if (dies > 1 && Number.isInteger(Number(input.num_npus) * dies) && Number(input.num_npus) % 1) {
+      throw new Error("A3 每卡 2 die，TP × PP × DP 必须为 2 的倍数");
+    }
     const model = dget(input, "model", null);
     const quantization = dget(input, "quantization", null);
     const flash = KVC.util.innerConfig(input.model_config || {}).model_type === "glm5_next_text";
@@ -2081,6 +2127,8 @@
       throw new Error("视觉注意力头数 " + visionHeads + " 无法均分给 TP=" + tp + "，请调整 TP 或视觉并行模式");
     }
     const partitionRaw = dget(serving, "pp_layer_partition", null);
+    if (partitionRaw != null) KVC.pp.resolvePartition(partitionRaw, profile.num_hidden_layers, pp);
+    if (pp > 1) KVC.pp.validateFeatures(input, serving);
     let dp;
     if (pp > 1) {
       if ((Math.floor(worldSize / tp)) % pp !== 0) {
@@ -2161,7 +2209,8 @@
       // DSA CP(默认开):关掉后 wq_b 从复制变成 ÷TP
       enable_dsa_cp: ("enable_dsa_cp" in input) ? input.enable_dsa_cp : null,
       enable_expert_parallel: enableEpInput,
-      spec_method: dget(input, "spec_method", null) || dget(serving, "spec_method", null),
+      spec_method: input.spec_method ?? serving.spec_method ?? input.speculative_config?.method
+        ?? serving.speculative_config?.method ?? null,
       use_v2_model_runner: ("use_v2_model_runner" in input) ? input.use_v2_model_runner
         : dget(serving, "use_v2_model_runner", null),
       shared_kv_backing: input.shared_kv_backing,

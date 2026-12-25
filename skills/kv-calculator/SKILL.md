@@ -14,4 +14,4 @@ description: "本地 KV Cache 计算器：估算每 rank 可用 KV / 权重 / �
 3. `estimate_memory` 返回纯引擎估算。先检查 `feasibility`，不可行时说明原因并将数字标为理论试算。分别报告 P、D 与混部显存并发，三者不能相加。切换量化需要先在页面选择匹配的权重仓库并等待权重就绪。
 4. 若返回 `error`：请用户打开中间页改参数，不要编数字
 
-导入 Profiling 后 Flash / Pro 会映射到同名模型；DP/TP 来自 rank 目录名。PP/EP 只作提示。
+导入 Profiling 后 Flash / Pro 会映射到同名模型；DP、TP、PP、EP 来自 rank 目录名。修改 PP 时保留 TP、DP，按 TP × PP × DP 计算所需 rank 数，A3 每卡 2 个 rank。可通过 `pp_layer_partition` 指定每级主干层数（正整数数组或逗号分隔的字符串），留空按 vLLM 自动分层。查看 `pool.pp_stages` 可区分块池、Prefill、Decode 瓶颈。

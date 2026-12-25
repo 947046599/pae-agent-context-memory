@@ -591,8 +591,9 @@ console.log("多家族回归校验(V4.1 PP=2 / V4 长 prompt / GLM-5.2 / Qwen3.5
   // Both 20-layer stages contain an entire projected SWA group of four padded pages.
   for (const stage of cPp.pp_stages) eq(stage.bytes_per_block, 3 * 131072 + 69632, "PP2 跨组共用的四个槽位");
   eq(cPp.kv_bytes_per_token, 3616, "V4.1 PP=2 并发瓶颈级页大小");
-  eq(cPp.pp_binding_stage, 1, "stage1 限制并发");
-  eq(cPp.runtime_meta.pp_pool_binding_stage, 1, "等宽的两级中剩余显存更少的 stage1 限制块数");
+  // This request has spec disabled. Draft layers must not bias the weight estimate.
+  eq(cPp.pp_stage_weights_gb.join(","), "40,40", "关闭 spec 后不向末级分摊草稿层");
+  eq(cPp.pp_pool_binding_stages.join(","), "0,1", "等宽等权重的两个阶段共同限制块数");
   eq(cPp.num_blocks, Math.min(...cPp.pp_stages.map(s => s.local_num_blocks)), "PP 共用最小块数");
   const wSum = cPp.pp_stages.reduce((a, s) => a + s.weight_per_npu_gb, 0);
   eq(Math.abs(wSum - 80) < 0.01, true, `V4.1 PP=2 各 stage 权重之和 ≈ ckpt 80 GiB (${wSum})`);

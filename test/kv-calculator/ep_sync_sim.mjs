@@ -112,18 +112,18 @@ function evalError(desc, wantIncludes) {
   }
 }
 
-// ---- 场景 1:导入并行参数 → 原样回填(UI 已移除 PP),引擎通过 ----
-console.log("场景 1:DeepSeek-V4-Flash(MoE)+ 导入 dp1/tp2/ep2(2 卡)");
+// ---- 场景 1:导入并行参数 → 原样回填(包含 PP),引擎通过 ----
+console.log("场景 1:DeepSeek-V4-Flash(MoE)+ 导入 dp1/tp2/pp4/ep2(8 卡)");
 app.selectByName("DeepSeek-V4-Flash");
 app.applyData({ dp: 1, tp: 2, pp: 4, ep: 2, source: "profiling" });
 check(fakeEl("f-tp").value, 2, "导入后 TP(原样)");
 check(fakeEl("f-dp").value, 1, "导入后 DP(原样)");
 check(fakeEl("f-ep").value, 2, "导入后 EP(原样)");
-check(app.buildEffInput().serving.pipeline_parallel_size, undefined, "UI 不再传递 PP");
-check(app.buildEffInput().num_npus, 2, "导入后卡数(=dp×tp)");
+check(app.buildEffInput().serving.pipeline_parallel_size, 4, "UI 传递 PP");
+check(app.buildEffInput().num_npus, 8, "导入后卡数(=dp×tp×pp)");
 const c1 = evalOk("导入后引擎计算");
 check(c1 && c1.ep, 2, "引擎 combo.ep");
-check(c1 && c1.label.includes("DP1TP2EP2"), true, "引擎 label");
+check(c1 && c1.label.includes("DP1TP2PP4EP2"), true, "引擎 label");
 
 // ---- 场景 2:模型默认(EP/DP 空)+ 导入 dp/tp 无 ep → 缺省 EP=TP×DP ----
 console.log("场景 2:重新选模型(EP 空)+ 导入 dp2/tp2(4 卡)无 ep");
@@ -214,6 +214,7 @@ console.log("场景 11:服务化日志参数预填(模型/并行/mml/mns/mnbt/ut
 const VPP = require(path.join(root, "..", "vllm-scheduler", "js", "parser.js"));
 const servicelogMap = require(path.join(root, "..", "query", "servicelog_map.js"));
 const dsv4Log = [
+  'VLLM_PP_LAYER_PARTITION="9,11,11,12"',
   "(APIServer pid=1) INFO 09-18 15:46:46 [api_utils.py:273] non-default args: {'model_tag': '/home/weights/DeepSeek-V4-Flash-w8a8-mtp', 'model': '/home/weights/DeepSeek-V4-Flash-w8a8-mtp', 'max_model_len': 133120, 'quantization': 'ascend', 'pipeline_parallel_size': 4, 'tensor_parallel_size': 2, 'enable_expert_parallel': True, 'gpu_memory_utilization': 0.88, 'enable_prefix_caching': False, 'max_num_batched_tokens': 8192, 'max_num_seqs': 64, 'async_scheduling': True, 'speculative_config': {'num_speculative_tokens': 3, 'method': 'mtp'}}",
   "(APIServer pid=1) WARNING 09-18 15:46:48 [utils.py:1261] For deepseek_v4 model, block size should be 32, 64 or 128. Setting block size to 32 for better performance.",
   "(EngineCore pid=2) INFO 09-18 15:47:09 [core.py:116] Initializing a V1 LLM engine with config: model='/home/weights/DeepSeek-V4-Flash-w8a8-mtp', speculative_config=SpeculativeConfig(method='mtp', model='x', num_spec_tokens=3), tensor_parallel_size=2, pipeline_parallel_size=4, data_parallel_size=1",
@@ -232,7 +233,8 @@ check(fakeEl("model-select").value, "DeepSeek-V4-Flash", "模型选择(去后缀
 check(fakeEl("f-tp").value, 2, "TP=2");
 check(fakeEl("f-dp").value, 1, "DP=1");
 check(fakeEl("f-ep").value, 2, "EP=2(enableEP→DP×TP)");
-check(app.buildEffInput().num_npus, 2, "卡数=dp×tp=2 (UI 不带 PP)");
+check(app.buildEffInput().num_npus, 8, "日志卡数=dp×tp×pp=8");
+check(app.buildEffInput().serving.pp_layer_partition, "9,11,11,12", "服务化日志导入自定义分层");
 check(fakeEl("f-max_model_len").value, 133120, "mml=133120");
 check(fakeEl("form-runtime").innerHTML.includes("f-max_num_seqs"), false, "表单不再渲染 max_num_seqs 输入");
 check(fakeEl("f-max_num_seqs").value, "", "mns 不再回填表单");
@@ -244,7 +246,7 @@ check(fakeEl("form-runtime").innerHTML.includes("f-async_scheduling"), false, "�
 check(fakeEl("f-async_scheduling").value, "", "async_scheduling 不再回填表单");
 check(app.state.prefillSource, "servicelog", "预填来源=服务化日志(仅提示用)");
 const c11 = evalOk("日志预填后引擎计算");
-check(c11 && c11.label.includes("DP1TP2EP2"), true, "引擎 label=DP1TP2EP2");
+check(c11 && c11.label.includes("DP1TP2PP4EP2"), true, "引擎 label=DP1TP2PP4EP2");
 // 关键:日志里的实测字段不参与计算,页面口径与不挂日志完全一致
 fakeEl("deploy-config").firstChild = { textContent: "" };
 app.state.checkpointWeightBytes = 40 * 1073741824;

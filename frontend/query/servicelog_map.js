@@ -8,7 +8,9 @@
     if (f.model) out.modelId = String(f.model).split('/').pop();
     if (f.dp != null) out.dp = f.dp;
     if (f.tp != null) out.tp = f.tp;
-    if (f.pp != null) out.pp = f.pp;
+    if (f.pp != null || f.pipeline_parallel_size != null) out.pp = f.pp ?? f.pipeline_parallel_size;
+    if (f.pp_layer_partition != null) out.pp_layer_partition = f.pp_layer_partition;
+    if (f.enableEP === false) out.ep = 0;
     if (f.ep != null && f.enableEP !== false) out.ep = f.ep;
     if (f.mml != null) out.max_model_len = f.mml;
     if (f.mns != null) out.max_num_seqs = f.mns;

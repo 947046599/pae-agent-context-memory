@@ -48,6 +48,7 @@
     <fieldset>
       <legend>并行策略</legend>
       <div class="form-grid" id="form-parallel"></div>
+      <div class="pp-cards">所需 NPU 卡数 <strong id="pp-cards">—</strong></div>
     </fieldset>
     <fieldset>
       <legend>服务参数</legend>
@@ -81,7 +82,7 @@
 
     <div class="panel">
       <div class="panel-heading">
-        <div><span class="eyebrow">MEMORY MAP</span><h2>显存构成</h2></div>
+        <div><span class="eyebrow">MEMORY MAP</span><h2>显存构成 <span id="pp-binding"></span></h2></div>
         <span class="unit-pill" id="mem-total">GiB</span>
       </div>
       <div id="mem-stack"></div>
@@ -93,6 +94,10 @@
         <div id="weight-split"></div>
       </div>
       <div id="host-memory"></div>
+      <details class="detail-box" id="pp-details" hidden>
+        <summary>PP 分阶段明细</summary>
+        <div id="pp-table"></div>
+      </details>
     </div>
 
     <div class="panel">

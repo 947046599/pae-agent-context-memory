@@ -223,6 +223,10 @@
       if (found.mml == null && (m = line.match(/max_model_len[=: ]+(\d+)/))) found.mml = +m[1];
       if (found.dp == null && (m = line.match(/data_parallel_size[=: ]+(\d+)/))) found.dp = +m[1];
       if (found.tp == null && (m = line.match(/tensor_parallel_size[=: ]+(\d+)/))) found.tp = +m[1];
+      if (found.pp_layer_partition == null &&
+          (m = line.match(/(?:VLLM_PP_LAYER_PARTITION|pp_layer_partition)["']?\s*[:=]\s*["'\[]?\s*(\d+(?:\s*,\s*\d+)+)/i))) {
+        found.pp_layer_partition = m[1].split(',').map(Number);
+      }
       if (found.pp == null && (m = line.match(/pipeline_parallel_size[=: ]+(\d+)/))) found.pp = +m[1];
       if (found.ep == null && (m = line.match(/expert_parallel_size[=: ]+(\d+)/))) found.ep = +m[1];
       if (found.enableEP == null && (m = line.match(/enable_expert_parallel[=: ]+(True|False)/))) found.enableEP = m[1] === 'True';

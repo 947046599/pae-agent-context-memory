@@ -597,6 +597,28 @@ console.log("12. PA.memory.estimate & PA.memory.apply:");
   ok(cachedApply.gib && cachedApply.gib.weight_per_rank > 0, "PA.memory.apply returns positive gib.weight_per_rank when cached");
   eq(globalThis.PA.memory.get_context().model, "GLM-5.2", "get_context reflects applied model GLM-5.2");
 
+  const memory = globalThis.PA.memory;
+  const layers = glmInner.num_hidden_layers;
+  const ppApply = memory.apply({ tp: 2, dp: 2, pipeline_parallel_size: 2, ep: 0,
+    pp_layer_partition: [1, layers - 1], num_speculative_tokens: 0 });
+  ok(!ppApply.error, "cached PP apply: " + (ppApply.error || "ok"));
+  eq(memory.get_context().pp, 2, "context includes PP");
+  eq(memory.get_context().pp_layer_partition.join(","), "1," + (layers - 1), "context reports actual layers");
+  eq(memory.get_context().num_npus, 8, "apply multiplies TP, DP and PP");
+  eq(ppApply.pool.pp_stages.length, 2, "apply returns both stages");
+  eq(ppApply.pool.stage_weight_source, "provided", "cached PP uses tensor headers");
+  eq(ppApply.concurrency.prefill.total, app.state.result.combinations[0].pd_concurrency.prefill.total_concurrency, "page/API prefill");
+  eq(ppApply.concurrency.decode.total, app.state.result.combinations[0].pd_concurrency.decode.total_concurrency, "page/API decode");
+  eq(fakeEl("pp-details").hidden, false, "details visible with PP");
+  const estimate4 = memory.estimate({ pp: 4 });
+  eq(estimate4.assumptions.num_npus, 16, "PP-only override preserves TP/DP");
+  eq(estimate4.pool.pp_stages.length, 4, "PP-only estimate clears old partition");
+  eq(memory.get_context().pp, 2, "estimate is read-only");
+  ok(memory.estimate({ pp: 2, pp_layer_partition: "0," + layers }).error.includes("0 层"), "zero layer rejected");
+  ok(memory.apply({ num_npus: 3, dp: 2, tp: 2, pp: 4 }).error.includes("不匹配"), "inconsistent cards rejected");
+  const back = memory.apply({ pp: 1 });
+  ok(!back.error && fakeEl("pp-details").hidden, "return to PP1 clears details and stage weights");
+
   // Switch to uncached Qwen3-8B -> synchronous loading response
   const uncachedApply = globalThis.PA.memory.apply({ model: "Qwen3-8B" });
   eq(uncachedApply.phase, "weight_loading", "PA.memory.apply returns phase=weight_loading when target model is not cached");

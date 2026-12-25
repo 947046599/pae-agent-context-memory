@@ -614,3 +614,16 @@ body::after { background: var(--pie-weight); bottom: -300px; left: -180px; opaci
 .conc-details > summary::before { content: "▸"; color: var(--text-faint); font-size: 11px; margin-right: 6px; }
 .conc-details[open] > summary { margin-bottom: 10px; color: var(--text); }
 .conc-details[open] > summary::before { content: "▾"; }
+
+#fw-pp_layer_partition { grid-column: 1 / -1; }
+.pp-cards { display: flex; justify-content: space-between; margin-top: 12px; font-size: 13px; }
+#pp-binding { font-size: 13px; color: var(--text-muted); }
+#pp-details[hidden] { display: none; }
+#pp-details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+#pp-table { overflow-x: auto; font-size: 12px; font-variant-numeric: tabular-nums; }
+#pp-table table { width: 100%; table-layout: auto; white-space: nowrap; }
+#pp-table td, #pp-table th { padding: 7px 5px; font-size: 12px; }
+#pp-table .pp-status { white-space: normal; min-width: 60px; }
+#pp-table .pp-status span { display: inline-block; }
+#pp-table .pp-limit { color: var(--accent); font-weight: 700; }
+#pp-table .pp-fail { color: var(--danger, #d04a40); font-weight: 700; }
