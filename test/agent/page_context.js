@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
   PAGE_TITLES, pageTitle, modelPageContextText, modelStructureHints, modelPageCtxFor,
+  toolAllowedOnPage, skillPageStatus,
 } from '../../frontend/agent/src/page_context.js';
 
 // 页面 id → 中文名，和 shell.js PAGES 标题一致
@@ -59,6 +60,45 @@ assert.equal(modelPageCtxFor('kv-calculator', ctx), null, '在显存页不采用
 assert.equal(modelPageCtxFor('vllm-model-visualize', { page: 'kv-calculator' }), null, '页面不符不上报');
 assert.equal(modelPageCtxFor('vllm-model-visualize', null), null);
 
+// 页面型工具只在各自页面启用；普通 Profiling / 抓取 / 社区工具不按页面隔离
+assert.equal(toolAllowedOnPage('get_memory_context', 'kv-calculator'), true);
+assert.equal(toolAllowedOnPage('estimate_memory', 'kv-calculator'), true);
+assert.equal(toolAllowedOnPage('get_memory_context', 'vllm-scheduler'), false);
+assert.equal(toolAllowedOnPage('get_scheduler_context', 'kv-calculator'), false);
+assert.equal(toolAllowedOnPage('simulate_scheduler', 'vllm-scheduler'), true);
+assert.equal(toolAllowedOnPage('get_host_context', 'kv-calculator'), false);
+assert.equal(toolAllowedOnPage('get_host_context', 'host-analysis'), true);
+assert.equal(toolAllowedOnPage('get_overview', 'home'), true, '跨页查询工具不按页面禁用');
+
+// skill_detect 返回当前页与当前真正启用的工具，避免把历史里其他页面的 Skill 当当前页面依据
+{
+  const scheduler = {
+    id: 'vllm-scheduler',
+    tools: ['get_scheduler_context', 'simulate_scheduler', 'skill_detect'],
+    hint: '#vllm-scheduler',
+  };
+  const onKv = skillPageStatus(scheduler, 'kv-calculator', true);
+  assert.equal(onKv.current_page, 'kv-calculator');
+  assert.equal(onKv.current_page_title, '显存计算');
+  assert.equal(onKv.required_page, 'vllm-scheduler');
+  assert.equal(onKv.page_matches, false);
+  assert.deepEqual(onKv.enabled_tools, ['skill_detect'], '调度仿真工具在显存页不启用');
+  const onScheduler = skillPageStatus(scheduler, 'vllm-scheduler', true);
+  assert.equal(onScheduler.page_matches, true);
+  assert.deepEqual(onScheduler.enabled_tools, scheduler.tools);
+  const inactive = skillPageStatus(scheduler, 'vllm-scheduler', false);
+  assert.equal(inactive.active, false);
+  assert.deepEqual(inactive.enabled_tools, [], '未激活的 Skill 不报告可用工具');
+  const shared = skillPageStatus(
+    { id: 'profiling-query', tools: ['get_overview', 'skill_detect'] },
+    'home',
+    true,
+  );
+  assert.equal(shared.required_page, null);
+  assert.equal(shared.page_matches, null);
+  assert.deepEqual(shared.enabled_tools, ['get_overview', 'skill_detect']);
+}
+
 // 接线回归：壳接收 iframe 上报并暴露 paePageCtx；模型结构页发送选择上下文；agent 提示使用页面名与模型页提示
 const root = new URL('../../', import.meta.url);
 const shell = fs.readFileSync(new URL('frontend/shell/shell.js', root), 'utf8');
@@ -71,5 +111,7 @@ assert.ok(viz.includes("type: 'pae-page-ctx', source: 'model'"), '模型结构�
 assert.ok(viz.includes('notifyPageContext();'), '渲染或切换选择后上报上下文');
 assert.ok(main.includes('modelStructureHints(modelPageCtxFor(page, currentPageCtx()))'), 'agent 在模型结构页注入页面提示');
 assert.ok(main.includes("'（' + pageTitle(page) + '）。'"), '当前页面同时带中文名');
+assert.ok(main.includes('skillDeclares(name) && toolAllowedOnPage(name, currentPage())'), '页面型工具按当前页启用');
+assert.ok(main.includes('...skillPageStatus(found, page, !!activeSkills[id])'), 'skill_detect 返回权威当前页');
 
 console.log('test/agent/page_context.js 通过');

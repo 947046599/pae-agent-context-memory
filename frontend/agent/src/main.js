@@ -11,7 +11,10 @@ import {
   adjustSummaryCovered, buildSummaryPrompt, parseSummaryText, summaryStatusLines,
 } from './conversation_summary.js';
 import { summarizeTurns, summaryRequestTimeoutMs } from './summary_pipeline.js';
-import { pageTitle, modelStructureHints, modelPageCtxFor } from './page_context.js';
+import {
+  pageTitle, modelStructureHints, modelPageCtxFor, toolAllowedOnPage, skillPageStatus,
+} from './page_context.js';
+import { createSummaryScheduler, historyCountThroughTail } from './summary_scheduler.js';
 import { HISTORY_MESSAGE_CAP, withinBaseMessageBudget } from './chat_message_budget.js';
 import { mergeSkillEntry, refillActiveSkills } from './skill_catalog.js';
 import {
@@ -643,13 +646,16 @@ function applySummaryResult(conv, result) {
 }
 
 /** 历史达到阈值时把较早的对话压成结构化摘要；失败不影响本轮回答，下次再试。 */
-async function maybeSummarize() {
-  const conv = currentConversation();
-  if (!conv) return;
-  if (agentItemsChars(conv.items) < Math.floor(contextCaps().history * SUMMARY_TRIGGER_RATIO)) return;
+async function maybeSummarize(convId) {
+  const requestedId = String(convId || '').trim();
+  const conv = requestedId ? conversations.find((c) => c.id === requestedId) : currentConversation();
+  if (!conv) return false;
+  const items = Array.isArray(conv.items) ? conv.items : [];
+  if (agentItemsChars(items) < Math.floor(contextCaps().history * SUMMARY_TRIGGER_RATIO)) return false;
   const covered = conv.summary ? conv.summary.covered || 0 : 0;
-  if (conv.summary && chatHistory.length - covered < SUMMARY_MIN_UNCOVERED) return;
-  const groups = splitAgentTurns(conv.items || []);
+  const itemChatCount = historyFromItems(items).length;
+  if (conv.summary && itemChatCount - covered < SUMMARY_MIN_UNCOVERED) return false;
+  const groups = splitAgentTurns(items);
   let start = 0;
   let coveredLeft = Math.max(0, Math.floor(+covered || 0));
   for (; start < groups.length; start++) {
@@ -658,21 +664,28 @@ async function maybeSummarize() {
     break;
   }
   const pendingItems = groups.slice(start).flat();
-  if (!pendingItems.length) return;
+  if (!pendingItems.length) return false;
+  const snapshotTail = items[items.length - 1] || null;
   try {
     const result = await summarizeItems(conv.summary, pendingItems);
-    if (!result || !result.summary) return;
+    if (!result || !result.summary) return false;
     const target = conversations.find((c) => c.id === conv.id);
-    if (!target) return;
+    if (!target) return false;
+    const coveredNow = historyCountThroughTail(target.items, snapshotTail);
+    if (coveredNow == null) return false;
     target.summary = {
-      ...result.summary, covered: chatHistory.length, mode: result.mode, updatedAt: Date.now(),
+      ...result.summary, covered: coveredNow, mode: result.mode, updatedAt: Date.now(),
     };
     applySummaryResult(target, result);
     persistSession();
+    return true;
   } catch (e) {
     // 摘要失败不影响对话；保留旧摘要，下次达到条件再试
+    return false;
   }
 }
+
+const summaryScheduler = createSummaryScheduler((convId) => maybeSummarize(convId));
 
 function estimateTurnStaticTokens(questionText) {
   const systemText = systemWithSnap(buildSnapshotCached());
@@ -1329,12 +1342,14 @@ function detectSkill(args) {
   const id = String((args && (args.skill_id || args.id)) || '').trim();
   const found = findSkill(id);
   if (!found) return JSON.stringify({ error: '未找到 Skill: ' + id });
+  const page = currentPage();
   return JSON.stringify({
     ok: true,
     skill_id: id,
     handler: found.handler,
     hint: found.hint || '',
     message: found.description || '',
+    ...skillPageStatus(found, page, !!activeSkills[id]),
   });
 }
 
@@ -1378,6 +1393,7 @@ function systemWithSnap(snap) {
   let extra = '';
   const page = currentPage();
   extra += '\n当前页面：' + page + '（' + pageTitle(page) + '）。';
+  extra += '\n问「现在在什么界面」只认当前页面和 skill_detect 返回的 current_page；历史里保留的其他页面 Skill 不算当前页，其页面型工具也不会在当前页启用。';
   if (servicelogMounted()) extra += '当前组已挂服务化日志，get_servicelog_context 已启用，不必 activate_skill。';
   if (page === 'kv-calculator') extra += '用户正在看显存计算。先 activate_skill("kv-calculator")，再用 estimate_memory 取数字；不要手编 GiB。';
   if (page === 'vllm-scheduler') extra += '用户正在看调度仿真。先 activate_skill("vllm-scheduler")，按 precision.pdMode 读 pd_mixed.md 或 pd_disagg.md，再用 simulate_scheduler 取 TTFT/TPOT；不要手编时延。hybrid 时可再激活 profiling-query。';
@@ -1390,7 +1406,9 @@ function systemWithSnap(snap) {
   extra += '\n\n## Skill 目录（Discovery：仅名称与描述）\n' + catalogDiscovery();
   extra += '\n匹配任务后 activate_skill(id)；解析只在浏览器本地完成。';
   const ids = Object.keys(activeSkills);
-  if (ids.length) extra += '\n已激活 Skill：' + ids.join(', ') + '（正文由 activate_skill 的工具结果保存在会话历史中）。';
+  if (ids.length) {
+    extra += '\n已激活 Skill：' + ids.join(', ') + '（正文由 activate_skill 的工具结果保存在会话历史中；页面型工具仍按当前页过滤）。';
+  }
   const snapJson = snapshotBriefJson(snap, { cap: SNAPSHOT_BRIEF_CAP, version: snapshotCache.key || undefined });
   return SYSTEM + extra
     + currentSummaryBlock()
@@ -1413,7 +1431,7 @@ async function ensureQueryCards(api, rawArgs) {
 
 function makeTools() {
   const q = () => queryApi();
-  const enabled = (name) => () => skillDeclares(name);
+  const enabled = (name) => () => skillDeclares(name) && toolAllowedOnPage(name, currentPage());
   const cardArg = z.string().optional().nullable().describe('卡：label、rank 号或 key。不传则用默认卡');
   const local = [
     tool({
@@ -1885,7 +1903,7 @@ function makeTools() {
   const link = [
     tool({
       name: 'skill_detect',
-      description: '读取 Skill 入口。显存计算 / 调度仿真 / Host分析返回平台页 hash。',
+      description: '读取 Skill 入口，并返回权威 current_page 与当前页实际启用的 enabled_tools；判断当前界面以 current_page 为准。',
       parameters: z.object({ skill_id: z.string().describe('如 kv-calculator') }),
       execute: async ({ skill_id }) => detectSkill({ skill_id }),
       isEnabled: () => skillDeclares('skill_detect'),
@@ -2630,11 +2648,11 @@ function mount() {
       const md = window.PA && window.PA.md;
       if (md && md.render) pending.innerHTML = md.render(out);
       else pending.textContent = out;
-      await maybeSummarize();
+      summaryScheduler.schedule(conv.id);
       await finishChatTurn();
       if (storageState.dirty) {
         cleanupAttempted = true;
-        await ensureStorageFits();
+        void ensureStorageFits();
       }
     } catch (err) {
       if (!committed && conv && skillSnapshotTaken) {

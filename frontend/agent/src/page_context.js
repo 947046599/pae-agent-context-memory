@@ -10,9 +10,49 @@ export const PAGE_TITLES = {
   guide: '使用说明和案例',
 };
 
+const TOOL_PAGE_SCOPE = {
+  get_memory_context: 'kv-calculator',
+  estimate_memory: 'kv-calculator',
+  get_scheduler_context: 'vllm-scheduler',
+  simulate_scheduler: 'vllm-scheduler',
+  get_host_context: 'host-analysis',
+};
+
+const SKILL_PAGE_SCOPE = {
+  'kv-calculator': 'kv-calculator',
+  'vllm-scheduler': 'vllm-scheduler',
+  'host-analysis': 'host-analysis',
+};
+
 export function pageTitle(page) {
   const id = String(page == null ? '' : page).trim();
   return PAGE_TITLES[id] || id || '未知页面';
+}
+
+/** 页面型查询工具只在自己的页面启用；跨页 Profiling/社区/抓取工具不受限。 */
+export function toolAllowedOnPage(toolName, page) {
+  const required = TOOL_PAGE_SCOPE[String(toolName || '').trim()];
+  return !required || required === String(page || '').trim();
+}
+
+/** skill_detect 的权威页面与工具状态：历史里保留的其他页面 Skill 不算当前可用工具。 */
+export function skillPageStatus(skill, page, active) {
+  const id = String(skill && skill.id || '').trim();
+  const current = String(page || '').trim();
+  const required = SKILL_PAGE_SCOPE[id] || null;
+  const tools = Array.isArray(skill && skill.tools) ? skill.tools.slice() : [];
+  const enabledTools = active
+    ? tools.filter((name) => toolAllowedOnPage(name, current))
+    : [];
+  return {
+    current_page: current,
+    current_page_title: pageTitle(current),
+    active: !!active,
+    required_page: required,
+    page_matches: required ? required === current : null,
+    declared_tools: tools,
+    enabled_tools: enabledTools,
+  };
 }
 
 function compact(value, max) {
