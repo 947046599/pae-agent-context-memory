@@ -1196,7 +1196,20 @@ function () {
    * 未落窗行；主模型结束锚之后的投机解码行不计量（次数另计）。
    * run：各 stage 全部 chunk（chunk，代表卡）窗内 Σ 相加 → 全局层号模块（跨卡非同一
    * 时间轴）；整体 = Σ 全部 chunk，另按 chunk k 单列汇总（stage chunk 号不齐按实有相加）。 */
+  function bridgePagedState() {
+    var paged = false;
+    var ready = false;
+    if (!vm || !vm.segs || typeof vm.segs.forEach !== 'function') return { paged: paged, ready: ready };
+    vm.segs.forEach(function (seg) {
+      if (!seg || !seg.__bridgePaged) return;
+      paged = true;
+      if (seg.rows && seg.rows.length > 1) ready = true;
+    });
+    return { paged: paged, ready: ready };
+  }
   function profileRowsReady() {
+    var bridge = bridgePagedState();
+    if (bridge.paged) return bridge.ready;
     var rec = vm.rec;
     if (rec.form === 'whole') {
       var s0 = vm.segs.get(rec.ranks[0].key);
@@ -1605,7 +1618,8 @@ function () {
       return;
     }
     var mh = h('div', 'mb-head');
-    mh.appendChild(h('span', '', '模块分层耗时汇总'));
+    var bridge = bridgePagedState();
+    mh.appendChild(h('span', '', bridge.paged ? '模块分层耗时汇总（当前视图）' : '模块分层耗时汇总'));
     mb.appendChild(mh);
     if (p) {
       var list = [];
@@ -2163,14 +2177,36 @@ function () {
     return { t0: -Infinity, t1: Infinity, label: '整份文件' };
   }
   var LAST_AG = null, LAST_AG_SCOPE = null;
+  var bridgeAggCache = Object.create(null);
+  var bridgeAggKeys = [];
+  var bridgeAggGen = 0;
 
   function renderTable() {
+    var tableGen = ++bridgeAggGen;
     var seg = sel.rk ? vm.segs.get(sel.rk) : null;
     var wrap = $('tabWrap'); clear(wrap);
     var segEl = $('scopeSeg'); clear(segEl);
     if (!seg) {
       wrap.appendChild(h('div', 'loading-hint', '算子数据解析中，请稍候…'));
       return;
+    }
+    var bridgePaged = !!seg.__bridgePaged;
+    if (bridgePaged) {
+      var hint = h('div', 'loading-hint',
+        seg.__bridgePartial
+          ? '当前视图只加载了部分算子明细，可继续加载下一批；右侧统计由数据桥完整聚合。'
+          : '大型 Profiling 已启用按视图分页；统计表由数据桥直接聚合，不传输完整明细。');
+      if (seg._bridgeHasMore && app && app.loadMore) {
+        var more = h('button', '', '继续加载下一批');
+        more.type = 'button';
+        more.onclick = function () {
+          more.disabled = true;
+          more.textContent = '正在加载…';
+          app.loadMore(sel.rk);
+        };
+        hint.appendChild(more);
+      }
+      wrap.appendChild(hint);
     }
     // 作用域按钮
     var A = scopeFor('A'), B = scopeFor('B'), C = scopeFor('C');
@@ -2183,19 +2219,47 @@ function () {
     btnDefs.forEach(function (bd) {
       var b = h('button', scopeChoice === bd.key ? 'on' : '', bd.label);
       if (sameAB && bd.key === 'B') { b.disabled = true; b.title = '与当前范围相同'; }
-      b.onclick = function () { scopeChoice = bd.key; renderTable(); };
+      b.onclick = function () {
+        scopeChoice = bd.key;
+        renderTable();
+      };
       segEl.appendChild(b);
     });
     var rng = scopeChoice === 'A' ? A : (scopeChoice === 'B' ? B : C);
     if (scopeChoice === 'A' && !isFinite(A.t0) && A.t0 !== -Infinity) rng = A;
     var t0c = Date.now();
     var ag;
-    try { ag = tableAgg(seg, rng); }
-    catch (e) {
-      var eb = h('div', 'errbox');
-      eb.textContent = '统计失败：' + (e && e.message || e);
-      wrap.appendChild(eb);
-      return;
+    if (bridgePaged) {
+      if (!app || !app.aggregate) {
+        wrap.appendChild(h('div', 'errbox', '当前页面不支持桥侧统计'));
+        return;
+      }
+      var aggregateKey = [
+        vm.id, sel.rk, seg.__bridgeSourceVersion || '', rng.t0, rng.t1, String(tblFilt || '').toLowerCase()
+      ].join('|');
+      ag = bridgeAggCache[aggregateKey];
+      if (!ag) {
+        wrap.appendChild(h('div', 'loading-hint', '正在桥侧聚合，不传输完整明细…'));
+        app.aggregate(sel.rk, rng, tblFilt).then(function (result) {
+          bridgeAggCache[aggregateKey] = result;
+          bridgeAggKeys.push(aggregateKey);
+          while (bridgeAggKeys.length > 32) delete bridgeAggCache[bridgeAggKeys.shift()];
+          if (tableGen === bridgeAggGen && sel && sel.rk) renderTable();
+        }).catch(function (error) {
+          if (tableGen !== bridgeAggGen) return;
+          wrap.appendChild(h('div', 'errbox',
+            '统计失败：' + ((error && error.message) || error)));
+        });
+        return;
+      }
+    } else {
+      try { ag = tableAgg(seg, rng); }
+      catch (e) {
+        var eb = h('div', 'errbox');
+        eb.textContent = '统计失败：' + (e && e.message || e);
+        wrap.appendChild(eb);
+        return;
+      }
     }
     // 排序（含筛选结果；空 key 保持原始顺序）
     ag.groups = sortGroups(ag.groups);
@@ -2534,7 +2598,10 @@ function () {
     //（main.js 注入 app.ensure；解析完成 refreshVm 自动补渲染，期间条带显示占位）
     if (vm && sel && sel.rk && app && app.ensure) {
       var sg = vm.segs.get(sel.rk);
-      if (!sg || !sg.rows) app.ensure(sel.rk);
+      if (!sg || !sg.rows || sg.__bridgePaged) {
+        var pageRange = resolveSel(vm, sel, sg);
+        app.ensure(sel.rk, { t0: pageRange.t0, t1: pageRange.t1 });
+      }
     }
     renderTree();
     renderSummary();

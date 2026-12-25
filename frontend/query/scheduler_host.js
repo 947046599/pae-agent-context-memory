@@ -123,6 +123,12 @@
     if (kind) el.classList.add(kind);
   }
 
+  function uploadBridgeSource(file, slot) {
+    var g = groupApi();
+    if (!g || typeof g.uploadSource !== 'function') return Promise.resolve(null);
+    return g.uploadSource(slot, file);
+  }
+
   function markSlot(slot, name) {
     var cap = slot.charAt(0).toUpperCase() + slot.slice(1);
     var tag = document.getElementById('dzFileSched' + cap);
@@ -225,7 +231,7 @@
     setWork(true);
     var label = SLOT_LABELS[slot] || '服务化日志';
     setStatus('正在解析本地文件「' + file.name + '」（' + label + '）…');
-    return loadParser().then(function () { return readText(file); }).then(function (text) {
+    return uploadBridgeSource(file, slot).then(function () { return loadParser(); }).then(function () { return readText(file); }).then(function (text) {
       var r = root.VPP.parseServiceLog(text);
       var keys = Object.keys((r && r.found) || {});
       if (!keys.length) throw new Error('未识别到服务化参数（需要包含 max_num_batched_tokens 等行的启动日志）');
@@ -252,7 +258,7 @@
     if (!confirmOverwrite('plot')) return Promise.resolve();
     setWork(true);
     setStatus('正在解析本地文件「' + file.name + '」…');
-    return loadParser().then(function () { return readText(file); }).then(function (text) {
+    return uploadBridgeSource(file, 'plot').then(function () { return loadParser(); }).then(function () { return readText(file); }).then(function (text) {
       var r = root.VPP.parseAisbenchHtml(text);
       if (!r || !r.requests || !r.requests.length) throw new Error('未解析到请求');
       return persist('plot', {
@@ -277,7 +283,7 @@
     if (!confirmOverwrite('stats')) return Promise.resolve();
     setWork(true);
     setStatus('正在解析本地文件「' + file.name + '」…');
-    return loadParser().then(function () { return readText(file); }).then(function (text) {
+    return uploadBridgeSource(file, 'stats').then(function () { return loadParser(); }).then(function () { return readText(file); }).then(function (text) {
       var st = root.VPP.parseAisbenchText(text);
       if (!st) throw new Error('未识别到 aisbench 实测统计（打屏表 / 汇总表 / markdown / 键值行）');
       return persist('stats', { name: file.name, data: st }, 'activated');
@@ -287,7 +293,18 @@
   }
 
   function clearSlot(slot) {
-    return persist(slot, null, 'cleared');
+    if (slot === 'pdMode') return persist(slot, null, 'cleared');
+    var g = groupApi();
+    var gid = activeGroupId();
+    var removed = g && gid && typeof g.removeSource === 'function'
+      ? g.removeSource(gid, slot)
+      : Promise.resolve(null);
+    return removed.then(function () {
+      return persist(slot, null, 'cleared');
+    }).catch(function (error) {
+      setStatus('移除失败：' + ((error && error.message) || error), 'bad');
+      return null;
+    });
   }
 
   function setupDrop(dropId, fileId, handler) {

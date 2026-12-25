@@ -18,6 +18,7 @@
     '/workload-analysis/js/parse.worker.js',
     '/workload-analysis/js/importer.js',
     '/query/profiling.js',
+    '/query/profiling_bridge.js',
     '/query/host_api.js',
     '/query/pipeline.js'
   ];
@@ -345,6 +346,8 @@
   }
 
   function clearProfiling() {
+    var bridge = root.PA && root.PA.profilingBridge;
+    if (bridge && bridge.clear) bridge.clear();
     var api = root.PA && root.PA.profiling;
     if (api && api.bind) api.bind(null);
     if (api) api.ensureRank = null;
@@ -364,7 +367,7 @@
     renderList([]);
   }
 
-  function activate(id) {
+  function localActivate(id) {
     if (!id) {
       clearProfiling();
       return Promise.resolve(null);
@@ -397,6 +400,53 @@
     });
   }
 
+  function bridgeActivate(id) {
+    var gid = activeGroupId();
+    if (!gid || !root.PA || !root.PA.profilingBridge) return Promise.resolve(null);
+    var bridge = root.PA.profilingBridge;
+    return bridge.state(gid).then(function (state) {
+      if (bridge.activate) bridge.activate(state);
+      currentMeta = {
+        id: gid,
+        name: (state.overview && state.overview.name) || id,
+        bridge: true,
+        sourceVersion: state.source_version,
+        overview: state.overview || null,
+        cards: state.cards || []
+      };
+      notify({
+        type: 'pae-query',
+        action: 'activated',
+        source: 'profiling',
+        ready: true,
+        id: gid,
+        bridge: true,
+        label: groupLabel(),
+        group_id: gid,
+        source_version: state.source_version || null
+      });
+      return state;
+    }).catch(function (error) {
+      clearProfiling();
+      setStatus('加载桥侧 Profiling 失败：' + ((error && error.message) || error), 'bad');
+      return null;
+    });
+  }
+
+  function activate(id) {
+    if (!id) {
+      clearProfiling();
+      return Promise.resolve(null);
+    }
+    var g = groupApi();
+    if (g && typeof g.bridgeMode === 'function') {
+      return g.bridgeMode().then(function (mode) {
+        return mode === 'bridge' ? bridgeActivate(id) : localActivate(id);
+      });
+    }
+    return localActivate(id);
+  }
+
   function applyGroup(rec) {
     var ds = rec && rec.members && rec.members.profiling;
     if (!ds) {
@@ -411,6 +461,65 @@
     var gid = activeGroupId();
     if (!g || !gid) return Promise.resolve();
     return g.patchMembers(gid, { profiling: datasetId || null });
+  }
+
+  function chooseReferenceRoot(g, roots) {
+    var lines = roots.map(function (root, index) {
+      return (index + 1) + '. ' + root.name + ' (' + root.id + ')';
+    }).join('\n');
+    var msg = '选择 Profiling 授权根目录：\n' + lines;
+    var answer = g && typeof g.prompt === 'function' ? g.prompt(msg, '1') : window.prompt(msg, '1');
+    if (answer == null) return null;
+    var text = String(answer).trim();
+    var index = Number(text);
+    if (Number.isInteger(index) && index >= 1 && index <= roots.length) return roots[index - 1];
+    return roots.find(function (root) { return root.id === text || root.name === text; }) || null;
+  }
+
+  function mountProfilingReference(gid, g, oldId) {
+    setWork(true);
+    if (typeof clearLog === 'function') clearLog();
+    showProg(true);
+    setProg(0, '选择 Profiling 引用目录');
+    return g.listReferenceRoots().then(function (roots) {
+      if (!roots.length) {
+        throw new Error('本地数据桥未配置 --reference-root，请先授权 Profiling 根目录');
+      }
+      var root = chooseReferenceRoot(g, roots);
+      if (!root) return null;
+      var msg = '输入 ' + root.name + ' 内的 Profiling 相对路径（只登记引用，不复制文件）：';
+      var raw = g && typeof g.prompt === 'function' ? g.prompt(msg, '') : window.prompt(msg, '');
+      if (raw == null) return null;
+      var rel = String(raw).trim().replace(/\\/g, '/');
+      if (!rel) throw new Error('Profiling 相对路径不能为空');
+      var name = rel.split('/').filter(Boolean).pop() || 'profiling';
+      return g.referenceSource(gid, 'profiling', root.id, rel, name).then(function (rec) {
+        if (oldId && oldId !== name && root.PA.store && root.PA.store.deleteDataset) {
+          root.PA.store.deleteDataset(oldId).catch(function () { return null; });
+        }
+        clearProfiling();
+        notify({
+          type: 'pae-query',
+          action: 'activated',
+          source: 'profiling',
+          ready: true,
+          id: gid,
+          bridge: true,
+          label: groupLabel(),
+          group_id: gid
+        });
+        setStatus('已引用 Profiling 目录「' + root.name + '/' + rel + '」（不复制文件）', 'ok');
+        setProg(1, '已登记 Profiling 引用');
+        return rec;
+      });
+    }).catch(function (error) {
+      var msg = (error && error.message) || String(error || '引用 Profiling 失败');
+      setStatus(msg, 'bad');
+      appendLog('err', msg);
+      return null;
+    }).finally(function () {
+      setWork(false);
+    });
   }
 
   function mountProfiling() {
@@ -429,6 +538,16 @@
         : window.confirm('本组已有 Profiling，覆盖将删除旧缓存。继续？');
       if (!ok) return Promise.resolve(null);
     }
+    if (g && typeof g.bridgeMode === 'function') {
+      return g.bridgeMode().then(function (mode) {
+        if (mode === 'bridge') return mountProfilingReference(gid, g, oldId);
+        return runLocalMount(gid, g, oldId);
+      });
+    }
+    return runLocalMount(gid, g, oldId);
+  }
+
+  function runLocalMount(gid, g, oldId) {
     setWork(true);
     if (typeof clearLog === 'function') clearLog();
     setStatus('正在选择目录…', '');
@@ -493,19 +612,26 @@
     }).finally(function () { setWork(false); });
   }
 
-  function remove(id, name) {
+  function remove(id, name, confirmed) {
     if (!id) return Promise.resolve();
-    if (!window.confirm('从本组移除「' + (name || id) + '」？将清除本机缓存，不可恢复。')) {
+    if (!confirmed && !window.confirm('从本组移除「' + (name || id) + '」？将解除挂载并清理本机缓存，原始 Profiling 目录不会被删除。')) {
       return Promise.resolve();
     }
-    return loadEngine().then(function () {
-      return root.PA.store.deleteDataset(id).then(function () {
-        return bindToGroup(null);
-      }).then(function () {
-        if (currentMeta && currentMeta.id === id) clearProfiling();
-        else renderList();
-        setStatus('已移除', 'ok');
-      });
+    var g = groupApi();
+    var localRemove = function () {
+      return loadEngine().then(function () { return root.PA.store.deleteDataset(id); });
+    };
+    var removeStore = g && typeof g.bridgeMode === 'function' && typeof g.removeSource === 'function'
+      ? g.bridgeMode().then(function (mode) {
+        return mode === 'bridge' ? g.removeSource(activeGroupId(), 'profiling') : localRemove();
+      })
+      : localRemove();
+    return removeStore.then(function () {
+      return bindToGroup(null);
+    }).then(function () {
+      if (currentMeta && currentMeta.id === id) clearProfiling();
+      else renderList();
+      setStatus('已解除 Profiling 挂载', 'ok');
     }).catch(function (e) {
       setStatus('删除失败：' + ((e && e.message) || e), 'bad');
     });

@@ -422,13 +422,12 @@
             var ds = rec && rec.members && rec.members.profiling;
             var host = root.PA && root.PA.host;
             if (host && host.remove && ds) {
-              if (!window.confirm) return host.remove(ds, name);
-              /* host.remove 自带 confirm；先解绑再删，避免双重弹窗 */
-              return ensureStore().then(function () {
-                return root.PA.store.deleteDataset(ds);
-              }).then(function () {
-                return g.patchMembers(gid, { profiling: null });
-              }).then(function () {
+              return host.remove(ds, name, true).then(function () {
+                if (host.clearProfiling) host.clearProfiling();
+              });
+            }
+            if (typeof g.removeSource === 'function') {
+              return g.removeSource(gid, 'profiling').then(function () {
                 if (host.clearProfiling) host.clearProfiling();
               });
             }
