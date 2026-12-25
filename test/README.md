@@ -15,6 +15,7 @@ test/
     session_sdk_integration.js  真实 SDK 集成：run(..., {session}) 自动存取工具调用/结果并跨轮回放
     storage_guard.js            本地存储守卫：抓取只存 2000 字预览；只裁摘要覆盖的整轮；IndexedDB 预算按配额自适应（上限 12M / 降级 1.5M）
     skill_state.js              技能状态推导：只有历史里仍有 activate_skill 成功调用/结果才算激活
+    skill_catalog.js            技能目录回填：目录晚于正文加载时补回 tools 并同步缓存
     session_store.js            助手会话按 sid 存取 sessionStorage（刷新可恢复、会话隔离、坏数据兜底）
     conversation_store.js       对话列表归一/落盘行转换、标题、数量上限、旧单会话数据迁移
     conversation_idb.js         IndexedDB 存档薄封装：打开/读取/事务写入对话记录与只读原文归档

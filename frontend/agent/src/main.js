@@ -13,6 +13,7 @@ import {
 import { summarizeTurns, summaryRequestTimeoutMs } from './summary_pipeline.js';
 import { pageTitle, modelStructureHints, modelPageCtxFor } from './page_context.js';
 import { HISTORY_MESSAGE_CAP, withinBaseMessageBudget } from './chat_message_budget.js';
+import { mergeSkillEntry, refillActiveSkills } from './skill_catalog.js';
 import {
   agentItemsChars, historyFromItems, itemsFromHistory, splitAgentTurns, trimAgentItems,
 } from './agent_history.js';
@@ -281,7 +282,11 @@ function applyActiveSkillIds(ids) {
     if (!keep.has(id)) delete activeSkills[id];
   }
   for (const id of list) {
-    if (!activeSkills[id] && skillCache[id]) activeSkills[id] = { ...skillCache[id] };
+    if (activeSkills[id]) continue;
+    const found = findSkill(id);
+    const cached = skillCache[id] || null;
+    if (found) activeSkills[id] = { ...(cached || {}), ...found, id };
+    else if (cached) activeSkills[id] = { ...cached };
   }
 }
 
@@ -1246,9 +1251,14 @@ function buildSnapshotCached() {
   return snap;
 }
 
+function catalogEntry(id) {
+  const key = String(id || '').trim();
+  return catalog.find((c) => c.id === key) || null;
+}
+
 function findSkill(id) {
-  if (activeSkills[id]) return activeSkills[id];
-  return catalog.find((c) => c.id === id) || null;
+  const key = String(id || '').trim();
+  return mergeSkillEntry(catalogEntry(key), activeSkills[key] || null) || null;
 }
 
 async function fetchSkillBody(id) {
@@ -1263,10 +1273,10 @@ async function fetchSkillBody(id) {
 async function activateSkill(skillId) {
   const id = String(skillId || '').trim();
   if (!id) return JSON.stringify({ error: '缺少 id' });
-  const found = findSkill(id);
+  let found = findSkill(id);
   function finishLocal(body) {
     if (!found && !body) return JSON.stringify({ error: '未找到 Skill: ' + id });
-    const skill = found ? { ...found } : {};
+    const skill = mergeSkillEntry(found || { id }, activeSkills[id] || null) || { id };
     skill.id = id;
     if (body) skill.body = body;
     activeSkills[id] = skill;
@@ -1278,32 +1288,38 @@ async function activateSkill(skillId) {
       body: String(skill.body || '').slice(0, SKILL_BODY_CAP),
     });
   }
+  if (!catalogEntry(id)) {
+    await loadCatalog();
+    found = findSkill(id);
+  }
   const body = await fetchSkillBody(id);
   if (body) return finishLocal(body);
   return finishLocal();
 }
 
 function refillSkillTools() {
-  for (const id of Object.keys(activeSkills)) {
-    const found = findSkill(id);
-    if (found) activeSkills[id] = { ...activeSkills[id], ...found, id };
-  }
+  refillActiveSkills(catalog, activeSkills, skillCache);
 }
 
 /** 切对话或刷新后按保存的 skill id 恢复：本页已拉过正文就用缓存，否则重新拉；catalog 未加载时先留正文，加载后补齐 tools。 */
 async function restoreSkill(skillId) {
   const id = String(skillId || '').trim();
+  if (!id) return;
   const found = findSkill(id);
   const cached = skillCache[id];
   if (cached && cached.body) {
-    activeSkills[id] = { ...cached, ...(found || {}), id };
+    activeSkills[id] = mergeSkillEntry(found, cached) || { ...cached, id };
+    activeSkills[id].id = id;
+    skillCache[id] = { ...activeSkills[id] };
     return;
   }
-  if (found) activeSkills[id] = { ...(activeSkills[id] || {}), ...found, id };
+  if (found) {
+    activeSkills[id] = mergeSkillEntry(found, activeSkills[id] || null) || { ...found, id };
+    activeSkills[id].id = id;
+  }
   const body = await fetchSkillBody(id);
   if (!found && !body) return;
-  const skill = { ...(activeSkills[id] || {}), ...(found || {}) };
-  skill.id = id;
+  const skill = mergeSkillEntry(findSkill(id), activeSkills[id] || null) || { id };
   if (body) skill.body = body;
   activeSkills[id] = skill;
   if (skill.body) skillCache[id] = { ...skill };

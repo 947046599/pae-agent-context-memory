@@ -38,7 +38,7 @@ npm run build
 Skill 按 Agent Skills 三级加载（不换框架、不跑任意脚本、Profiling 不上传）：
 
 1. **Discovery**：启动只把 catalog 的 `id` / `name` / `description` 写入系统提示。常驻工具仅 `list_skills` / `activate_skill`。不自动激活任何 Skill。
-2. **Activation**：任务匹配后 `activate_skill(id)` 读取 `SKILL.md`（正文作为本轮工具结果写入 SDK Session 历史，后续轮次随历史带回，不再每轮拼进系统提示）。激活状态以当前历史里的 `activate_skill` 成功调用/结果为唯一依据：加载时忽略没有历史证据的旧 `skills`；裁剪掉激活所在轮次或某轮失败回滚时同步从 `activeSkills` / `conv.skills` 移除，需要时重新激活。
+2. **Activation**：任务匹配后 `activate_skill(id)` 读取 `SKILL.md`（正文作为本轮工具结果写入 SDK Session 历史，后续轮次随历史带回，不再每轮拼进系统提示）。激活状态以当前历史里的 `activate_skill` 成功调用/结果为唯一依据：加载时忽略没有历史证据的旧 `skills`；裁剪掉激活所在轮次或某轮失败回滚时同步从 `activeSkills` / `conv.skills` 移除，需要时重新激活。刷新恢复时若 `SKILL.md` 正文先于 `/skills/catalog.json` 返回，目录到达后会补齐已激活 Skill 的 `tools` 等静态字段并同步缓存，避免空的 `tools` 把调度仿真等工具过滤掉。
 3. **Execution**：该 Skill 在 catalog 里声明的 tools 用 `isEnabled` 挂上；`read_skill_file` 只读已激活 Skill 的 `references/`（读取内容同样保存在 Session 历史里）。`skill_detect` 仅在激活声明了它的 Skill（如 `kv-calculator`）后出现。
 
 解析只在浏览器本地完成（白名单 `tool()` → `PA.query.get('profiling'|'memory'|'scheduler')`）。无 `skill_run`。
