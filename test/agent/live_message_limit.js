@@ -3,8 +3,8 @@
  * 长对话消息条数上限回归（可选、手动运行；真实调用模型约 2 次）。
  * 运行（仓库根）：node test/agent/live_message_limit.js
  * 前置：前端 3000、后端 8000 已启动并配置 OPENAI_MODEL；本机有 Chrome 或 Edge（可用 CHROME 指定路径）。
- * 复现：在 IndexedDB 放入 33 轮工具对话（折算 132 条 Chat Completions 消息，加系统提示与新提问 = 134 条，
- *   超过后端 128 条上限，旧逻辑会被 400「对话过长」拒绝）；发一轮新提问，预期助手先摘要压缩旧轮次、
+ * 复现：在 IndexedDB 放入 116 轮工具对话（折算 464 条 Chat Completions 消息，加系统提示与新提问 = 466 条，
+ *   超过发送前 462 条消息预算）；发一轮新提问，预期助手先摘要压缩旧轮次、
  *   按轮裁剪并把旧原文归档，然后正常回答，不再报 400。
  */
 import { spawn } from 'node:child_process';
@@ -109,11 +109,11 @@ async function main() {
     await cdp.send('Page.navigate', { url: BASE + '#vllm-scheduler' });
     if (!await waitFor(cdp, READY, 25_000)) throw new Error('助手输入框未就绪');
 
-    // 注入 33 轮工具对话：每轮 4 条 Chat Completions 消息 -> 132 条；加系统 + 新提问 = 134 > 128
+    // 注入 116 轮工具对话：每轮 4 条 Chat Completions 消息 -> 464 条；加系统 + 新提问 = 466 > 462
     const seeded = await evalJS(cdp, `(async () => {
       const id = 'seed-message-limit';
       const items = [];
-      for (let i = 1; i <= 33; i++) {
+      for (let i = 1; i <= 116; i++) {
         items.push({ role: 'user', content: '第' + i + '轮问题：看下调度参数' });
         items.push({ type: 'function_call', callId: 'c' + i, name: 'get_scheduler_context', arguments: '{}' });
         items.push({ type: 'function_call_result', callId: 'c' + i, name: 'get_scheduler_context', status: 'completed', output: { type: 'text', text: '{"ok":true,"round":' + i + '}' } });
@@ -135,7 +135,7 @@ async function main() {
         };
       });
       sessionStorage.setItem('paeAgent:activeConv', id);
-      return { id, items: items.length, messages: 33 * 4 };
+      return { id, items: items.length, messages: 116 * 4 };
     })()`, true);
     await cdp.send('Page.reload');
     await sleep(600);
@@ -164,7 +164,7 @@ async function main() {
       const last = msgs[msgs.length - 1];
       return { cls: last ? last.className : '', text: last ? (last.textContent || '') : '' };
     })()`);
-    if (/(^|\s)err(\s|$)/.test(answer.cls) || /对话过长|最多 128 条/.test(answer.text)) {
+    if (/(^|\s)err(\s|$)/.test(answer.cls) || /对话过长|最多 512 条/.test(answer.text)) {
       throw new Error('仍然报消息条数错误：' + answer.text.slice(0, 240));
     }
     if (!answer.text.trim()) throw new Error('回答为空');
@@ -191,7 +191,7 @@ async function main() {
     }))()`, true);
     if (!(after.items >= 0 && after.items < seeded.items)) throw new Error('旧轮次没有被裁剪：' + JSON.stringify({ seeded, after }));
     if (!after.summary) throw new Error('旧轮次压缩后没有摘要：' + JSON.stringify(after));
-    console.log('消息条数上限回归通过：注入 ' + seeded.messages + ' 条历史消息（+系统/新提问=134 > 128）；'
+    console.log('消息条数上限回归通过：注入 ' + seeded.messages + ' 条历史消息（+系统/新提问=466 > 462）；'
       + '助手未报 400，摘要=' + JSON.stringify(after.summary) + '，条目 ' + seeded.items + ' → ' + after.items
       + '；回答：' + answer.text.replace(/\s+/g, ' ').slice(0, 60));
   } finally {

@@ -11,9 +11,9 @@ from backend.deps import require_session
 
 router = APIRouter()
 
-# 前端单条系统提示含快照、Skill 和抓取暂存，预算约 48KB，旧的 12000 会把正常提问拒掉。
-# 工具循环最多 16 步，再加历史，24 条也不够。
-_MAX_MESSAGES = 128
+# 与 frontend/agent/src/chat_message_budget.js 的 BACKEND_MAX_MESSAGES 保持一致：
+# agent 预留 50 条给工具循环/最终回答，历史折算到 460 条才压缩；512 作为超大请求的安全阀。
+_MAX_MESSAGES = 512
 _MAX_CONTENT_CHARS = 200_000
 _TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 

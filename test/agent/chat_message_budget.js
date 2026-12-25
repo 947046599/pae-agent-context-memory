@@ -1,4 +1,4 @@
-// 消息条数预算：对齐 SDK 的 Chat Completions 转换条数，防止超过后端 128 条上限被 400 拒绝。
+// 消息条数预算：对齐 SDK 的 Chat Completions 转换条数，防止超过后端 512 条上限被 400 拒绝。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
@@ -8,10 +8,10 @@ import {
 import { trimAgentItems, splitAgentTurns } from '../../frontend/agent/src/agent_history.js';
 import { itemsToMessages } from '../../frontend/agent/node_modules/@openai/agents-openai/dist/openaiChatCompletionsConverter.mjs';
 
-assert.equal(BACKEND_MAX_MESSAGES, 128, '与 backend/chat.py 的 _MAX_MESSAGES 一致');
+assert.equal(BACKEND_MAX_MESSAGES, 512, '与 backend/chat.py 的 _MAX_MESSAGES 一致');
 assert.equal(TOOL_LOOP_MESSAGE_RESERVE, 50, '工具循环 16 步 + 最终回答 + 余量');
-assert.equal(OUTGOING_BASE_MESSAGE_CAP, 78, '进工具循环前最多 78 条消息（含系统 + 本轮提问）');
-assert.equal(HISTORY_MESSAGE_CAP, 76, '存下来的历史折算上限 76 条消息');
+assert.equal(OUTGOING_BASE_MESSAGE_CAP, 462, '进工具循环前最多 462 条消息（含系统 + 本轮提问）');
+assert.equal(HISTORY_MESSAGE_CAP, 460, '存下来的历史折算上限 460 条消息');
 
 function toolTurn(i, tools) {
   const n = tools == null ? 1 : tools;
@@ -64,15 +64,15 @@ for (const items of parityCases) {
 }
 
 // 发送前估算 = 1 系统 + 历史 + 本轮新提问
-const nineteen = [];
-for (let i = 1; i <= 19; i++) nineteen.push(...toolTurn(i, 1));
-assert.equal(chatMessageCount(nineteen), 76);
-assert.equal(outgoingMessageCount(nineteen, '新一轮'), 78, '76 + 系统 1 + 新提问 1');
-assert.equal(withinBaseMessageBudget(nineteen, '新一轮'), true, '正好 78 条在预算内');
-const twenty = nineteen.concat(toolTurn(20, 1));
-assert.equal(chatMessageCount(twenty), 80);
-assert.equal(outgoingMessageCount(twenty, '新一轮'), 82);
-assert.equal(withinBaseMessageBudget(twenty, '新一轮'), false, '超过 78 条触发压缩/裁剪');
+const atCap = [];
+for (let i = 1; i <= 115; i++) atCap.push(...toolTurn(i, 1));
+assert.equal(chatMessageCount(atCap), 460);
+assert.equal(outgoingMessageCount(atCap, '新一轮'), 462, '460 + 系统 1 + 新提问 1');
+assert.equal(withinBaseMessageBudget(atCap, '新一轮'), true, '正好 462 条在预算内');
+const overCap = atCap.concat(toolTurn(116, 1));
+assert.equal(chatMessageCount(overCap), 464);
+assert.equal(outgoingMessageCount(overCap, '新一轮'), 466);
+assert.equal(withinBaseMessageBudget(overCap, '新一轮'), false, '超过 462 条触发压缩/裁剪');
 assert.equal(withinBaseMessageBudget(null, '问'), true);
 
 // trimAgentItems 同时支持字符和消息条数上限：按整轮丢最早的，至少保留最后一轮

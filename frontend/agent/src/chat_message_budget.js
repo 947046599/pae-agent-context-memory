@@ -1,10 +1,10 @@
 /**
- * 后端 /api/v1/profiling-openai 校验 messages.length <= 128（backend/chat.py _MAX_MESSAGES）。
+ * 后端 /api/v1/profiling-openai 校验 messages.length <= 512（backend/chat.py _MAX_MESSAGES）。
  * SDK 的 Chat Completions 模型会把会话条目转成 messages：system(1) + 历史转换结果 + 本轮新提问 + 工具循环新增。
  * 工具循环最多 16 步（MAX_TURNS）：每步最多按 1 条 assistant tool_calls + 2 条工具结果兜底 = 48，
- * 加 1 条最终回答 + 1 条余量 = 预留 50 条；剩下的 78 条给「系统提示 + 历史 + 本轮提问」。
+ * 加 1 条最终回答 + 1 条余量 = 预留 50 条；剩下的 462 条给「系统提示 + 历史 + 本轮提问」。
  */
-export const BACKEND_MAX_MESSAGES = 128;
+export const BACKEND_MAX_MESSAGES = 512;
 export const TOOL_LOOP_MESSAGE_RESERVE = 50;
 export const OUTGOING_BASE_MESSAGE_CAP = BACKEND_MAX_MESSAGES - TOOL_LOOP_MESSAGE_RESERVE;
 export const HISTORY_MESSAGE_CAP = OUTGOING_BASE_MESSAGE_CAP - 2;
@@ -77,7 +77,7 @@ export function outgoingMessageCount(items, questionText) {
   return 1 + chatMessageCount(list);
 }
 
-/** 距后端 128 条上限是否仍安全（已预留工具循环/最终回答 50 条）。 */
+/** 距后端 512 条上限是否仍安全（已预留工具循环/最终回答 50 条）。 */
 export function withinBaseMessageBudget(items, questionText) {
   return outgoingMessageCount(items, questionText) <= OUTGOING_BASE_MESSAGE_CAP;
 }
