@@ -28,8 +28,10 @@ test/
     tool_result_view.js         工具结果瘦身：查询结果进上下文前按工具裁剪长列表并保留精确数字
     live_long_conversation.js   真实模型长对话压测（可选）：无头浏览器 + 40 卡 Mock 查询源 + 真实模型 6/16 轮，记录每轮 usage/工具/摘要/归档并断言关键数字
     live_cross_tab.js           跨标签页与归档验收（可选、不调用模型）：A 写 IndexedDB → B 读到并显示历史 → B 新建后 A 自动刷新 → 归档条展示只读原文
+    live_model_page.js          模型结构页感知验收（可选、调用模型 1 次）：壳收到模型/版本/段/选中、切换页面上下文清空与恢复、问「什么界面」答模型结构分析
     snapshot_view.js            快照状态卡：只保留数据组/模型/层/chunk/卡数/defaultCard/版本（≤1200 字），不含耗时明细
     system_prompt.js            系统提示回归：通用约束保留、细节路由留在 Skill、字数 ≤1600
+    page_context.js             页面感知：页面中文名、模型结构页提示/上下文压缩、壳/页面/agent 三层接线回归
     context_guard.js            发送前总账闸门：工具 schema 估算、750K（窗口 75%）触发摘要、784K 硬线、摘要切分规划
     fetch_view.js               抓取暂存：目录/预览与 10 轮空闲过期（系统提示只注入目录，正文走 read_fetch）
   query/
@@ -80,6 +82,7 @@ node test/agent/tool_result_guard.js
 node test/agent/tool_result_view.js
 node test/agent/snapshot_view.js
 node test/agent/system_prompt.js
+node test/agent/page_context.js
 node test/agent/context_guard.js
 node test/agent/fetch_view.js
 node test/workload-analysis/test.js
@@ -119,6 +122,9 @@ LIVE_PROBE_ONLY=1 LIVE_WINDOW=256000 node test/agent/live_long_conversation.js
 
 # 跨标签页存档验收（需 3000 已启动、本机 Chrome/Edge；不调用模型）
 node test/agent/live_cross_tab.js
+
+# 模型结构页感知验收（需 3000/8000 已启动并配置模型；真实调用模型 1 次）
+node test/agent/live_model_page.js
 
 # 显存 golden（需要 kv-cache-analyse 源仓库）
 node test/kv-calculator/golden.mjs --src /path/to/kv-cache-analyse

@@ -23,6 +23,7 @@
   var current = 'home';
   var loaded = { workload: false, kv: false, scheduler: false, host: false, guide: false, model: false, daily: false };
   var profilingCtx = null;
+  var modelCtx = null;
 
   var KEY = 'paeSid';
   var UKEY = 'paeUid';
@@ -63,6 +64,7 @@
     }
   };
   window.paePage = function () { return current; };
+  window.paePageCtx = function () { return current === 'vllm-model-visualize' ? modelCtx : null; };
   window.paeReadSid();
   window.paeReadUid();
   function visitHeaders() {
@@ -529,6 +531,27 @@
     }
   }
 
+  function sanitizeModelCtx(d) {
+    function txt(v, max) {
+      var s = String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+      return s.length > max ? s.slice(0, max - 1) + '…' : s;
+    }
+    var picked = d && d.selected && typeof d.selected === 'object' ? {
+      kind: txt(d.selected.kind, 24),
+      name: txt(d.selected.name, 80),
+      shape: txt(d.selected.shape, 120)
+    } : null;
+    if (picked && !picked.name) picked = null;
+    return {
+      page: 'vllm-model-visualize',
+      modelId: txt(d && d.modelId, 60),
+      modelLabel: txt(d && d.modelLabel, 80),
+      versionId: txt(d && d.versionId, 40),
+      section: txt(d && d.section, 40),
+      selected: picked
+    };
+  }
+
   window.addEventListener('hashchange', function () {
     go(pageFromHash(), false);
   });
@@ -536,6 +559,10 @@
     if (e.origin !== location.origin) return;
     var d = e.data;
     if (!d) return;
+    if (d.type === 'pae-page-ctx' && d.page === 'vllm-model-visualize') {
+      modelCtx = sanitizeModelCtx(d);
+      return;
+    }
     if (d.source === 'scheduler') return;
     if (d.type === 'pae-query' || d.type === 'pae-profiling') applyProfilingCtx(d);
   });

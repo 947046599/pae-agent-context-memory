@@ -26,6 +26,7 @@ node test/agent/tool_result_guard.js
 node test/agent/tool_result_view.js
 node test/agent/snapshot_view.js
 node test/agent/system_prompt.js
+node test/agent/page_context.js
 node test/agent/context_guard.js
 node test/agent/fetch_view.js
 node test/workload-analysis/test.js

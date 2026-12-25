@@ -819,12 +819,69 @@
     document.getElementById('side').innerHTML = detailHtml(cur);
   }
 
+  function selectedRecord(cur) {
+    if (!cur || !cur.graph) return null;
+    var fusion = openedFusion(cur);
+    if (state.focus && fusion && fusion.inner) {
+      for (var i = 0; i < fusion.inner.nodes.length; i++) {
+        if (fusion.inner.nodes[i].id === state.focus) {
+          var inner = fusion.inner.nodes[i];
+          return { kind: inner.kind || '', name: inner.name || inner.id || '', shape: inner.shape || '' };
+        }
+      }
+    }
+    if (state.end && !state.node) {
+      var endMod = cur.graph.modules[state.end];
+      if (endMod) return { kind: 'end', name: endMod.title || state.end, shape: '' };
+    }
+    if (state.module && state.node) {
+      var mod = cur.graph.modules[state.module];
+      if (mod) {
+        for (var j = 0; j < mod.nodes.length; j++) {
+          if (mod.nodes[j].id === state.node) {
+            var node = mod.nodes[j];
+            return { kind: node.kind || '', name: node.name || node.id || '', shape: node.shape || '' };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function pageContextOf(cur) {
+    if (!cur || !cur.family) return null;
+    var sec = sectionAt(cur.graph);
+    return {
+      page: 'vllm-model-visualize',
+      modelId: cur.family.id || state.modelId || '',
+      modelLabel: cur.family.label || cur.family.id || '',
+      versionId: cur.version ? cur.version.id : (state.versionId || ''),
+      section: sec ? layerSpan(sec) : '',
+      selected: selectedRecord(cur)
+    };
+  }
+
+  /** 把当前模型/版本/段/选中节点报给宿主壳，供分析助手回答「当前在什么界面」。 */
+  function notifyPageContext() {
+    if (window.parent === window) return;
+    var ctx = pageContextOf(current());
+    if (!ctx) return;
+    try {
+      window.parent.postMessage({
+        type: 'pae-page-ctx', source: 'model',
+        page: ctx.page, modelId: ctx.modelId, modelLabel: ctx.modelLabel,
+        versionId: ctx.versionId, section: ctx.section, selected: ctx.selected
+      }, window.location.origin);
+    } catch (e) { /* 宿主未就绪时忽略，下次 paint 再报 */ }
+  }
+
   function paint() {
     var cur = current();
     var stage = document.getElementById('stage');
     if (!cur || !cur.graph) {
       stage.innerHTML = '';
       paintSide(null);
+      notifyPageContext();
       return;
     }
     var sec = sectionAt(cur.graph);
@@ -836,6 +893,7 @@
     stage.innerHTML = '<div class="stage-head">' + pipe(cur) + headHtml(sec, cur) + '</div><div class="stage-scroll"><div class="paper-wrap"><div id="paper"></div></div></div>';
     draw(scene);
     paintSide(cur);
+    notifyPageContext();
   }
 
   function fillSelects() {

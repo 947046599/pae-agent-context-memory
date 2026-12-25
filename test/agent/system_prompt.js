@@ -16,6 +16,7 @@ assert.ok(SYSTEM.length >= 400, 'SYSTEM 过短，可能误删通用约束');
 for (const needle of ['中文', 'activate_skill', 'read_skill_file', '白名单', '不编造', '当前快照', 'defaultCard', '/api/v1/stats', '/api/v1/feedback']) {
   assert.ok(SYSTEM.includes(needle), 'SYSTEM 缺少通用约束: ' + needle);
 }
+assert.ok(SYSTEM.includes('模型结构分析'), 'SYSTEM 提到模型结构分析能力');
 
 // 细节路由已经下沉到 Skill 说明，不应再回到 SYSTEM
 assert.ok(!SYSTEM.includes('compare_card_chunks'), '快慢卡细节应在 profiling-query Skill，不在 SYSTEM');

@@ -11,6 +11,7 @@ import {
   adjustSummaryCovered, buildSummaryPrompt, parseSummaryText, summaryStatusLines,
 } from './conversation_summary.js';
 import { summarizeTurns, summaryRequestTimeoutMs } from './summary_pipeline.js';
+import { pageTitle, modelStructureHints, modelPageCtxFor } from './page_context.js';
 import {
   agentItemsChars, historyFromItems, itemsFromHistory, splitAgentTurns, trimAgentItems,
 } from './agent_history.js';
@@ -61,7 +62,7 @@ const FETCH_SCRATCH_MAX_ITEMS = 3;
 
 const SYSTEM =
   '你是AI可视化负载分析平台助手，用中文 Markdown 回答（可用标题、粗体、列表、表格；算子名用行内代码）。' +
-  '平台的四项能力都在浏览器本地完成：AI负载分析（Profiling）、显存计算（KV Cache）、调度仿真（vllm-ascend what-if）、Host分析（本机 ftrace/xlsx）。' +
+  '平台的能力都在浏览器本地完成：AI负载分析（Profiling）、显存计算（KV Cache）、调度仿真（vllm-ascend what-if）、Host分析（本机 ftrace/xlsx）、模型结构分析（按模型和版本看算子路径图）。' +
   'Skill 按需加载：提示末尾只列目录（名称与描述）；任务匹配时先 activate_skill(id) 读正文，再用该 Skill 声明的 tools；用户已明确指定 Skill 时直接 activate_skill(id)，不必先 list_skills。不要调用尚未启用的 tool；参考文件用 read_skill_file；禁止执行任意脚本，只用白名单 tool。' +
   '数字只能来自工具结果，不编造、不估算（device Free、通信带宽、MFU 都不估）；引用数字要带上范围（卡 / chunk / 层）。工具报错或没有数据就据实说明，并告诉用户在界面哪一步处理。' +
   '当前数据组与页面写在提示开头：只引用当前组已挂载的源，不跨组借数，不按文件名猜两份上传是一组；没有数据组或没挂载数据就请用户先去工作台处理。' +
@@ -938,6 +939,13 @@ function currentPage() {
   return 'workload-analysis';
 }
 
+function currentPageCtx() {
+  try {
+    if (typeof window !== 'undefined' && typeof window.paePageCtx === 'function') return window.paePageCtx();
+  } catch (e) { /* 页面上下文暂未上报时只按页面名回答 */ }
+  return null;
+}
+
 function querySource(id) {
   const bus = window.PA && window.PA.query;
   if (bus && typeof bus.get === 'function') {
@@ -1351,13 +1359,14 @@ function systemWithSnap(snap) {
   const caps = contextCaps();
   let extra = '';
   const page = currentPage();
-  extra += '\n当前页面：' + page + '。';
+  extra += '\n当前页面：' + page + '（' + pageTitle(page) + '）。';
   if (servicelogMounted()) extra += '当前组已挂服务化日志，get_servicelog_context 已启用，不必 activate_skill。';
   if (page === 'kv-calculator') extra += '用户正在看显存计算。先 activate_skill("kv-calculator")，再用 estimate_memory 取数字；不要手编 GiB。';
   if (page === 'vllm-scheduler') extra += '用户正在看调度仿真。先 activate_skill("vllm-scheduler")，按 precision.pdMode 读 pd_mixed.md 或 pd_disagg.md，再用 simulate_scheduler 取 TTFT/TPOT；不要手编时延。hybrid 时可再激活 profiling-query。';
   if (page === 'host-analysis') extra += '用户正在看 Host 线程分析。先 activate_skill("host-analysis")，再用 get_host_context 取数字；尚未在本地打开 trace 则请用户在本页选择文件，不要编造时长。';
   if (page === 'workload-analysis') extra += '用户正在看负载分析。需要查询工具时先 activate_skill("profiling-query")。问慢卡或瓶颈时再读 references/triage.md。多卡对比、通信或各卡差异要传 card，不要只用默认卡的工具结果。状态卡 model 有值时再 activate_skill("community-daily")，用该模型 id 和 category=performance 调用 search_community_prs。items 是「性能」栏，relatedFeatures 是可能影响耗时的特性合入，categoryName 仍与模型页一致。';
-  if (page === 'home') extra += '用户在工作台。先创建数据组，再在组内挂载数据源；可介绍负载/显存/调度/Host 四项能力，或请用户打开对应页。工作台访客数字与意见收集不在助手能力范围内。';
+  if (page === 'vllm-model-visualize') extra += modelStructureHints(modelPageCtxFor(page, currentPageCtx()));
+  if (page === 'home') extra += '用户在工作台。先创建数据组，再在组内挂载数据源；可介绍负载/显存/调度/Host/模型结构等页面能力，或请用户打开对应页。工作台访客数字与意见收集不在助手能力范围内。';
   if (page === 'community-daily') extra += '用户正在看社区日报。问最近 PR 时先 activate_skill("community-daily")，用页面上的模型名或特性名调用 search_community_prs。功能、性能、修复、其他与模型页词条一致，用 category，不要把性能当特性。Issue 数量和支持标记以页面快照为准，不要编。问某个特性怎么和本次 Profiling 或显存配合时，先 activate_skill("usage-guide")，本地数字仍走 profiling-query 或 kv-calculator。';
   if (page === 'guide') extra += '用户正在看使用说明和案例。先 activate_skill("usage-guide")，按每一节的使用说明和案例讲场景、页面内容和怎么提问；操作顺序以说明页为准。说明页上的调度和 Host 数字是测试数据示例，不要当成用户当前测量。';
   extra += '\n\n## Skill 目录（Discovery：仅名称与描述）\n' + catalogDiscovery();
