@@ -2239,6 +2239,7 @@ function () {
       ].join('|');
       ag = bridgeAggCache[aggregateKey];
       if (!ag) {
+        LAST_AG = null;
         wrap.appendChild(h('div', 'loading-hint', '正在桥侧聚合，不传输完整明细…'));
         app.aggregate(sel.rk, rng, tblFilt).then(function (result) {
           bridgeAggCache[aggregateKey] = result;
