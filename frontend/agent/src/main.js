@@ -1394,6 +1394,7 @@ function systemWithSnap(snap) {
   const page = currentPage();
   extra += '\n当前页面：' + page + '（' + pageTitle(page) + '）。';
   extra += '\n问「现在在什么界面」只认当前页面和 skill_detect 返回的 current_page；历史里保留的其他页面 Skill 不算当前页，其页面型工具也不会在当前页启用。';
+  extra += '\n页面可能在两轮之间被用户切换；如果历史助手答案中的页面与当前页面不同，那是上一轮页面的结果，不是答错。不要因此道歉或自称答错，直接按本轮当前页面回答。';
   if (servicelogMounted()) extra += '当前组已挂服务化日志，get_servicelog_context 已启用，不必 activate_skill。';
   if (page === 'kv-calculator') extra += '用户正在看显存计算。先 activate_skill("kv-calculator")，再用 estimate_memory 取数字；不要手编 GiB。';
   if (page === 'vllm-scheduler') extra += '用户正在看调度仿真。先 activate_skill("vllm-scheduler")，按 precision.pdMode 读 pd_mixed.md 或 pd_disagg.md，再用 simulate_scheduler 取 TTFT/TPOT；不要手编时延。hybrid 时可再激活 profiling-query。';

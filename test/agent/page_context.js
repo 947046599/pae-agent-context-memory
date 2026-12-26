@@ -113,5 +113,7 @@ assert.ok(main.includes('modelStructureHints(modelPageCtxFor(page, currentPageCt
 assert.ok(main.includes("'（' + pageTitle(page) + '）。'"), '当前页面同时带中文名');
 assert.ok(main.includes('skillDeclares(name) && toolAllowedOnPage(name, currentPage())'), '页面型工具按当前页启用');
 assert.ok(main.includes('...skillPageStatus(found, page, !!activeSkills[id])'), 'skill_detect 返回权威当前页');
+assert.ok(main.includes('页面可能在两轮之间被用户切换'), '提示页面切换是正常状态变化');
+assert.ok(main.includes('不要因此道歉或自称答错'), '历史页面与当前页面不同时不能误认上次答错');
 
 console.log('test/agent/page_context.js 通过');
