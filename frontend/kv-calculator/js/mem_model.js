@@ -3,12 +3,10 @@
  *
  *   激活    = 2 × 2 B × hidden × max_num_batched_tokens
  *           + (MoE 时) 4 × 2 B × DP × mnbts × top_k ÷ EP × hidden
- *           + (稠密时) 2 × 2 B × (intermediate_size ÷ TP) × mnbts
- *           + (多模态 VL 时) 视觉编码器 dummy forward 峰值
- *   HCCL    = max(⌈(DP+1)×4÷1MiB⌉, 50) × 1 MiB + (TP/EP>1 时各 200 MiB) + MC2
+ *   HCCL    = max(⌈(DP+1)×4÷1MiB⌉, 50) × 2 MiB + 800 MiB + MC2
  *   NPU graph memory = 0.27 GB × graph_count ÷ 5
  *   CANN+PTA+算子 = 1 GiB
- *   Device OS = 3.5 GiB (A2/A3) 或 4.25 GiB (950PR/950DT)
+ *   Device OS = 4.25 GiB(仅显存构成展示;引擎预算链仍用名义 OS 预留)
  *
  * 口径依据(vllm_ascend/worker/worker.py:602-635 / 900-947):
  *   本次 KV 预算 = requested − weights − peak_activation − non_torch
@@ -21,51 +19,11 @@
   "use strict";
   const KVC = (global.KVC = global.KVC || {});
   const GIB = 1024 * 1024 * 1024;
-  // MC2 估算采用固定缓冲深度，独立于调度槽位。
-  const MC2_BUFFER_DEPTH = 64;
   const MB = 1024 * 1024;
   // 上游 visualizer 经验值:5 张 ACLGraph ≈ 0.27 GB = 0.251 GiB
   const ACLGRAPH_BASE_GIB = 0.27 * 1e9 / GIB;
 
-  const { dget } = KVC.util || { dget: (o, k, fb) => (o && k in o ? o[k] : fb) };
-
   function align(v, a) { return Math.ceil(v / a) * a; }
-
-  /** 从原始 config / profile 提取激活与显存估算所需的结构维度（含 Dense FFN 与 VL 视觉编码器）。 */
-  function extractActivationDims(rawCfg, profile) {
-    const raw = (rawCfg && typeof rawCfg === "object") ? rawCfg : null;
-    const prof = (profile && typeof profile === "object") ? profile : null;
-    const inner = (raw && KVC.util && KVC.util.innerConfig) ? KVC.util.innerConfig(raw) : (raw || prof || {});
-    const hidden = Math.trunc(dget(inner, "hidden_size", null) || dget(prof, "hidden_size", null) || 0);
-    const topk = Math.trunc(dget(inner, "num_experts_per_tok", null) || dget(inner, "moe_topk", null)
-      || dget(inner, "num_experts_per_token", null) || dget(inner, "moe_top_k", null)
-      || dget(prof, "num_experts_per_tok", null) || 0);
-    const nExp = Math.trunc(dget(inner, "n_routed_experts", null) || dget(inner, "num_experts", null)
-      || dget(inner, "num_local_experts", null) || dget(inner, "moe_num_experts", null)
-      || dget(prof, "n_routed_experts", null) || 0);
-    const intermediateSize = Math.trunc(dget(inner, "intermediate_size", null)
-      || dget(prof, "intermediate_size", null) || 0);
-    const vc = (raw && dget(raw, "vision_config", null)) || dget(inner, "vision_config", null) || null;
-    const isVL = Boolean((KVC.common && KVC.common.isVlConfig && KVC.common.isVlConfig(raw || inner))
-      || (vc && typeof vc === "object"));
-    let visionHidden = 0, visionInter = 0, visionHeads = 0, visionTokens = 0;
-    if (vc && typeof vc === "object") {
-      visionHidden = Math.trunc(vc.hidden_size || vc.embed_dim || 1152);
-      visionInter = Math.trunc(vc.intermediate_size || Math.max(4096, visionHidden * 4));
-      visionHeads = Math.trunc(vc.num_heads || vc.num_attention_heads || 16);
-      visionTokens = Math.trunc(vc.max_image_tokens || 1024);
-    } else if (isVL) {
-      // 精简目录的 VL 模型未展开 vision_config 时按标准 ViT 规格估算 dummy forward 峰值
-      visionHidden = 1152;
-      visionInter = 4304;
-      visionHeads = 16;
-      visionTokens = 1024;
-    }
-    return {
-      hidden, topk, nExp, intermediateSize, isVL,
-      visionHidden, visionInter, visionHeads, visionTokens,
-    };
-  }
 
   /** peak activation(GiB/rank)—— 纯结构估算。
    *
@@ -77,15 +35,15 @@
    *       2 × bf16_bytes(2) × hidden_size × max_num_batched_tokens
    *  ② MoE 路由项:每 token 的 top_k 专家走 dispatch/combine,
    *       4 份临时 buffer × DP × mnbts × top_k ÷ EP × hidden × bf16
-   *  ③ Dense FFN 项(非 MoE 模型):SwiGLU gate/up 中间激活(按 TP 切分)
-   *       2 × bf16_bytes(2) × (intermediate_size ÷ TP) × max_num_batched_tokens
-   *  ④ 视觉编码器项(VL 模型):ViT dummy forward 峰值(残差 + MLP + Attention score)
+   *
+   *  已知低估:实测(DSV4-Flash 8×950DT util0.6)1.43 GiB vs 公式 1.02 GiB,
+   *  差额来自 attention workspace / compressor / indexer / 算子对齐 padding,
+   *  这些不随配置线性变化,不做经验系数拟合(避免又引入日志校准)。
    */
   function activationParts(o) {
     const hidden = Number(o && o.hidden) || 0;
-    if (!hidden) return { baseBytes: 0, moeBytes: 0, ffnBytes: 0, visionBytes: 0, total: 0 };
+    if (!hidden) return { baseBytes: 0, moeBytes: 0, total: 0 };
     const topk = Number(o && o.topk) || 0;
-    const isMoe = (o && o.isMoe !== undefined) ? Boolean(o.isMoe) : (topk > 0);
     const dp = Math.max(1, Math.trunc((o && o.dp) || 1));
     const tp = Math.max(1, Math.trunc((o && o.tp) || 1));
     const ep = Math.max(1, Math.trunc((o && o.ep) || tp));
@@ -101,24 +59,7 @@
         ? (4 * 2 * dp * mnbts * topk / ep * hidden)
         : (4 * 2 * mnbts * topk / tp * hidden))
       : 0;
-    const inter = Number(o && o.intermediateSize) || 0;
-    const ffnBytes = (!isMoe && inter > 0 && mnbts > 0)
-      ? (2 * 2 * (inter / tp) * mnbts) : 0;
-    const vHidden = Number(o && o.visionHidden) || 0;
-    const vInter = Number(o && o.visionInter) || (vHidden > 0 ? vHidden * 4 : 0);
-    const vHeads = Math.max(1, Math.trunc(Number(o && o.visionHeads) || 16));
-    const vTokens = Math.max(0, Math.trunc(Number(o && o.visionTokens) || (vHidden > 0 ? 1024 : 0)));
-    const visionBytes = (vHidden > 0 && vTokens > 0 && mnbts > 0)
-      ? (2 * 2 * vHidden * vTokens + 2 * 2 * (vInter / tp) * vTokens
-        + 2 * Math.max(1, Math.ceil(vHeads / tp)) * vTokens * vTokens)
-      : 0;
-    return {
-      baseBytes: baseBytes,
-      moeBytes: moeBytes,
-      ffnBytes: ffnBytes,
-      visionBytes: visionBytes,
-      total: (baseBytes + moeBytes + ffnBytes + visionBytes) / GIB,
-    };
+    return { baseBytes: baseBytes, moeBytes: moeBytes, total: (baseBytes + moeBytes) / GIB };
   }
 
   function activationGb(o) {
@@ -148,6 +89,7 @@
     const isMoe = opts.isMoe !== undefined ? Boolean(opts.isMoe) : Boolean(nExp > 0);
     const enableEp = opts.enableEp !== undefined ? Boolean(opts.enableEp) : isMoe;
     const ep = isMoe ? Math.max(1, Math.trunc(opts.ep || tp)) : 1;
+    const maxBS = Number(opts.maxBS) || 0;
     const localExp = (isMoe && nExp) ? nExp / ep : 0;
     // 单位按源码:vllm_ascend/utils.py:1277-1289 的 calculate_dp_buffer_size()
     // 返回的是 **MiB 数**(ceil((dp+1)*4 B / 1 MiB),下限 50),直接作为
@@ -159,8 +101,8 @@
     const epActive = isMoe && enableEp && ep > 1;
     const hcclEP = epActive ? (200 * MB) / GIB : 0;
     const hcclMC2 = epActive
-      ? (2 * (localExp * MC2_BUFFER_DEPTH * ep * align(align(2 * hidden, 32) + 64, 512)
-        + topk * MC2_BUFFER_DEPTH * align(2 * hidden, 512))) / GIB : 0;
+      ? (2 * (localExp * maxBS * ep * align(align(2 * hidden, 32) + 64, 512)
+        + topk * maxBS * align(2 * hidden, 512))) / GIB : 0;
     const hccl = hcclDP + hcclTP + hcclEP + hcclMC2;
     const cann = (opts.cannGB !== undefined && opts.cannGB !== null
       && Number.isFinite(Number(opts.cannGB)))
@@ -173,7 +115,7 @@
     };
   }
 
-  /** opts: { hidden, topk, nExp, dp, tp, ep, mnbts, graphCount, cannGB, isMoe, enableEp, osGB, deviceType } */
+  /** opts: { hidden, topk, nExp, dp, tp, ep, mnbts, maxBS, graphCount, cannGB, isMoe, enableEp, osGB, deviceType } */
   function compute(opts) {
     if (opts === undefined) opts = {};
     const hidden = Number(opts.hidden) || 0;
@@ -185,6 +127,7 @@
     const enableEp = opts.enableEp !== undefined ? Boolean(opts.enableEp) : isMoe;
     const ep = isMoe ? Math.max(1, Math.trunc(opts.ep || tp)) : 1;
     const mnbts = opts.mnbts;
+    const maxBS = Number(opts.maxBS) || 0;
     // ACLGraph 张数 / CANN+PTA+算子预估:来自服务参数表单,空值回退 5 张 / 1 GiB
     const graphCount = (opts.graphCount !== undefined && opts.graphCount !== null
       && Number.isFinite(Number(opts.graphCount)))
@@ -194,16 +137,9 @@
       ? Math.max(0, Number(opts.cannGB)) : 1.0;
 
     // 与 activationParts / nonTorchParts 共用同一份公式(避免两处漂移)
-    const actParts = activationParts({
-      hidden, topk, dp, tp, ep, mnbts, enableEp, isMoe,
-      intermediateSize: opts.intermediateSize,
-      visionHidden: opts.visionHidden,
-      visionInter: opts.visionInter,
-      visionHeads: opts.visionHeads,
-      visionTokens: opts.visionTokens,
-    });
+    const actParts = activationParts({ hidden, topk, dp, tp, ep, mnbts, enableEp });
     const activation = actParts.total;
-    const ntParts = nonTorchParts({ hidden, topk, nExp, dp, tp, ep, cannGB, isMoe, enableEp });
+    const ntParts = nonTorchParts({ hidden, topk, nExp, dp, tp, ep, maxBS, cannGB, isMoe, enableEp });
     const hcclDP = ntParts.hcclDP;
     const hcclTP = ntParts.hcclTP;
     const hcclEP = ntParts.hcclEP;
@@ -223,14 +159,11 @@
       activation: activation,
       activationBaseBytes: actParts.baseBytes,
       activationMoeBytes: actParts.moeBytes,
-      activationFfnBytes: actParts.ffnBytes,
-      activationVisionBytes: actParts.visionBytes,
       hccl: hccl,
       hcclDP: hcclDP,
       hcclTP: hcclTP,
       hcclEP: hcclEP,
       hcclMC2: hcclMC2,
-      mc2BufferDepth: MC2_BUFFER_DEPTH,
       aclgraph: aclgraph,
       cann: cann,
       os: os,
@@ -243,6 +176,5 @@
 
   KVC.memModel = { compute: compute, activationGb: activationGb,
     activationParts: activationParts, nonTorchParts: nonTorchParts,
-    extractActivationDims: extractActivationDims,
     ACLGRAPH_BASE_GIB: ACLGRAPH_BASE_GIB };
 })(globalThis);

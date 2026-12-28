@@ -7,7 +7,7 @@
      5. layout_v4 in_flight_tokens = asyncDepth × mnbts 与 evalV4Branch 一致
      6. GLM-DSA index_topk_freq / index_topk_pattern / FP8 4B scale / MTP Indexer
      7. MiniMax-M3 MSA 复制索引（不除以 TP）
-     8. Step-5 FP8 Index Summary 与 Ascend V2 共享多组物理池
+     8. Step-5 FP8 Index Summary 与 worker.py:724-760 V1 非共享多组预算缩放
      9. LinearHybrid launchBlockSize > 128 与 mamba_cache_mode="all" 对齐
     10. checkpoint.js 新增 4 个 MLA 模型复制规则与 useSequenceParallelMoe
     11. solveMaxSingleSeqLen 精确单请求最长上下文求解
@@ -31,7 +31,7 @@ const load = (rel) => require(path.join(root, rel));
   "js/engine/pool_solver.js",
   "js/engine/layout_v4.js",
   "js/engine/layout_v41.js",
-  "js/engine/layout_glm.js", "js/engine/layout_glm5_next.js",
+  "js/engine/layout_glm.js",
   "js/engine/kv_index.js",
   "js/engine/analysis.js",
   "js/engine/pp.js",
@@ -163,14 +163,14 @@ console.log("3. GLM-DSA index_topk_freq & FP8 scale & MTP Indexer:");
   const cntPat = KVC.common.countDsaIndexerLayers({ index_topk_pattern: "FFSSFFSS" }, 8);
   eq(cntPat.full, 4, "index_topk_pattern FFSSFFSS → 4 full 层");
 
-  // Ascend 量化 latent 每 128 维保存一个 FP32 scale，主缓存与索引精度独立。
+  // FP8 plain (no c8 flags) must include 4B FP32 scale per 128-dim block (matches common.js)
   const layFp8 = KVC.layoutGlm.glmDsaLayout({
     model_type: "glm_moe_dsa", kv_lora_rank: 512, qk_rope_head_dim: 64,
     index_head_dim: 128, num_hidden_layers: 10, mtp_num_layers: 1,
   }, defaults, 128, 17408, { kvCacheDtype: "fp8", runtimeSpecTokens: 2 });
-  eq(layFp8.main_per_token_bytes, 512 + 64 * 2 + 4 * 4, "C8 主缓存保留 RoPE 和 FP32 scale");
-  eq(layFp8.indexer_scale_per_token_bytes, 0, "默认索引不跟随主缓存量化");
-  eq(layFp8.effective_bytes_per_token, 11 * (656 + 256), "FP8 主缓存与 BF16 索引独立计费");
+  eq(layFp8.indexer_scale_per_token_bytes, 4, "GLM-DSA FP8 plain 包含 4B FP32 scale");
+  eq(layFp8.effective_bytes_per_token, 11 * (576 * 1 + 128 * 1 + 4),
+    "GLM-DSA FP8 + MTP(spec=2): 10 主层 + 1 MTP 均含 Indexer+scale");
 }
 
 // 4. MiniMax-M3 MSA 复制索引（不除以 TP）
@@ -200,32 +200,28 @@ console.log("4. MiniMax-M3 MSA 复制索引 (TP 不切分):");
   eq(evTp4.bytes_per_block, 128 * (30720 + 14592), "MiniMax-M3 bytes_per_block = 128 × (GQA/TP + MSA_idx)");
 }
 
-// 5. V2 runner 本身不能决定共享条件。
-console.log("5. Step-5 FP8 Summary & 多组预算:");
+// 5. Step-5 FP8 Summary & V1 非共享预算缩放 vs V2 共享
+console.log("5. Step-5 FP8 Summary & V1 非共享多组预算缩放 (worker.py:724-760):");
 {
   const step5 = KVC.catalog.visibleFamilies().flatMap((f) => f.models).find((m) => m.name === "Step-5-Preview");
-  const evaluate = (overrides) => KVC.evaluate.evaluateFromConfig({
+  const evV1 = KVC.evaluate.evaluateFromConfig({
     model: step5.name, quantization: "fp8", device_type: "950DT", num_npus: 8,
-    input_len: 16384, output_len: 1024, chat_template: "none",
+    input_len: 16384, output_len: 1024, chat_template: "none", kv_cache_memory_gb: 20,
+    use_v2_model_runner: false,
     serving: { tp: 8, ep: 8, max_model_len: 65536, block_size: 128, num_speculative_tokens: 0 },
     model_config: step5.model_config, checkpoint_weight_gb_per_npu: 40,
-    ...overrides,
   }, {}).combinations[0];
-  const auto = evaluate({});
-  const manual = evaluate({kv_cache_memory_gb: 20});
-  const separate = evaluate({kv_cache_memory_gb: 20, shared_kv_backing: false});
-  eq(auto.runtime_meta.step5_summary_bpt_per_rank, 23 * 32, "Step-5 FP8 summary = 23 × 32");
-  eq(auto.runtime_meta.sliding_window.kv_backing_mode, "shared_backing", "默认共享池");
-  const stride = 23 * 128 * (192 * 4 + 32);
-  eq(manual.bytes_per_block, stride, "Full + summary 共用 id");
-  eq(manual.num_blocks, Math.floor(20 * 2 ** 30 / stride), "手动池容量");
-  eq(manual.runtime_meta.allocated_bytes, manual.num_blocks * stride, "物理池按最大组计费");
-  eq(manual.runtime_meta.feasibility.physical_fit, true, "无重复物理开销");
-  eq(separate.runtime_meta.sliding_window.kv_backing_mode, "per_layer_scaled", "非共享池单独折算");
-  eq(separate.runtime_meta.physical_bytes_per_block, stride + (69 + 23) * 128 * 768,
-    "非共享时计入 69 层滑窗和 23 层环形页");
-  ok(separate.num_blocks < manual.num_blocks, "非共享布局池容量较少");
-  ok(separate.runtime_meta.allocated_bytes <= 20 * 2 ** 30, "手动预算也约束非共享物理池");
+  const evV2 = KVC.evaluate.evaluateFromConfig({
+    model: step5.name, quantization: "fp8", device_type: "950DT", num_npus: 8,
+    input_len: 16384, output_len: 1024, chat_template: "none", kv_cache_memory_gb: 20,
+    use_v2_model_runner: true,
+    serving: { tp: 8, ep: 8, max_model_len: 65536, block_size: 128, num_speculative_tokens: 0 },
+    model_config: step5.model_config, checkpoint_weight_gb_per_npu: 40,
+  }, {}).combinations[0];
+  eq(evV1.runtime_meta.step5_summary_bpt_per_rank, 23 * 32, "Step-5 FP8 summary = 23 × (256/8) = 736 B/tok");
+  eq(evV1.runtime_meta.sliding_window.kv_backing_mode, "v1_per_layer_scaled", "Step-5 V1 走非共享多组预算缩放");
+  eq(evV2.runtime_meta.sliding_window.kv_backing_mode, "shared_backing", "Step-5 V2 走共享池");
+  ok(evV1.num_blocks < evV2.num_blocks, `Step-5 V1 num_blocks(${evV1.num_blocks}) < V2(${evV2.num_blocks})`);
 }
 
 // 6. LinearHybrid launchBlockSize & mambaCacheMode="all" & BailingV2_5 ssm_only
@@ -242,17 +238,14 @@ console.log("6. LinearHybrid block_size 对齐 (interface.py:895-929):");
   const [bsAll] = KVC.layout.resolveHybridBlockSize(q27, 2, defaults, 0, "auto", { mambaCacheMode: "all", mambaChunkSize: 256 });
   eq(bsAll, 1024, "mambaCacheMode='all' (chunk=256) → lcm(256,128)=256 对齐 = 1,024");
 
-  const b25Bf16 = {
+  const b25 = {
     linear_num_value_heads: 64, linear_value_head_dim: 128,
     linear_key_head_dim: 128, linear_num_key_heads: 64, linear_conv_kernel_dim: 0,
-    kv_lora_rank: 512, qk_rope_head_dim: 64,
+    kv_lora_rank: 512, qk_rope_head_dim: 64, mamba_ssm_dtype: "float32",
   };
-  const [bsB25Bf16, srcB25Bf16] = KVC.layout.resolveHybridBlockSize(b25Bf16, 8, defaults, 0, "auto");
-  ok(srcB25Bf16.includes("ssm_only"), `BailingV2_5 ck=0 走 ssm_only (${srcB25Bf16})`);
-  eq(bsB25Bf16, 256, "BailingV2_5 TP8 bf16(默认) ssm_only block_size = 256");
-  const [bsB25Fp32] = KVC.layout.resolveHybridBlockSize(
-    Object.assign({}, b25Bf16, { mamba_ssm_dtype: "float32" }), 8, defaults, 0, "auto");
-  eq(bsB25Fp32, 512, "BailingV2_5 TP8 显式 float32 ssm_only block_size = 512");
+  const [bsB25, srcB25] = KVC.layout.resolveHybridBlockSize(b25, 8, defaults, 0, "auto");
+  ok(srcB25.includes("ssm_only"), `BailingV2_5 ck=0 走 ssm_only (${srcB25})`);
+  eq(bsB25, 512, "BailingV2_5 TP8 ssm_only block_size = 512");
 }
 
 // 7. checkpoint.js: 4 个 MLA 模型分片 + useSequenceParallelMoe
@@ -278,63 +271,6 @@ console.log("7. checkpoint.js MLA 分片 & useSequenceParallelMoe:");
     { tp: 8, ep: 8, isMoe: true, mainLayers: 1, modelType: "deepseek_v41", useSequenceParallelMoe: true });
   eq(spOff.rows[0].per_bytes, 1024, "useSequenceParallelMoe=false → shared_experts ÷TP8");
   eq(spOn.rows[0].per_bytes, 8192, "useSequenceParallelMoe=true → shared_experts 复制 (全量)");
-}
-
-// 8. Phase 1 修复回归：V4.1 A2 非 packed、pool_solver 超长 chunk 峰值、D_adm k×bs+1 边界、PP 频率偏移、Dense/VL 激活
-console.log("8. V4.1 A2/A3 + pool_solver 边界 + PP 偏移 + Dense/VL 激活:");
-{
-  // 8.1 DeepSeek-V4.1-Flash 在 A2 + auto 与 950DT + bf16 均走非 packed BF16 (540,928 B), 仅 950DT + auto 走 packed (462,848 B)
-  const v41 = KVC.catalog.visibleFamilies().flatMap((f) => f.models).find((m) => m.name === "DeepSeek-V4.1-Flash");
-  const evalV41 = (dev, kvDt) => KVC.evaluate.evaluateFromConfig({
-    model: v41.name, quantization: "w8a8", device_type: dev, num_npus: 8,
-    input_len: 16384, output_len: 1024, chat_template: "none", kv_cache_dtype: kvDt,
-    serving: { tp: 8, ep: 8, max_model_len: 131072, block_size: 128, num_speculative_tokens: 0 },
-    model_config: v41.model_config, checkpoint_weight_gb_per_npu: 25,
-  }, {}).combinations[0];
-  const rA2Auto = evalV41("A2", "auto");
-  const rA5Auto = evalV41("950DT", "auto");
-  const rA5Bf16 = evalV41("950DT", "bf16");
-  eq(rA2Auto.bytes_per_block, 540928, "V4.1 A2 w8a8 auto → 非 packed BF16 页 540,928 B");
-  eq(rA2Auto.v41_layout.uses_a5_packed_cache, false, "V4.1 A2 uses_a5_packed_cache = false");
-  eq(rA5Auto.bytes_per_block, 462848, "V4.1 950DT w8a8 auto → A5 packed 页 462,848 B");
-  eq(rA5Auto.v41_layout.uses_a5_packed_cache, true, "V4.1 950DT auto uses_a5_packed_cache = true");
-  eq(rA5Bf16.bytes_per_block, 462848, "V4.1 950DT 强制 packed");
-  eq(rA5Bf16.v41_layout.uses_a5_packed_cache, true, "V4.1 950DT bf16 uses_a5_packed_cache = true");
-
-  // 8.2 pool_solver 超长 prompt (500k) + 小 mnbts (192) → chunks=2605, 不再在 1024 截断
-  const groupsSwa = PS.buildV41Groups(128, 128, 10, true);
-  const longAdm = PS.evalAdmissionAndChunkPeak(groupsSwa, 500000, 0, {
-    inFlightCap: 384, maxModelLen: 1048576, mnbts: 192, draftSlots: 0, spec: 0, asyncOn: true,
-  });
-  const longRes = PS.evalPrefillResidentBlocks(groupsSwa, 500000, 0);
-  eq(longAdm.chunks, 2605, "pool_solver 500k/192 chunks = 2,605 (不被 maxIters=1024 截断)");
-  ok(longAdm.multi_chunk_peak >= longRes.total,
-    `multi_chunk_peak(${longAdm.multi_chunk_peak}) >= resident(${longRes.total})`);
-
-  // 8.3 evalDecodeRemoteAdmBlocks 有状态模型 L_in = k*bs + 1 边界用 extLen = L_in - 1
-  const linG = PS.buildLinearOrSwaGroups(128, 1, 0, 0, 5);
-  const remEdge = PS.evalDecodeRemoteAdmBlocks(linG, 1281, 1280, 0);
-  eq(remEdge.full_blocks, 10, "needTruncate 时 L_in=1281 (ext=1280) 远端 full 准入为 10 块（非 11 块）");
-  eq(remEdge.total, 15, "remote_adm total = 10 + 5 = 15");
-
-  // 8.4 PP=2 下 index_topk_freq=4, offset=3 对 78 层两级之和精确等于 21
-  const profGlm = {
-    num_hidden_layers: 78, index_topk_freq: 4, index_skip_topk_offset: 3,
-    kv_lora_rank: 512, qk_rope_head_dim: 64, index_head_dim: 128,
-  };
-  const part2 = KVC.pp.resolvePartition(null, 78, 2);
-  const views2 = KVC.pp.stageViews(profGlm, part2);
-  const c0 = KVC.common.countDsaIndexerLayers(views2[0], views2[0].num_hidden_layers).full;
-  const c1 = KVC.common.countDsaIndexerLayers(views2[1], views2[1].num_hidden_layers).full;
-  eq(c0 + c1, 21, `PP=2 全局步长切片 full indexer 之和 (${c0}+${c1}) === 21`);
-
-  // 8.5 Dense FFN & VL 视觉激活建模，mnbts=0 仍归 0
-  const mDense = KVC.memModel.activationParts({ hidden: 5120, intermediateSize: 25600, tp: 4, mnbts: 8192, isMoe: false });
-  ok(mDense.ffnBytes === 2 * 2 * (25600 / 4) * 8192, "Dense FFN 中间激活字节精确等于 2×2×(inter/TP)×mnbts");
-  const mVl = KVC.memModel.activationParts({ hidden: 5120, intermediateSize: 25600, tp: 4, mnbts: 8192, isMoe: false, visionHidden: 1152, visionInter: 4304, visionHeads: 16, visionTokens: 1024 });
-  ok(mVl.visionBytes > 0 && mVl.total > mDense.total, "VL 视觉激活使 peak_activation 高于纯文本 Dense");
-  const mZero = KVC.memModel.activationParts({ hidden: 5120, intermediateSize: 25600, tp: 4, mnbts: 0, isMoe: false, visionHidden: 1152 });
-  eq(mZero.total, 0, "mnbts=0 时含 Dense/VL 参数的激活仍严格归 0");
 }
 
 console.log(`\nformula_verify: ${passed} passed, ${failed} failed`);

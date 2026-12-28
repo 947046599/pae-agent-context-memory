@@ -34,7 +34,7 @@
     // DeepSeek V3 / R1(MLA)
     "DeepSeek-V3", "DeepSeek-V3-0324", "DeepSeek-R1-0528",
     // GLM(MLA + DSA indexer);GLM-5.3 是上游漏配项
-    "GLM-5", "GLM-5.1", "GLM-5.2", "GLM-5.3", "GLM-5.3-Flash",
+    "GLM-5", "GLM-5.1", "GLM-5.2", "GLM-5.3",
     // Hunyuan Hy4 (MLA + DSA indexer)
     "Hy4-preview",
     // Kimi(MLA)
@@ -51,10 +51,7 @@
   ]);
 
   function supports(name) {
-    if (name && typeof name === "object") {
-      return Boolean(compute(name, { tokens: 1, sequences: 1 }));
-    }
-    return Boolean(name && String(name).trim());
+    return Boolean(name) && SUPPORTED.has(String(name));
   }
 
   const num = KVC.util.numOrNull;
@@ -137,25 +134,9 @@
     const layers = Math.trunc(num(cfg.num_hidden_layers) || 0);
     if (!layers) return null;
     const hd = headDimOf(cfg);
-    const kvh = Math.trunc((KVC.common && KVC.common.resolveKvHeads ? KVC.common.resolveKvHeads(cfg) : 0)
-      || num(cfg.num_key_value_heads)
+    const kvh = Math.trunc(num(cfg.num_key_value_heads)
       || num(cfg.num_attention_groups) || 1);
     const localKvHeads = Math.max(1, Math.ceil(kvh / tp));
-    const devFam = String(o.deviceFamily || "").toUpperCase();
-
-    if (cfg.model_type === "glm5_next_text") {
-      const spec = Math.max(0, Math.trunc(o.numSpeculativeTokens || 0));
-      const l = KVC.glm5Next.layout(cfg, tp, spec, kvB === 1 ? "fp8" : "bf16", null, null, o.indexerKvDtype);
-      const mla = sequences * tokens * l.mla_layers * l.mla_bytes_per_token;
-      const kda = sequences * l.kda_layers * l.kda_state_bytes;
-      const index = sequences * l.mla_layers * (Math.floor(tokens / cfg.index_kpool)
-        * l.index_row_bytes + l.tail_page_bytes);
-      return build("glm5_next", mla + kda, index, [
-        bytesRow("MLA", "稀疏层 × tokens × MLA 字节", mla),
-        bytesRow("KDA", "线性层 × 单层状态", kda),
-        bytesRow("Indexer", "每 4 token 一个索引向量，含量化比例和私有尾部", index),
-      ], "按序列汇总逻辑大小，物理块对齐及组间复用由容量引擎计算。");
-    }
 
     // ---- 1. DeepSeek-V4 / V4.1:compress_ratios + sliding_window + indexer ----
     // MLA 与 Indexer KV Cache 在 TP 间复制(vllm-ascend 不按 TP 切分)
@@ -184,7 +165,7 @@
       //   packed (A5/fp8): SWA=544 B/tok, MLA=320 B/state, index=68 B/state, folded(candidate)=68 B/tok
       //   bf16 (非 packed): SWA=1024 B/tok, MLA=1024 B/state, index=130 B/state, folded=0
       if (isV41Cfg) {
-        const packed = devFam ? devFam === "A5" : kvB <= 1;
+        const packed = kvB <= 1;
         const swaPerTok = packed ? (hd + Math.floor(hd / 32) * 2) : (hd * 2);
         const mlaPerState = packed ? (Math.floor(hd / 2) + Math.floor(hd / 16) * 2) : (hd * 2);
         const idxPerState = packed ? (Math.floor(ihd / 2) + Math.floor(ihd / 32)) : (ihd * 1 + 2);
@@ -204,10 +185,10 @@
           textRow("② 压缩长上下文 KV 状态（每序列，仅 kv_source_layer_ids）",
             ratioParts.length ? ratioParts.join(" + ") : "0",
             fmtN(compressed)),
-          bytesRow("③ KV Cache（SWA + 长上下文 MLA）",
+          bytesRow("③ KV Cache 字节（SWA + 长上下文 MLA）",
             `sequences(${sequences}) × [SWA(${fmtN(sliding)}) × ${swaPerTok} B + MLA(${fmtN(compressed)}) × ${mlaPerState} B]`,
             kvBytes),
-          bytesRow("④ Index Cache（仅 owns_k=kv_source 层" + (hasFolded ? " + folded candidate" : "") + "）",
+          bytesRow("④ Index Cache 字节（仅 owns_k=kv_source 层" + (hasFolded ? " + folded candidate" : "") + "）",
             `sequences(${sequences}) × [index(${fmtN(compressed)}) × ${idxPerState} B`
             + (hasFolded ? ` + folded(${fmtN(tokens)}) × ${foldedPerTok} B` : "") + "]",
             indexBytes),
@@ -246,12 +227,12 @@
         textRow("③ KV 元素合计（每 token）",
           `sliding(${fmtN(sliding)}) + compressed(${fmtN(compressed)})`,
           fmtN(elems)),
-        bytesRow("④ KV Cache",
+        bytesRow("④ KV Cache 字节",
           `sequences(${sequences}) × KV元素(${fmtN(elems)}) × head_dim(${hd}) × kv_cache_bytes_per_element(${kvB} B)`,
           kvBytes),
       ];
       if (idxLayers > 0 && idxElems > 0) {
-        rows.push(bytesRow("⑤ Index Cache",
+        rows.push(bytesRow("⑤ Index Cache 字节",
           `sequences(${sequences}) × [${idxParts.join(" + ")}]`
           + ` × (${iheads} × ${ihd} × ${idxB} B${indexScaleB ? ` + ${indexScaleB} B scale` : ""})`,
           indexBytes));
@@ -278,12 +259,12 @@
         * (full * capacity + slidingLayers * retained);
       const indexBytes = sequences * full * Math.floor(capacity / 8) * idxDim * idxB;
       const rows = [
-        bytesRow("① KV Cache",
+        bytesRow("① KV Cache 字节",
           `sequences(${sequences}) × kv_copies(2) × max(min_kv_heads_per_rank(1), ⌈kv_heads(${groups}) ÷ TP(${tp})⌉) × head_dim(${shd}) × kv_cache_bytes_per_element(${kvB} B)`
           + ` × [full_layers(${full}) × ⌈tokens(${fmtN(tokens)}) ÷ capacity_align_tokens(16)⌉ × capacity_align_tokens(16)`
           + ` + sliding_layers(${slidingLayers}) × min(tokens(${fmtN(tokens)}), sliding_window(${win}))]`,
           kvBytes),
-        bytesRow("② Index Cache",
+        bytesRow("② Index Cache 字节",
           `sequences(${sequences}) × full_layers(${full}) × ⌊aligned_capacity_tokens(${fmtN(capacity)}) ÷ summary_tokens_per_entry(8)⌋`
           + ` × summary_dim(${idxDim}) × index_cache_bytes_per_element(${idxB} B)`,
           indexBytes),
@@ -293,52 +274,14 @@
         "Step-5:full_attention 层保留完整 K/V,每 8 token 存一份 FP8 index summary;sliding 层按窗口截断。");
     }
 
-    // ---- 3. Linear/Mamba/KDA + Full Hybrid（Qwen3.5/3.6/3.8 / Kimi-K3 / Ling / Ring）: 只有 full 层计 per-token KV ----
-    const arch = (KVC.common && KVC.common.classifyArchitecture)
-      ? KVC.common.classifyArchitecture(cfg) : null;
-    const hasLinear = arch
-      ? (arch.kv_family === "linear_hybrid")
-      : (hasLayerType(cfg, "linear_attention") || hasLayerType(cfg, "linear"));
+    // ---- 3. Qwen3.5/3.6 等 linear + full hybrid:只有 full 层计 per-token KV ----
+    const hasLinear = hasLayerType(cfg, "linear_attention") || hasLayerType(cfg, "linear");
     if (hasLinear) {
-      let full = 0;
-      if (KVC.profile && KVC.profile.layerSplit) {
-        full = Math.trunc(KVC.profile.layerSplit(cfg, layers)[0] || 0);
-      } else {
-        full = countLayerType(cfg, "full_attention", cfg.full_attention_layers);
-        const lac = cfg.linear_attn_config;
-        if (!full && lac && typeof lac === "object" && Array.isArray(lac.kda_layers) && lac.kda_layers.length) {
-          full = Array.isArray(lac.full_attn_layers)
-            ? lac.full_attn_layers.length : Math.max(0, layers - lac.kda_layers.length);
-        }
-        const mtLin = String(cfg.model_type || "").toLowerCase();
-        if (!full && mtLin === "bailing_hybrid") {
-          const gs = Math.max(2, Math.trunc(num(cfg.layer_group_size) || 5));
-          full = layers - Math.floor(layers / gs) * (gs - 1);
-        }
-        if (!full) {
-          const iv = Math.trunc(num(cfg.full_attention_interval)
-            || ((mtLin === "qwen3_next" || mtLin.startsWith("qwen3_5")) ? 4 : 0));
-          if (iv > 0) full = Math.ceil(layers / iv);
-        }
-      }
+      const full = countLayerType(cfg, "full_attention", cfg.full_attention_layers);
       if (!full) return null;
-      const kvRankLin = num(cfg.kv_lora_rank);
-      const ropeDimLin = num(cfg.qk_rope_head_dim);
-      if (kvRankLin && ropeDimLin) {
-        const mainPerTok = kvRankLin + ropeDimLin;
-        const kvBytes = sequences * tokens * full * mainPerTok * kvB;
-        const rows = [
-          bytesRow("① KV Cache",
-            `sequences(${sequences}) × tokens(${fmtN(tokens)}) × full_attention_layers(${full}) × (kv_lora_rank(${kvRankLin}) + qk_rope_head_dim(${ropeDimLin})) × kv_cache_bytes_per_element(${kvB} B)`,
-            kvBytes),
-        ];
-        return build("linear_mla_hybrid", kvBytes, 0, rows,
-          "linear(KDA/Mamba)层是固定大小的 per-request state，不随 token 线性增长；full 层为 MLA（TP 间复制）。");
-      }
-      if (!hd) return null;
       const kvBytes = sequences * tokens * full * 2 * localKvHeads * hd * kvB;
       const rows = [
-        bytesRow("① KV Cache",
+        bytesRow("① KV Cache 字节",
           `sequences(${sequences}) × tokens(${fmtN(tokens)}) × full_attention_layers(${full}) × kv_copies(2)`
           + ` × max(min_kv_heads_per_rank(1), kv_heads(${kvh}) ÷ TP(${tp}))(local_kv_heads(${localKvHeads})) × head_dim(${hd}) × kv_cache_bytes_per_element(${kvB} B)`,
           kvBytes),
@@ -357,7 +300,7 @@
       const kvBytes = sequences * 2 * localKvHeads * hd * kvB
         * (tokens * full + retained * slidingLayers);
       const rows = [
-        bytesRow("① KV Cache",
+        bytesRow("① KV Cache 字节",
           `sequences(${sequences}) × kv_copies(2) × max(min_kv_heads_per_rank(1), kv_heads(${kvh}) ÷ TP(${tp}))(local_kv_heads(${localKvHeads})) × head_dim(${hd}) × kv_cache_bytes_per_element(${kvB} B)`
           + ` × [full_layers(${full}) × tokens(${fmtN(tokens)}) + sliding_layers(${slidingLayers}) × min(tokens(${fmtN(tokens)}), sliding_window(${win}))]`,
           kvBytes),
@@ -379,14 +322,14 @@
       }
       const ihd = Math.trunc(num(sac.sparse_index_dim) || num(cfg.index_head_dim) || 128);
       const iheads = Math.trunc(num(cfg.index_num_key_heads) || 1);   // stored K heads
-      const kvBytes = sequences * tokens * 2 * localKvHeads * hd * (sparseLayers * kvB + (layers - sparseLayers) * 2);
+      const kvBytes = sequences * tokens * layers * 2 * localKvHeads * hd * kvB;
       const indexBytes = sequences * tokens * sparseLayers * iheads * ihd * idxB;
       const rows = [
-        bytesRow("① KV Cache",
-          `sequences(${sequences}) × tokens(${fmtN(tokens)}) × (sparse_layers(${sparseLayers}) × ${kvB} B + dense_layers(${layers - sparseLayers}) × 2 B) × kv_copies(2)`
-          + ` × max(min_kv_heads_per_rank(1), kv_heads(${kvh}) ÷ TP(${tp}))(local_kv_heads(${localKvHeads})) × head_dim(${hd})`,
+        bytesRow("① KV Cache 字节",
+          `sequences(${sequences}) × tokens(${fmtN(tokens)}) × num_hidden_layers(${layers}) × kv_copies(2)`
+          + ` × max(min_kv_heads_per_rank(1), kv_heads(${kvh}) ÷ TP(${tp}))(local_kv_heads(${localKvHeads})) × head_dim(${hd}) × kv_cache_bytes_per_element(${kvB} B)`,
           kvBytes),
-        bytesRow("② Index Cache",
+        bytesRow("② Index Cache 字节",
           `sequences(${sequences}) × tokens(${fmtN(tokens)}) × sparse_layers(${sparseLayers}) × index_k_heads(${iheads}) × index_head_dim(${ihd}) × index_cache_bytes_per_element(${idxB} B)`,
           indexBytes),
         bytesRow("③ 合计", `① + ②`, kvBytes + indexBytes),
@@ -400,34 +343,29 @@
     const ropeDim = num(cfg.qk_rope_head_dim);
     if (kvRank && ropeDim) {
       // vllm-ascend 中 MLA latent 与 Indexer KV Cache 在 TP 间全量复制，不按 TP 切分
-      const ihd = num(cfg.index_head_dim);
-      const packed = Boolean(ihd && kvB === 1);
-      const dtype = o.indexerKvDtype || (Number(o.indexBytesPerElem) === 1 ? "fp8" : "auto");
-      const widths = ihd ? KVC.common.dsaWidths(kvRank, ropeDim, ihd, packed, dtype) : null;
-      const mainBytes = widths?.mainPerTok ?? (kvRank + ropeDim) * kvB;
-      const kvBytes = sequences * tokens * layers * mainBytes;
+      const mainPerTok = kvRank + ropeDim;
+      const kvBytes = sequences * tokens * layers * mainPerTok * kvB;
       const rows = [
-        textRow("① KV 每层每 token", packed
-          ? `latent(${kvRank}) + RoPE(${ropeDim}) × 2 + scale(${kvRank / 128}) × 4`
-          : `(kv_lora_rank(${kvRank}) + qk_rope_head_dim(${ropeDim})) × ${kvB} B`,
-          `${fmtN(mainBytes)} B`),
-        bytesRow("② KV Cache",
-          `sequences(${sequences}) × tokens(${fmtN(tokens)}) × num_hidden_layers(${layers}) × main_per_token_bytes(${fmtN(mainBytes)} B)`,
+        textRow("① KV 每层每 token",
+          `(kv_lora_rank(${kvRank}) + qk_rope_head_dim(${ropeDim})) × kv_cache_bytes_per_element(${kvB} B)`,
+          `${fmtN(mainPerTok * kvB)} B`),
+        bytesRow("② KV Cache 字节",
+          `sequences(${sequences}) × tokens(${fmtN(tokens)}) × num_hidden_layers(${layers}) × main_per_token_bytes(${fmtN(mainPerTok * kvB)} B)`,
           kvBytes),
       ];
       let indexBytes = 0;
+      const ihd = num(cfg.index_head_dim);
       if (ihd) {
         const plan = indexerFullLayers(cfg, layers);
         const iheads = Math.trunc(num(cfg.index_num_key_heads) || 1);
-        const idxScaleB = widths.indexerScalePerTok;
-        const idxB = widths.indexerKPerTok / ihd;
+        const idxScaleB = idxB === 1 ? Math.max(1, Math.floor(ihd / 128)) * 4 : 0;
         const idxPerTok = iheads * (ihd * idxB + idxScaleB);
         indexBytes = sequences * tokens * plan.count * idxPerTok;
         const shared = layers - plan.count;
         rows.push(textRow("③ Index 每层每 token",
           `index_num_key_heads(${iheads}) × (index_head_dim(${ihd}) × index_cache_bytes_per_element(${idxB} B)${idxScaleB ? ` + ${idxScaleB} B scale` : ""})`,
           `${fmtN(idxPerTok)} B`));
-        rows.push(bytesRow("④ Index Cache",
+        rows.push(bytesRow("④ Index Cache 字节",
           `sequences(${sequences}) × tokens(${fmtN(tokens)}) × full_indexer_layers(${plan.count}${plan.source === "all_full" ? ", 配置无 indexer_types → 全 full" : ""})`
           + ` × index_per_token_bytes(${fmtN(idxPerTok)} B)（shared ${shared} 层复用 full 层，不单独分配）`,
           indexBytes));
@@ -442,7 +380,7 @@
     if (!hd) return null;
     const kvBytes = sequences * tokens * layers * 2 * localKvHeads * hd * kvB;
     const rows = [
-      bytesRow("① KV Cache",
+      bytesRow("① KV Cache 字节",
         `sequences(${sequences}) × tokens(${fmtN(tokens)}) × num_hidden_layers(${layers}) × kv_copies(2)`
         + ` × max(min_kv_heads_per_rank(1), kv_heads(${kvh}) ÷ TP(${tp}))(local_kv_heads(${localKvHeads})) × head_dim(${hd}) × kv_cache_bytes_per_element(${kvB} B)`,
         kvBytes),

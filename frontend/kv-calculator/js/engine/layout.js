@@ -19,14 +19,9 @@
       overhead = Math.trunc(override);
       overheadRt = Math.trunc(override);
       src = "memory_defaults_override";
-    } else if (profile.model_type === "step5") {
-      // CircularBufferManager reserves one id for the entire request.
-      overhead = overheadRt = 1;
-      src = "step5_summary_ring";
     } else if (hasLinear) {
       const mode = prefixOn ? "align" : "none";
-      const checkpoint = Number(profile.model_type === "bailing_hybrid");
-      const statePages = prefixOn ? (2 + specTokens + checkpoint) : (1 + specTokens);
+      const statePages = prefixOn ? (2 + specTokens) : (1 + specTokens);
       overhead = numGroups * statePages;
       // RUNTIME 驻留态恒为 groups×(1+spec);align(2+spec)是 sizing 预留
       // (copy-on-write 安全块),只出现在 kvs 日志,不进实际驻留。

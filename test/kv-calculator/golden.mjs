@@ -4,11 +4,10 @@
    覆盖: ① profiles fixture(buildModelProfile 中间层)
          ② golden 11 case(evaluateFromConfig 端到端,expected 取源仓库快照)
          ③ synthetic 7 例(边界 case,含预期 ValueError 文案比对)
-   比对策略: 逐项比对未列入 SKIP_PATH_RES 的字段;strict 模式数值差 ≠0 即败;
+   比对策略: 整棵 JSON 树零跳过;strict 模式数值差 ≠0 即败;
              --tolerant 时 |Δ| ≤ 1e-9×max(1,|e|)(仅排查用)。 */
 import { createRequire } from "node:module";
 import { readFileSync, readdirSync, existsSync } from "node:fs";
-import assert from "node:assert/strict";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -29,7 +28,6 @@ load("js/engine/pool_solver.js");
 load("js/engine/layout_v4.js");
 load("js/engine/layout_v41.js");
 load("js/engine/layout_glm.js");
-load("js/engine/layout_glm5_next.js");
 load("js/engine/analysis.js");
 load("js/engine/pp.js");
 load("js/engine/evaluate.js");
@@ -42,7 +40,8 @@ const getArg = (name) => {
   const i = argv.indexOf(`--${name}`);
   return i >= 0 ? argv[i + 1] : undefined;
 };
-const SRC = getArg("src");
+const DEFAULT_SRC = "D:/work/auto_tune/kv-cache-analyse";
+const SRC = getArg("src") || (existsSync(DEFAULT_SRC) ? DEFAULT_SRC : "");
 const FILTER = (getArg("filter") || "").toLowerCase();
 const TOLERANT = argv.includes("--tolerant");
 const VERBOSE = argv.includes("-v");
@@ -117,8 +116,6 @@ const SKIP_PATH_RES = [
   /\.effective_concurrency(\.|$)/,
   /\.pp_stages(\.|$)/,
   /\.pp_binding_stage$/,
-  // New PP API fields absent from the Python snapshots, checked in pipeline.cjs.
-  /\.pp_(stage_weights_gb|pool_binding_stages|prefill_binding_stages|decode_binding_stages|failed_stages)$/,
   /\.pp_layer_partition$/,
   // PP 场景顶层 v4_layout 是 binding stage 的切片视图（层数/页表随 stage 变），
   // 与 Python fixture 的聚合口径不同；逐 stage 字段已在上面的 pp_stages 规则里跳过。
@@ -153,13 +150,13 @@ const SKIP_PATH_RES = [
   //   2) layout_v4: in_flight_tokens 按 asyncDepth × mnbts（修复旧 Python 漏乘 asyncDepth），groups.*.max_pages 随之更新
   //   3) layout_glm: MTP 层按 deepseek_v2.py:1164 分配独立 Indexer，并输出 indexer_source
   //   4) 950 系列（950DT / 950PR）统一默认 os_reserved_gb = 4.25 GiB（A2/A3 为 3.5 GiB）
-  //   5) pool_solver 新增诊断字段: single_max_tokens / single_max_detail / peak_held_blocks_per_request / pd_concurrency 等
+  //   5) pool_solver 新增诊断字段: single_max_tokens / single_max_detail / peak_held_blocks_per_request 等
   /\.(index_topk_freq|index_skip_topk_offset|index_topk_pattern|indexer_source)$/,
   /^qwen3\.5-.*\.(kv_group_size|kv_padding_waste)$/,
   /\.v4_structural\.groups\.g[2345]_[^.]+\.max_pages$/,
   /^(dsv32|glm-5).*\.(glm_dsa_structural|glm_dsa_layout)\.sum_page_bytes_per_block$/,
   /^a5-950pr-.*\.(os_reserved_gb|free_hbm_gb|vllm_budget_gb)$/,
-  /\.combinations\[\d+\]\.(peak_held_blocks_per_request|start_held_blocks_per_request|sawtooth_delta|peak_context_len|multi_chunk_peak_blocks|decode1_peak_blocks|decode1_peak_concurrent|single_max_tokens|single_max_detail|pd_concurrency)(\.|$)/,
+  /\.combinations\[\d+\]\.(peak_held_blocks_per_request|start_held_blocks_per_request|sawtooth_delta|peak_context_len|multi_chunk_peak_blocks|decode1_peak_blocks|decode1_peak_concurrent|single_max_tokens|single_max_detail)(\.|$)/,
 ];
 function diff(expected, got, pathStr, out) {
   if (SKIP_PATHS.has(pathStr)) return;
@@ -226,17 +223,6 @@ function report(name, diffs) {
   if (diffs.length > 20) console.log(`    …另有 ${diffs.length - 20} 处`);
 }
 
-// Historical v4 fixtures used the pre-0.35 default. Pin it explicitly for replay.
-// New implicit block sizes are checked independently in capacity.cjs.
-function replayInput(config, expected) {
-  const input = withCkpt(config);
-  if (expected.v4_structural?.block_size_resolved === 32 && input.serving?.block_size == null) {
-    expected.v4_structural.launch_block_size = 32;
-    return { ...input, serving: { ...input.serving, block_size: 32 } };
-  }
-  return input;
-}
-
 // ---------- ① profiles fixture ----------
 console.log("== profiles 中间层对拍 ==");
 {
@@ -267,36 +253,30 @@ if (!EVAL_READY) {
   skipped++;
   console.log("  [跳过] evaluate.js 未实现");
 } else {
-  // 内置快照取自同一版本 Python expected，仅保留参与对拍的字段。
-  const snapshot = SRC ? null : JSON.parse(readFileSync(path.join(here, "fixtures/golden.json"), "utf8"));
-  const hash = SRC ? contentHash() : snapshot.contentHash;
-  if (hash !== KVC.PRESETS.contentHash) {
-    console.error(`  [中止] 源 golden 已更新(contentHash 不一致)。`);
-    console.error(`  请同步更新 frontend/kv-calculator/js/presets.js 与 test/kv-calculator/fixtures/`);
-    console.error(`  presets=${KVC.PRESETS.contentHash.slice(0, 12)}… src=${hash.slice(0, 12)}…`);
-    process.exit(1);
-  }
-  for (const preset of KVC.PRESETS.cases) {
-    if (FILTER && !preset.id.toLowerCase().includes(FILTER)) continue;
-    try {
-      const expected = SRC
-        ? JSON.parse(readFileSync(path.join(SRC, "tests/golden/expected", preset.id, "kv-capacity.json"), "utf8"))
-        : snapshot[preset.id];
-      assert.ok(expected, "缺失 golden " + preset.id);
-      const evaluate = () => KVC.evaluate.evaluateFromConfig(replayInput(preset.input, expected));
-      // 旧快照的 16k 输入 + 1k 输出超过固定 16k 上限。
-      if (preset.id === "glm-5.2-w4a8c8-a2-16k1k") {
-        assert.throws(evaluate, /超出 max_model_len=16384/);
-        report(preset.id, []);
-        continue;
+  if (!SRC) {
+    skipped++;
+    console.log("  [跳过] 未找到 kv-cache-analyse 源仓库；传 --src 可运行端到端对拍");
+  } else {
+    const hash = contentHash();
+    if (hash !== KVC.PRESETS.contentHash) {
+      console.error(`  [中止] 源 golden 已更新(contentHash 不一致)。`);
+      console.error(`  请同步更新 frontend/kv-calculator/js/presets.js 与 test/kv-calculator/fixtures/`);
+      console.error(`  presets=${KVC.PRESETS.contentHash.slice(0, 12)}… src=${hash.slice(0, 12)}…`);
+      process.exit(1);
+    }
+    for (const preset of KVC.PRESETS.cases) {
+      if (FILTER && !preset.id.toLowerCase().includes(FILTER)) continue;
+      const expPath = path.join(SRC, "tests/golden/expected", preset.id, "kv-capacity.json");
+      try {
+        const expected = JSON.parse(readFileSync(expPath, "utf8"));
+        const got = KVC.evaluate.evaluateFromConfig(withCkpt(preset.input));
+        const diffs = [];
+        diff(expected, got, preset.id, diffs);
+        report(preset.id, diffs);
+      } catch (e) {
+        failed++;
+        console.log(`  FAIL ${preset.id}: 抛出异常 ${e.message}`);
       }
-      const got = evaluate();
-      const diffs = [];
-      diff(expected, got, preset.id, diffs);
-      report(preset.id, diffs);
-    } catch (e) {
-      failed++;
-      console.log(`  FAIL ${preset.id}: 抛出异常 ${e.message}`);
     }
   }
 }
@@ -325,7 +305,7 @@ if (!EVAL_READY) {
           report(name + "(预期错误)", diffs);
         }
       } else {
-        const got = KVC.evaluate.evaluateFromConfig(replayInput(input, expected));
+        const got = KVC.evaluate.evaluateFromConfig(withCkpt(input));
         const diffs = [];
         diff(expected, got, name, diffs);
         report(name, diffs);

@@ -21,7 +21,7 @@ const load = (rel) => require(path.join(root, rel));
   "js/engine/pool_solver.js",
   "js/engine/layout_v4.js",
   "js/engine/layout_v41.js",
-  "js/engine/layout_glm.js", "js/engine/layout_glm5_next.js",
+  "js/engine/layout_glm.js",
   "js/engine/kv_index.js",
   "js/engine/analysis.js",
   "js/engine/pp.js",
@@ -96,16 +96,6 @@ for (const m of allModels) {
     const c = res.combinations[0];
     const tag = `${m.name}[${asyncOn ? "async" : "sync"}]`;
     ok(Number.isFinite(res.kv_bytes_per_token) && res.kv_bytes_per_token > 0, `${tag} kv_bytes_per_token > 0`);
-    ok(Boolean(c.runtime_meta && c.runtime_meta.classification
-      && ["v41_cross_layer", "v4_compressed", "swa_hybrid", "linear_hybrid", "glm5_next", "single_group_full"].includes(c.runtime_meta.classification.kv_family)),
-      `${tag} runtime_meta.classification.kv_family 有效`);
-    if (!asyncOn) {
-      ok(KVC.kvIndex.supports(m.name), `${m.name} kvIndex.supports === true`);
-      const kvi = KVC.kvIndex.compute(cfg, {
-        modelName: m.name, tp, kvBytesPerElem: 2, deviceFamily: KVC.device.normalizeDeviceFamily(dev),
-      });
-      ok(Boolean(kvi && kvi.total > 0), `${m.name} kvIndex.compute total > 0`);
-    }
     ok(Number.isFinite(c.num_blocks) && c.num_blocks > 0, `${tag} num_blocks > 0`);
     ok(Number.isFinite(c.bytes_per_block) && c.bytes_per_block > 0, `${tag} bytes_per_block > 0`);
     ok(Number.isFinite(c.single_max_tokens) && c.single_max_tokens > 0 && c.single_max_tokens <= mml,
@@ -156,8 +146,8 @@ console.log("== 关键模型专项门禁 ==");
     model_config: hy4.model_config, checkpoint_weight_gb_per_npu: 40,
   }, {});
   ok(Boolean(hy4Res.glm_dsa_structural && hy4Res.glm_dsa_structural.is_glm_dsa), "Hy4-preview 走 DSA-MLA 分支");
-  eq(hy4Res.glm_dsa_structural.indexer_counts.full, 21, "Hy4-preview 21 层 full indexer");
-  eq(hy4Res.kv_bytes_per_token, 78 * 576 * 2 + 21 * 128 * 2, "Hy4-preview BPT = 78×1152 + 21×256 = 95,232 B");
+  eq(hy4Res.glm_dsa_structural.indexer_counts.full, 78, "Hy4-preview 78 层 full indexer");
+  eq(hy4Res.kv_bytes_per_token, 78 * (576 * 2 + 128 * 2), "Hy4-preview BPT = 78×(1152+256) = 109,824 B");
 
   // Ling-2.5/2.6 & Ring-2.5 (BailingMoeV2_5): 无 conv1d 状态 (ck=0); Ling-3.0 (BailingMoeV3): KDA (ck=4)
   for (const bName of ["Ling-2.5-1T", "Ling-2.6-1T", "Ring-2.5-1T"]) {
@@ -194,115 +184,6 @@ console.log("== 关键模型专项门禁 ==");
   const actEpOff = KVC.memModel.activationParts({ hidden: 5120, topk: 6, dp: 8, tp: 1, ep: 1, mnbts: 2048, enableEp: false });
   eq(actEpOff.moeBytes, actEpOn.moeBytes, "DP8/TP1/EP=0 本地 MoE 激活与 DP8/EP8 均摊量一致（不再膨胀 8×）");
   ok(actEpOff.total < 1.5, `DP8/TP1/EP=0 peak activation (${actEpOff.total.toFixed(3)} GiB) < 1.5 GiB`);
-
-  // Ling-2.5/2.6 & Ring-2.5 (BailingMoeV2_5): bf16(2B) 线性状态 -> mamba_ssm_dtype 未强设 float32，TP8 block_size=256
-  for (const bName of ["Ling-2.5-1T", "Ling-2.6-1T", "Ring-2.5-1T"]) {
-    const bm = byName.get(bName);
-    const bp = KVC.profile.buildModelProfile(bm.name, "w4a8", bm.model_config, 0);
-    eq(bp.mamba_ssm_dtype, undefined, `${bName} (BailingMoeV2_5) 不强制 float32`);
-    const [bBs] = KVC.layout.resolveHybridBlockSize(bp, 8, KVC.DATA.memoryDefaults, 0, "auto", {});
-    eq(bBs, 256, `${bName} TP8 bf16 block_size = 256`);
-  }
-  const pK3 = KVC.profile.buildModelProfile(byName.get("Kimi-K3").name, "w4a8", byName.get("Kimi-K3").model_config, 0);
-  eq(pK3.mamba_ssm_dtype, "float32", "Kimi-K3 KDA 保持 float32");
-  eq(pL3.mamba_ssm_dtype, "float32", "Ling-3.0-flash KDA 保持 float32");
-
-  // DeepSeek-V4.1-Flash: spec=0 时不计 draft SWA 组 (10 组)，spec=5 时计入 draft SWA 组 (11 组)
-  const v41Base = byName.get("DeepSeek-V4.1-Flash");
-  const pV41s0 = KVC.profile.buildModelProfile(v41Base.name, "fp8", v41Base.model_config, 0);
-  const pV41s5 = KVC.profile.buildModelProfile(v41Base.name, "fp8", v41Base.model_config, 5);
-  const lV41s0 = KVC.layoutV41.v41kvLayout(pV41s0, KVC.DATA.memoryDefaults, 128, 17408, { runtimeSpecTokens: 0, promptTokens: 16384, outputTokens: 1024, maxModelLen: 500000 });
-  const lV41s5 = KVC.layoutV41.v41kvLayout(pV41s5, KVC.DATA.memoryDefaults, 128, 17408, { runtimeSpecTokens: 5, promptTokens: 16384, outputTokens: 1024, maxModelLen: 500000 });
-  eq(lV41s0.sliding_window_groups, 10, "DeepSeek-V4.1-Flash spec=0 sliding_window_groups = 10");
-  eq(lV41s5.sliding_window_groups, 11, "DeepSeek-V4.1-Flash spec=5 sliding_window_groups = 11");
-
-  // MiniMax-M2.5: 识别 num_mtp_modules(3)，spec>0 计入 MTP KV 层，spec=0 不计
-  const mm25 = byName.get("MiniMax-M2.5");
-  const pMm25s0 = KVC.profile.buildModelProfile(mm25.name, "w8a8", mm25.model_config, 0);
-  const pMm25s3 = KVC.profile.buildModelProfile(mm25.name, "w8a8", mm25.model_config, 3);
-  eq(pMm25s3.mtp_num_layers, 3, "MiniMax-M2.5 识别 num_mtp_modules=3");
-  eq(KVC.common.kvBytesPerToken(pMm25s0, mm25.name, KVC.DATA.memoryDefaults, 0).bpt, 62 * 2 * 8 * 128 * 2, "MiniMax-M2.5 spec=0 KV=62层");
-  eq(KVC.common.kvBytesPerToken(pMm25s3, mm25.name, KVC.DATA.memoryDefaults, 3).bpt, 65 * 2 * 8 * 128 * 2, "MiniMax-M2.5 spec=3 KV=65层");
-  eq(KVC.catalog.capsFromModel(mm25).mtp, true, "MiniMax-M2.5 capsFromModel().mtp = true");
-
-  // DeepSeek-V4-Flash-0731: profile 透传 dspark_target_layer_ids（不依赖外传 spec_method）
-  const v40731 = byName.get("DeepSeek-V4-Flash-0731");
-  const p0731 = KVC.profile.buildModelProfile(v40731.name, "w8a8", v40731.model_config, 7);
-  ok(Array.isArray(p0731.dspark_target_layer_ids) && p0731.dspark_target_layer_ids.length === 3,
-    "DeepSeek-V4-Flash-0731 profile 透传 dspark_target_layer_ids");
-
-  // MiniMax-M3: 目录直接补全 sparse_attention_config，MSA Indexer 生效
-  const mm3 = byName.get("MiniMax-M3");
-  const evMm3 = KVC.evaluate.evaluateFromConfig({
-    model: mm3.name, quantization: "w8a8", device_type: "950DT", num_npus: 4,
-    input_len: 16384, output_len: 1024, chat_template: "none", kv_cache_memory_gb: 20,
-    serving: { tp: 4, ep: 4, max_model_len: 131072, block_size: 128, num_speculative_tokens: 0 },
-    model_config: mm3.model_config, checkpoint_weight_gb_per_npu: 40,
-  }, {}).combinations[0];
-  eq(evMm3.runtime_meta.msa_sparse_layers, 57, "MiniMax-M3 默认目录走 MSA 57 稀疏层");
-  eq(evMm3.runtime_meta.msa_index_bpt_per_rank, 57 * 128 * 2, "MiniMax-M3 默认目录计入 MSA index 14,592 B/tok");
-  const kviMm3 = KVC.kvIndex.compute(mm3.model_config, { modelName: "MiniMax-M3", tp: 8, kvBytesPerElem: 2 });
-  eq(kviMm3.family, "minimax_msa", "MiniMax-M3 kvIndex 走 minimax_msa 分支");
-  ok(kviMm3.indexBytes > 0, "MiniMax-M3 kvIndex indexBytes > 0");
-
-  // Step-3.5-Flash / Step-3.7-Flash / Kimi-K3: 目录补齐 + 别名后 mem_components 正确计入 MoE 激活与 MC2
-  for (const moeName of ["Step-3.5-Flash", "Step-3.7-Flash", "Kimi-K3"]) {
-    const mm = byName.get(moeName);
-    const ev = KVC.evaluate.evaluateFromConfig({
-      model: mm.name, quantization: "w8a8", device_type: "950DT", num_npus: 8,
-      input_len: 16384, output_len: 1024, chat_template: "none",
-      serving: { tp: 8, ep: 8, max_model_len: 131072, max_num_batched_tokens: 8192, num_speculative_tokens: 0 },
-      model_config: mm.model_config, checkpoint_weight_gb_per_npu: 25,
-    }, {}).combinations[0];
-    ok(ev.mem_components.topk > 0 && ev.mem_components.nExp > 0, `${moeName} mem_components topk/nExp > 0`);
-    ok(ev.mem_components.activationMoeBytes > 0, `${moeName} mem_components activationMoeBytes > 0`);
-    ok(ev.mem_components.hcclMC2 > 0, `${moeName} mem_components hcclMC2 > 0`);
-  }
-
-  // Qwen3.8-27B: 补齐 mamba_ssm_dtype="float32" -> TP8 block_size=512
-  const q38 = byName.get("Qwen3.8-27B");
-  const pQ38 = KVC.profile.buildModelProfile(q38.name, "w8a8", q38.model_config, 0);
-  eq(pQ38.mamba_ssm_dtype, "float32", "Qwen3.8-27B mamba_ssm_dtype = float32");
-  const [bsQ38] = KVC.layout.resolveHybridBlockSize(pQ38, 8, KVC.DATA.memoryDefaults, 0, "auto", {});
-  eq(bsQ38, 512, "Qwen3.8-27B TP8 float32 block_size = 512");
-
-  // Step-5-Preview 补齐 moe_num_experts=384 -> HCCL MC2 > 0.1 GiB；GLM-5.3 补齐 index_topk_freq -> 21 full indexer
-  const s5 = byName.get("Step-5-Preview");
-  const evS5 = KVC.evaluate.evaluateFromConfig({
-    model: s5.name, quantization: "w8a8", device_type: "950DT", num_npus: 8,
-    input_len: 16384, output_len: 1024, chat_template: "none",
-    serving: { tp: 8, ep: 8, max_model_len: 131072, max_num_batched_tokens: 8192, num_speculative_tokens: 0 },
-    model_config: s5.model_config, checkpoint_weight_gb_per_npu: 80,
-  }, {}).combinations[0];
-  eq(evS5.mem_components.nExp, 384, "Step-5-Preview mem_components.nExp = 384");
-  ok(evS5.mem_components.hcclMC2 > 0.1, `Step-5-Preview hcclMC2(${evS5.mem_components.hcclMC2.toFixed(3)} GiB) > 0.1`);
-
-  const glm53 = byName.get("GLM-5.3");
-  const evGlm53 = KVC.evaluate.evaluateFromConfig({
-    model: glm53.name, quantization: "w8a8", device_type: "950DT", num_npus: 8,
-    input_len: 16384, output_len: 1024, chat_template: "none", kv_cache_memory_gb: 30,
-    serving: { tp: 8, ep: 8, max_model_len: 131072, num_speculative_tokens: 0 },
-    model_config: glm53.model_config, checkpoint_weight_gb_per_npu: 80,
-  }, {});
-  eq(evGlm53.glm_dsa_structural.indexer_counts.full, 21, "GLM-5.3 补齐 index_topk_freq=4/offset=3 -> 21 full indexer 层");
-
-  // Dense FFN (Qwen3-32B) & VL 视觉 (Qwen3.5-27B) peak_activation 增强项
-  const evQ32 = KVC.evaluate.evaluateFromConfig({
-    model: q32.name, quantization: "bf16", device_type: "950DT", num_npus: 4,
-    input_len: 4096, output_len: 1024, chat_template: "none",
-    serving: { tp: 4, max_model_len: 32768, max_num_batched_tokens: 8192, num_speculative_tokens: 0 },
-    model_config: q32.model_config, checkpoint_weight_gb_per_npu: 16,
-  }, {}).combinations[0];
-  ok(evQ32.mem_components.activationFfnBytes > 0, "Qwen3-32B (Dense) 包含 FFN 中间激活项");
-
-  const q35v = byName.get("Qwen3.5-27B");
-  const evQ35v = KVC.evaluate.evaluateFromConfig({
-    model: q35v.name, quantization: "w8a8", device_type: "950DT", num_npus: 4,
-    input_len: 4096, output_len: 1024, chat_template: "none",
-    serving: { tp: 4, max_model_len: 32768, max_num_batched_tokens: 8192, num_speculative_tokens: 0 },
-    model_config: q35v.model_config, checkpoint_weight_gb_per_npu: 16,
-  }, {}).combinations[0];
-  ok(evQ35v.mem_components.activationVisionBytes > 0, "Qwen3.5-27B (VL) 包含视觉编码器激活项");
 }
 
 console.log(`\ncatalog_audit: ${passed} passed, ${failed} failed`);

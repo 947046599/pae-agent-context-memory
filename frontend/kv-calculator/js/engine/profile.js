@@ -85,7 +85,7 @@
     let dense = layers * (4 * hidden * hidden + 3 * hidden * intermediate) + vocab * hidden;
     const n_experts = Math.trunc(
       dget(inner, "num_local_experts", null) || dget(inner, "n_routed_experts", null)
-      || dget(inner, "num_experts", null) || dget(inner, "moe_num_experts", null) || 0);
+      || dget(inner, "num_experts", null) || 0);
     if (n_experts > 0) {
       const moe_inter = Math.trunc(
         dget(inner, "moe_intermediate_size", null) || dget(inner, "ffn_hidden_size", null)
@@ -108,7 +108,6 @@
   }
 
   function _resolveKvHeads(inner) {
-    if (KVC.common && KVC.common.resolveKvHeads) return KVC.common.resolveKvHeads(inner);
     const explicit = dget(inner, "num_key_value_heads", null)
       || dget(inner, "num_attention_groups", null)
       || dget(inner, "num_attention_groups_full_attention", null);
@@ -219,7 +218,7 @@
     const H = _iv(inner, "hidden_size");
     const moeInter = _iv(inner, "moe_intermediate_size") || _iv(inner, "intermediate_size");
     const nExperts = _iv(inner, "num_experts") || _iv(inner, "num_local_experts")
-      || _iv(inner, "n_routed_experts") || _iv(inner, "moe_num_experts");
+      || _iv(inner, "n_routed_experts");
     const sharedInter = _iv(inner, "shared_expert_intermediate_size");
     const experts = (nExperts && moeInter) ? nExperts * 3 * H * moeInter : 0;
     const shared = sharedInter ? 3 * H * sharedInter : 0;
@@ -247,7 +246,7 @@
     const H = _iv(inner, "hidden_size");
     const moeInter = _iv(inner, "moe_intermediate_size");
     const nExperts = _iv(inner, "num_experts") || _iv(inner, "num_local_experts")
-      || _iv(inner, "n_routed_experts") || _iv(inner, "moe_num_experts");
+      || _iv(inner, "n_routed_experts");
     const layers = _iv(inner, "num_hidden_layers");
     if (!(H && moeInter && nExperts && layers)) return [0.0, {}];
     const outChannels = nExperts * (2 * moeInter + H);
@@ -263,7 +262,7 @@
     const moeInter = _iv(inner, "moe_intermediate_size") || _iv(inner, "intermediate_size");
     const denseInter = _iv(inner, "intermediate_size") || moeInter || 0;
     const nExperts = _iv(inner, "num_local_experts") || _iv(inner, "n_routed_experts")
-      || _iv(inner, "num_experts") || _iv(inner, "moe_num_experts") || 0;
+      || _iv(inner, "num_experts") || 0;
     const nShared = _iv(inner, "n_shared_experts");
     const firstKDense = _iv(inner, "first_k_dense_replace");
     const nDense = firstKDense;
@@ -453,7 +452,7 @@
       + mtpFcB * UNQUANT + mtpDraftEmbedB * UNQUANT) * B_TO_GIB;
     const visionGb = visionB * UNQUANT * B_TO_GIB;
     const nExperts = _iv(inner, "num_experts") || _iv(inner, "num_local_experts")
-      || _iv(inner, "n_routed_experts") || _iv(inner, "moe_num_experts");
+      || _iv(inner, "n_routed_experts");
     const gateB = (nExperts && H && numLayers) ? (numLayers * nExperts * H / 1e9) : 0.0;
     const gateGb = gateB * UNQUANT * B_TO_GIB;
     let weightGb = (ffnGb + fullAttnGb + linearAttnGb + embLmGb + mtpGb + visionGb + gateGb);
@@ -494,8 +493,6 @@
     let hf = {};
     if (modelConfigRaw) {
       hf = unwrapModelConfig(modelConfigRaw);
-      if (hf.model_type === "glm5_next" || innerConfig(hf).model_type === "glm5_next_text"
-          || /^glm-?5\.3-flash$/i.test(model)) KVC.glm5Next.validateConfig(hf);
       if (paramsB === null) {
         const est = estimateParamsFromHfConfig(hf);
         if (est !== null) { paramsB = est; source = "hf_config_estimate"; }
@@ -519,10 +516,7 @@
     if (explicitHeadDim) {
       headDim = Math.trunc(explicitHeadDim) || null;
     }
-    if (inner.model_type === "glm5_next_text") {
-      headDim = inner.head_dim;
-      headDimSource = "explicit";
-    } else if (headDim) {
+    if (headDim) {
       headDimSource = "explicit";
     } else if (hidden && kvHeads) {
       const nHeads = Math.trunc(dget(inner, "num_attention_heads", null) || kvHeads);
@@ -531,15 +525,12 @@
     }
     const [numKvLayers, numKvLayersSource] = countKvLayers(inner, layers);
     const [_fullModel, numLinearAttn, _splitSrc] = layerSplit(inner, layers);
-    const mtpNumLayers = _iv(inner, "mtp_num_hidden_layers")
-      || _iv(inner, "num_nextn_predict_layers")
-      || (_iv(inner, "num_mtp_modules") * (_iv(inner, "mtp_transformer_layers") || 1));
+    const mtpNumLayers = _iv(inner, "mtp_num_hidden_layers") || _iv(inner, "num_nextn_predict_layers");
     // 仅在启用推测解码 (runtimeSpecTokens > 0) 时才把 MTP 层计入 fullCount / kv_group_size，
     // 避免 spec=0 时污染 Qwen3.5/3.6/3.8 等混合线性模型的 kv_group_size 与 kv_padding_waste。
     const fullCount = (numKvLayers || 0) + (runtimeSpecTokens > 0 ? mtpNumLayers : 0);
     const hasLinearAttention = numLinearAttn > 0;
-    const [kvGroupSize, numLinearGroups, kvPaddingWaste] = inner.model_type === "glm5_next_text"
-      ? KVC.glm5Next.hybridLayout(inner, runtimeSpecTokens) : computeHybridLayout(fullCount, numLinearAttn);
+    const [kvGroupSize, numLinearGroups, kvPaddingWaste] = computeHybridLayout(fullCount, numLinearAttn);
     const _attnSubtypes = countAttentionSubtypes(inner, layers, mtpNumLayers, numLinearAttn);
     const _modelType = dget(inner, "model_type", null) || dget(hf, "model_type", null);
     const _architectures = (function () {
@@ -557,7 +548,7 @@
       && _architectures.some((a) => /v2[_.]?5/i.test(String(a)))
       && !dget(inner, "short_conv_kernel_size", null);
     const _isKdaHybrid = Boolean((_lac && typeof _lac === "object" && Array.isArray(_lac.kda_layers) && _lac.kda_layers.length > 0)
-      || (_isBailingHybrid && !_isBailingV25));
+      || _isBailingHybrid);
     const _kdaNumHeads = _lac ? _intOrNull(_lac.num_heads) : (_isBailingHybrid ? _intOrNull(dget(inner, "num_attention_heads", null)) : null);
     const _kdaHeadDim = _lac ? _intOrNull(_lac.head_dim) : (_isBailingHybrid ? headDim : null);
     const _kdaConvKernel = _lac
@@ -585,7 +576,6 @@
       if (sparseLayers > 0) {
         _msaMeta = {
           msa_sparse_layers: sparseLayers,
-          msa_sparse_freq: freq?.slice(0, layers),
           msa_index_head_dim: Math.trunc(_sac.sparse_index_dim || dget(inner, "index_head_dim", null) || 128),
           msa_index_num_key_heads: Math.trunc(dget(inner, "index_num_key_heads", null) || 1),
         };
@@ -623,12 +613,7 @@
     }
     const mtpSpecTokens = Math.trunc(dget(inner, "num_speculative_tokens", null) || 0);
     const nRoutedExpertsCfg = dget(inner, "n_routed_experts", null)
-      || dget(inner, "num_local_experts", null) || dget(inner, "num_experts", null)
-      || dget(inner, "moe_num_experts", null);
-    const numExpertsPerTokCfg = dget(inner, "num_experts_per_tok", null)
-      || dget(inner, "moe_topk", null)
-      || dget(inner, "num_experts_per_token", null)
-      || dget(inner, "moe_top_k", null);
+      || dget(inner, "num_local_experts", null) || dget(inner, "num_experts", null);
 
     const _isV41Profile = String(_modelType || "").toLowerCase() === "deepseek_v41"
       || (Array.isArray(_architectures) && _architectures.some((a) => String(a).includes("V41")));
@@ -659,13 +644,7 @@
       compress_ratios: compressRatios,
       sliding_window: _intOrNull(dget(inner, "sliding_window", null)),
       index_head_dim: _intOrNull(dget(inner, "index_head_dim", null)),
-      qk_rope_head_dim: _mtLower === "glm5_next_text" && inner.qk_rope_head_dim === 0
-        ? 0 : _intOrNull(dget(inner, "qk_rope_head_dim", null)),
-      ...(_mtLower === "glm5_next_text" ? {
-        vision_config: hf.vision_config,
-        index_kpool: _intOrNull(inner.index_kpool),
-        index_kpool_compress: inner.index_kpool_compress,
-      } : {}),
+      qk_rope_head_dim: _intOrNull(dget(inner, "qk_rope_head_dim", null)),
       index_topk: _intOrNull(dget(inner, "index_topk", null)),
       index_n_heads: _intOrNull(dget(inner, "index_n_heads", null)),
       indexer_types: indexerTypes,
@@ -690,8 +669,8 @@
       ...(_msaMeta || {}),
       ...(_step5Meta || {}),
       ...(_attnSubtypes || {}),
-      ...(numExpertsPerTokCfg !== null
-        ? { num_experts_per_tok: _intOrNull(numExpertsPerTokCfg) } : {}),
+      ...(dget(inner, "num_experts_per_tok", null) !== null || dget(inner, "moe_topk", null) !== null
+        ? { num_experts_per_tok: _intOrNull(dget(inner, "num_experts_per_tok", null) || dget(inner, "moe_topk", null)) } : {}),
       ...(_modelType ? { model_type: _modelType } : {}),
       kv_lora_rank: _intOrNull(dget(inner, "kv_lora_rank", null)),
       qk_nope_head_dim: _intOrNull(dget(inner, "qk_nope_head_dim", null)),
@@ -729,10 +708,6 @@
           return Array.isArray(a) ? a.map((x) => Math.trunc(x)) : null;
         })(),
       } : {}),
-      ...(!_isV41Profile && dget(inner, "dspark_markov_rank", null) !== null
-        ? { dspark_markov_rank: _intOrNull(dget(inner, "dspark_markov_rank", null)) } : {}),
-      ...(!_isV41Profile && Array.isArray(dget(inner, "dspark_target_layer_ids", null))
-        ? { dspark_target_layer_ids: dget(inner, "dspark_target_layer_ids", null).map((x) => Math.trunc(x)) } : {}),
       num_attention_heads: _intOrNull(dget(inner, "num_attention_heads", null)),
       n_routed_experts: _intOrNull(nRoutedExpertsCfg),
       n_shared_experts: _intOrNull(dget(inner, "n_shared_experts", null)),
@@ -742,20 +717,6 @@
         ? Boolean(inner.tie_word_embeddings) : null,
       layer_types: (function () {
         const lt = dget(inner, "layer_types", null);
-        if (!Array.isArray(lt) && hasLinearAttention) {
-          // Preserve the global order; PP stages can start in the middle of a run.
-          const types = Array(layers).fill("linear_attention");
-          if (Array.isArray(_lac?.full_attn_layers)) {
-            for (const id of _lac.full_attn_layers) types[id - 1] = "full_attention";
-          } else {
-            const period = Number(inner.layer_group_size || inner.full_attention_interval || (_isBailingHybrid ? 5 : 4));
-            const grouped = _isBailingHybrid ? Math.floor(layers / period) * period : layers;
-            for (let i = 0; i < layers; i++) {
-              if (i >= grouped || (i + 1) % period === 0) types[i] = "full_attention";
-            }
-          }
-          return types;
-        }
         if (!Array.isArray(lt)) return null;
         const out = [];
         for (const t of lt) out.push(String(t));
@@ -770,7 +731,6 @@
     estimateParamsFromHfConfig, unwrapModelConfig, NON_KV_LAYER_TYPES, layerSplit,
     countKvLayers, computeHybridLayout, countAttentionSubtypes, attnParamsSplit, attnParams, ffnParams,
     linearAttnParams, w4a8PerChannelScaleGb, w4a8ScaleOffsetGb, visionParams,
-    resolveKvHeads: _resolveKvHeads,
     refineWeightGb, buildModelProfile,
   };
 })(globalThis);

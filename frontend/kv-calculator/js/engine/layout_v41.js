@@ -19,25 +19,22 @@
    *  cdiv(num_hidden_layers, num_tuples) 个。
    *
    *  1017：num_hidden_layers(40) / num_tuples(4) = 10 组 + draft(3 层) 1 组 = 11 */
-  function swaGroupCount(profile, runtimeSpecTokens) {
+  function swaGroupCount(profile) {
     const nL = Math.trunc(dget(profile, "num_hidden_layers", null) || 0);
     const src = dget(profile, "kv_source_layer_ids", null);
     const tuples = Array.isArray(src) && src.length ? src.length : 4;
     const ratios = _ratios(profile);
     const ppDraft = dget(profile, "_pp_draft_layers", null);
-    const specDisabled = runtimeSpecTokens !== undefined && Math.trunc(runtimeSpecTokens || 0) <= 0;
-    const draft = specDisabled
-      ? 0
-      : ((ppDraft !== null && ppDraft !== undefined)
-        ? Math.max(0, Math.trunc(ppDraft))
-        : Math.max(0, ratios.length - nL));
+    const draft = (ppDraft !== null && ppDraft !== undefined)
+      ? Math.max(0, Math.trunc(ppDraft))
+      : Math.max(0, ratios.length - nL);
     if (!nL || !tuples) return 0;
     return Math.ceil(nL / tuples) + (draft > 0 ? 1 : 0);
   }
 
   function isV41(profile) {
     const mt = String(dget(profile, "model_type", null) || "").toLowerCase();
-    if (["deepseek_v41", "deepseek_v41_text", "deepseek_v4.1", "deepseek_v4.1_text"].includes(mt)) return true;
+    if (mt === "deepseek_v41") return true;
     const arch = dget(profile, "architectures", null);
     return Array.isArray(arch) && arch.some((a) => String(a).includes("V41"));
   }
@@ -48,12 +45,10 @@
   }
 
 
-  function usesPackedCache(family, dtype) {
-    return family ? String(family).toUpperCase() === "A5" : String(dtype).toLowerCase() !== "bf16";
-  }
-
   /** V4.1 页大小；block 32/64/128。state 页固定 32×1024×4。
-   *  uses_a5_packed_cache() 由硬件决定。A2/A3 各缓存分支分别计算。
+   *  kvCacheDtype: auto/fp8 → A5 packed(FP4/FP8 + scale 打包);bf16 → 非 packed 分支。
+   *
+   *  非 packed(bf16)不是把 packed 尺寸翻倍,源码每个 make_* 有自己的 else 分支:
    *    make_mla_cache_spec    else: dtype=bf16(2 B), head_size 保持 512, scale_dim=0
    *    make_index_cache_spec  else: dtype=int8(1 B), scale_dim=1, scale_dtype=fp16(2 B),
    *                                 head_size 保持 128
@@ -61,10 +56,10 @@
    *    make_swa_cache_spec    else: dtype=kv_cache_dtype(bf16 → 2 B), head_size 保持 512
    *  见 vllm-ascend/models/deepseek_v41/cache_config.py:42/62/85/110
    *  与 kv_cache_interface.py:162/312 的 real_page_size_bytes。 */
-  function v41Pages(blockSize, kvCacheDtype, deviceFamily) {
+  function v41Pages(blockSize, kvCacheDtype) {
     const bs = (blockSize === 32 || blockSize === 64 || blockSize === 128) ? blockSize : 128;
-    const nonPacked = !usesPackedCache(deviceFamily, kvCacheDtype);
-    if (nonPacked) {
+    const bf16 = String(kvCacheDtype || "auto").toLowerCase() === "bf16";
+    if (bf16) {
       return {
         block: bs,
         // head_size=512 × bf16(2 B), scale_dim=0 → 每 token 1,024 B
@@ -126,7 +121,7 @@
     const window = Math.max(1, Math.trunc(windowTokens || 0));
     // kv_cache_manager.py:526-529: Sync/Async 均为 need_slot = ctx + 2*spec；
     // 唯一差异在回收边界 processed = Async: ctx - 2 - spec；Sync: ctx - 1。
-    const needSlot = Math.min(ctx + 2 * spec, o.maxModelLen > 0 ? o.maxModelLen : Infinity);
+    const needSlot = ctx + 2 * spec;
     const alloc = cdiv(needSlot, bs);
     const processed = Math.max(0, asyncOn ? (ctx - 2 - spec) : (ctx - 1));
     const skippedTokens = Math.max(0, processed - window + 1);
@@ -151,8 +146,8 @@
    *   - 只有 ratio=2 的 KV source 建 compressor state（compressor.py:27-36）
    *   - 只有 candidate_source_layer_id 建 folded index（indexer.py:91）
    * 本配置 kv_source=[2,8,14,20] → slot0/1/2(ratio2)=131,072；slot3(ratio1)=69,632。 */
-  function v41TupleCapacities(profile, blockSize, kvCacheDtype, deviceFamily) {
-    const p = v41Pages(blockSize, kvCacheDtype, deviceFamily);
+  function v41TupleCapacities(profile, blockSize, kvCacheDtype) {
+    const p = v41Pages(blockSize, kvCacheDtype);
     const ratios = _ratios(profile);
     const src = dget(profile, "kv_source_layer_ids", null);
     const ids = Array.isArray(src) && src.length
@@ -173,43 +168,10 @@
     });
   }
 
-  // Ascend _get_worker_layer_tuples projects padded scheduler groups onto each PP worker.
-  function projectWorkerSlots(profile, globalSlots, spec) {
-    const { start, end, last } = profile._pp_stage;
-    const sources = globalSlots.filter(s => start <= s.layer && s.layer < end);
-    const width = globalSlots.length;
-    const windows = [];
-    for (let i = start; i < end; i++) {
-      windows.push({ layer: i - start, capacity: globalSlots[i % width].capacity, has_state: false });
-    }
-    if (last && spec > 0) {
-      for (let i = 0; i < profile._pp_draft_layers; i++) {
-        windows.push({ layer: end - start + i, capacity: globalSlots[i % width].capacity, has_state: false });
-      }
-    }
-    // A stage with only SWA specs keeps one independent slot per layer.
-    if (!sources.length) return windows;
-    const slots = sources.map(s => ({ ...s, layer: s.layer - start }));
-    function overlay(i, page) {
-      if (!slots[i]) slots[i] = { ...page };
-      else slots[i].capacity = Math.max(slots[i].capacity, page.capacity);
-    }
-    sources.filter(s => s.has_state).forEach((s, i) => overlay(i, s));
-    const columns = new Map();
-    for (const page of windows) {
-      const group = start + page.layer >= end ? "draft" : Math.floor((start + page.layer) / width);
-      const index = columns.get(group) || 0;
-      overlay(index, page);
-      columns.set(group, index + 1);
-    }
-    return slots;
-  }
-
   function v41kvLayout(profile, defaults, blockSize, seqLen, opts) {
     if (opts === undefined) opts = {};
     const kvCacheDtype = "kvCacheDtype" in opts ? opts.kvCacheDtype : "auto";
-    const deviceFamily = "deviceFamily" in opts ? opts.deviceFamily : null;
-    const p = v41Pages(blockSize, kvCacheDtype, deviceFamily);
+    const p = v41Pages(blockSize, kvCacheDtype);
     const bs = p.block;
     const spec = Math.trunc(opts.runtimeSpecTokens || 0);
     const mnbts = Math.trunc(opts.maxNumBatchedTokens
@@ -219,14 +181,12 @@
     const window = Math.trunc(dget(profile, "sliding_window", null) || 128);
     const nL = Math.trunc(dget(profile, "num_hidden_layers", null) || 40);
     const ratios = _ratios(profile);
-    const draft = profile._pp_draft_layers ?? Math.max(0, ratios.length - nL);
-    const slots = profile._pp_global_slots
-      ? projectWorkerSlots(profile, profile._pp_global_slots, spec)
-      : v41TupleCapacities(profile, bs, kvCacheDtype, deviceFamily);
+    const draft = Math.max(0, ratios.length - nL);
+    const slots = v41TupleCapacities(profile, bs, kvCacheDtype);
     const tuples = slots.length || 4;
     const tupleCap = slots.reduce((a, s) => Math.max(a, s.capacity), 0);
     const pool = slots.reduce((a, s) => a + s.capacity, 0);
-    const hasStateGroup = profile._pp_state_group ?? slots.some((s) => s.has_state);
+    const hasStateGroup = slots.some((s) => s.has_state);
 
     // 在飞 token 窗口 = async depth × max_num_batched_tokens。
     // async scheduling 开 = 2 个 batch 在飞;关 = 1。这直接决定:
@@ -237,10 +197,10 @@
     const asyncScheduling = "asyncScheduling" in opts
       ? Boolean(opts.asyncScheduling) : (asyncDepth > 1);
     // Sync/Async 均为 need_slot = seqLen + 2*spec
-    const steady = cdiv(Math.min(seqLen + 2 * spec, maxModelLen || Infinity), bs);
+    const steady = cdiv(seqLen + 2 * spec, bs);
     const transient = cdiv(promptTokens + spec, bs);
     const inFlight = asyncDepth * mnbts;
-    const swaGroups = profile._pp_swa_groups ?? swaGroupCount(profile, spec);
+    const swaGroups = swaGroupCount(profile);
     // DSpark drafting additional slots = K - 1 (vllm/config/speculative.py:1865); MTP = 0
     const specMethod = String(opts.specMethod || "").toLowerCase();
     const hasDsparkCfg = Boolean(dget(profile, "dspark_markov_rank", null)
@@ -257,16 +217,16 @@
     const outputTokens = Math.max(0, Math.trunc(opts.outputTokens || 0));
     const finalContext = Math.max(1, promptTokens) + outputTokens;
     const heldInfo = v41RunningHeldTerminal(finalContext, bs, spec, window, swaGroups, {
-      asyncScheduling, maxModelLen,
+      asyncScheduling,
       hasStateGroup,
     });
     const runningHeld = heldInfo.total_blocks;
     const PS = KVC.poolSolver || null;
     const v41Groups = PS ? PS.buildV41Groups(bs, window, swaGroups, hasStateGroup) : null;
     const lifeStats = (PS && v41Groups)
-      ? PS.evalDecodeLifetimeStats(v41Groups, promptTokens, outputTokens, spec, asyncScheduling, 0, maxModelLen)
+      ? PS.evalDecodeLifetimeStats(v41Groups, promptTokens, outputTokens, spec, asyncScheduling, 0)
       : {
-        start_held: v41RunningHeldTerminal(Math.max(1, promptTokens), bs, spec, window, swaGroups, { asyncScheduling, hasStateGroup, maxModelLen }).total_blocks,
+        start_held: v41RunningHeldTerminal(Math.max(1, promptTokens), bs, spec, window, swaGroups, { asyncScheduling, hasStateGroup }).total_blocks,
         end_held: runningHeld,
         peak_held: runningHeld,
         peak_context_len: finalContext,
@@ -294,7 +254,7 @@
       : { multi_chunk_peak: prefillChunk, decode1_peak: runningHeld };
     const admissionRequired = Math.max(admissionGateBlocks, prefillChunk, chunkInfo.multi_chunk_peak || 0);
     const admissionAtMax = cdiv(Math.max(1, maxModelLen), bs) + stateBlocks
-      + swaGroups * swaCap(maxModelLen);
+      + swaGroups * Math.min(cdiv(Math.max(1, maxModelLen), bs), swaCap(maxModelLen));
 
     return {
       is_v41: true,
@@ -345,7 +305,6 @@
       spec_tokens: spec,
       max_num_batched_tokens: mnbts,
       sliding_window: window,
-      uses_a5_packed_cache: usesPackedCache(deviceFamily, kvCacheDtype),
       steady_dims: { mla_block: bs, swa_block: bs, window },
     };
   }
@@ -354,7 +313,7 @@
   /** 按准入峰值与持有块数双边界求每 rank KV 池最大并发（扣 null_block 后取小）。 */
   function v41CapByBlocks(usableN, required, shared, held, mnsPerRank, lifetimeCapHeld) {
     if (usableN < required + shared) return 0;
-    if (held <= 0) return lifetimeCapHeld > 0 ? Math.floor((usableN - shared) / lifetimeCapHeld) : null;
+    if (held <= 0) return Math.max(0, Math.trunc(mnsPerRank || 0));
     if (usableN < held + shared) return 0;
     const capH = Math.max(held, lifetimeCapHeld || held);
     const byAdmission = 1 + Math.floor((usableN - required - shared) / held);
@@ -364,7 +323,7 @@
 
   /** V4.1 最大并发：锯齿零抢占安全并发（主值），同步扣除 BlockPool 1 个 null_block。
    *    usableN = max(0, N - 1)
-   *    C_safe  = min(1 + ⌊(usableN − R) / h_peak⌋, ⌊usableN / h_peak⌋)。 */
+   *    C_safe  = min(1 + ⌊(usableN − R) / h_peak⌋, ⌊usableN / h_peak⌋)，再按 max_num_seqs 封顶。 */
   function v41MaxConcurrency(numBlocks, layout, mnsPerRank) {
     if (!layout) return 0;
     const N = Math.trunc(numBlocks || 0);
@@ -375,7 +334,7 @@
       || layout.steady_blocks_per_request || 0);
     if (heldPeak <= 0) return 0;
     const raw = v41CapByBlocks(usableN, req, 0, heldPeak, mnsPerRank, heldPeak);
-    return raw;
+    return Math.max(0, Math.min(Math.trunc(mnsPerRank || raw), raw));
   }
 
   /** 前缀命中率扫描：主值采用锯齿零抢占安全并发 (peak_held)，同时给出终态稳态并发与 Wave-1 准入波峰。 */
@@ -404,7 +363,7 @@
     const asyncScheduling = "async_scheduling" in layout ? Boolean(layout.async_scheduling) : true;
     const heldInfo = v41RunningHeldTerminal(fullCtx, bs, spec, window, swaGroups, {
       asyncScheduling,
-      hasStateGroup: stateTerm > 0, maxModelLen: mml,
+      hasStateGroup: stateTerm > 0,
     });
     const PS = KVC.poolSolver || null;
     const groups = PS ? PS.buildV41Groups(bs, window, swaGroups, stateTerm > 0) : null;
@@ -432,10 +391,12 @@
       const steady = Math.max(0, heldInfo.alloc_blocks - shared);
       const heldEnd = steady + stateTerm + swaGroups * heldInfo.swa_held_blocks;
       const life = (PS && groups)
-        ? PS.evalDecodeLifetimeStats(groups, il, ol, spec, asyncScheduling, sharedLen, mml)
+        ? PS.evalDecodeLifetimeStats(groups, il, ol, spec, asyncScheduling, sharedLen)
         : { start_held: heldEnd, end_held: heldEnd, peak_held: heldEnd, peak_context_len: fullCtx, sawtooth_delta: 0 };
       const heldPeak = life.peak_held;
       const heldStart = life.start_held;
+      const mnsInt = Math.trunc(mnsPerRank || 0);
+      const capM = (v) => (mnsInt > 0 ? Math.min(mnsInt, v) : v);
       const rawSafe = v41CapByBlocks(usableN, required, shared, heldPeak, mnsPerRank, heldPeak);
       const rawSteadyEnd = v41CapByBlocks(usableN, required, shared, heldEnd, mnsPerRank, heldEnd);
       const rawWave1 = v41CapByBlocks(usableN, required, shared, heldStart, mnsPerRank, heldPeak);
@@ -444,7 +405,7 @@
         shared_prefix_blocks: shared,
         private_len: privateLen,
         steady_blocks: steady,
-        transient_blocks: Math.max(0, cdiv(Math.min(il + spec, mml || Infinity), bs) - shared),
+        transient_blocks: Math.max(0, cdiv(il + spec, bs) - shared),
         running_held_blocks: heldEnd,
         peak_held_blocks: heldPeak,
         start_held_blocks: heldStart,
@@ -454,11 +415,11 @@
         multi_chunk_peak_blocks: chunkInfo.multi_chunk_peak || prefillChunk,
         decode1_peak_blocks: chunkInfo.decode1_peak || heldEnd,
         raw_concurrency: rawSafe,
-        effective_concurrency: rawSafe,
+        effective_concurrency: capM(rawSafe),
         raw_steady_end: rawSteadyEnd,
-        steady_end_concurrency: rawSteadyEnd,
+        steady_end_concurrency: capM(rawSteadyEnd),
         raw_admission_wave1: rawWave1,
-        admission_wave1_concurrency: rawWave1,
+        admission_wave1_concurrency: capM(rawWave1),
       });
     }
     return out;

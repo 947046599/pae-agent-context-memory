@@ -30,8 +30,7 @@
   /** 选 DSV4 页表。kvCacheDtype: 'auto' | 'fp8' | 'bf16'。
    *  A5: auto/fp8 → 压缩表;bf16 → A5_BF16。非 A5: 恒用 base(A2/A3 主 KV 固定 bf16)。 */
   function dsv4BlockSizes(blockSize, deviceFamily, kvCacheDtype) {
-    // 显式 --block-size ∈ [32,64,128] 保留;未指定时 CacheConfig 默认 64，非法值回退到 32。
-    blockSize ??= 64;
+    // 显式 --block-size ∈ [32,64,128] 保留;缺失/非法 → 32。
     const bs = (blockSize === 32 || blockSize === 64 || blockSize === 128) ? blockSize : 32;
     const fam = String(deviceFamily || "").toUpperCase();
     const dtype = String(kvCacheDtype || "auto").toLowerCase();
@@ -137,6 +136,8 @@
     const nR0 = ratios.filter((r) => r === 0).length;
     const nR4 = ratios.filter((r) => r === 4).length;
     const nR128 = ratios.filter((r) => r === 128).length;
+    const nAll = nR0 + nR4 + nR128;
+    const nCompressed = nR4 + nR128;
 
     // --- 每 spec page_size_bytes（V4 一律取页表 pad，不再按 head_dim×dtype 推算）---
     // pad2 已经是芯片/精度相关的实际页（A2 bf16 32,768；A5 fp8 19,456；A5 bf16 32,768）。
@@ -156,18 +157,28 @@
     const mainRatios = nHidden > 0 ? ratios.slice(0, nHidden) : ratios;
     const tR4 = mainRatios.filter((r) => r === 4).length;
     const tR128 = mainRatios.filter((r) => r === 128).length;
-    // Ascend partitions each bucket by stride, then shares the widest projected
-    // bucket. The GCD sets the target group width, not the physical slot count.
-    const allLayers = mainRatios.length + mtpLayers;
-    const counts = [tR4, tR128, allLayers, tR4, tR128];
-    const target = approximateGcd(counts.filter(Boolean), tR4 || 1) || 1;
-    const partitions = profile._pp_v4_groups || [
-      Number(tR4 > 0), Number(tR128 > 0), cdiv(allLayers, target),
-      cdiv(tR4, target), cdiv(tR128, target),
-    ];
-    const [full4, full128, swGroups, state4, state128] = partitions;
-    const numLayerTuples = Math.trunc(dget(defaults, "v4_num_layer_tuples", null)
-      || (Math.max(tR4, tR128, cdiv(mainRatios.length, swGroups)) + mtpLayers));
+    let numLayerTuples;
+    if (mtpLayers > 0) {
+      const nAllLayers = mainRatios.length + mtpLayers;
+      const perGroup = [tR4, tR128, nAllLayers, tR4, tR128];
+      const d = approximateGcd(perGroup, perGroup[0]) || 1;
+      const numTupleGroups = Math.max(1, cdiv(nAllLayers, d));
+      let maxNormalBucket = Math.max(tR4, tR128);
+      for (let g = 0; g < numTupleGroups; g++) {
+        let layers = 0;
+        let mtpInGroup = 0;
+        for (let idx = g; idx < nAllLayers; idx += numTupleGroups) {
+          layers += 1;
+          if (idx >= nAllLayers - mtpLayers) mtpInGroup += 1;
+        }
+        maxNormalBucket = Math.max(maxNormalBucket, layers - mtpInGroup);
+      }
+      numLayerTuples = maxNormalBucket + mtpLayers;
+    } else {
+      const perGroup = [tR4, tR128, mainRatios.length, tR4, tR128];
+      numLayerTuples = approximateGcd(perGroup, perGroup[0]);
+    }
+    numLayerTuples = Math.trunc(dget(defaults, "v4_num_layer_tuples", null) || numLayerTuples);
     const layerTuplePageBytes = mainMlaPage + indexerPage;
     const poolBpb = layerTuplePageBytes * numLayerTuples;
 
@@ -177,53 +188,62 @@
     function _swaBlocksTyp(Lv, win, blk) { return Lv ? cdiv(Math.min(win, Lv), blk) + 1 : 0; }
 
     const La = LAdmission;
-    const gMlaA = full4 * _mlaBlocks(La, 4) + full128 * _mlaBlocks(La, 128);
+    const gMlaA = nCompressed ? Math.max(_mlaBlocks(La, 4), _mlaBlocks(La, 128)) : 0;
     const gSwaA = _swaBlocksAdm(La, window, swaBlock);
     const coff4 = 2; const c4Window = coff4 * 4; const c128Window = 1 * 128;
-    const gC4A = full4 ? _swaBlocksAdm(La, c4Window, c4Block) : 0;
-    const gC128A = full128 ? _swaBlocksAdm(La, c128Window, c128Block) : 0;
-    const numBlocksPerRequest = gMlaA + swGroups * gSwaA + state4 * gC4A + state128 * gC128A;
+    const gC4A = nR4 ? _swaBlocksAdm(La, c4Window, c4Block) : 0;
+    const gC128A = nR128 ? _swaBlocksAdm(La, c128Window, c128Block) : 0;
+    const numBlocksPerRequest = gMlaA + gSwaA + gC4A + gC128A;
 
     const Lt = seqLen;
-    const gMlaT = full4 * _mlaBlocks(Lt, 4) + full128 * _mlaBlocks(Lt, 128);
+    const gMlaT = nCompressed ? Math.max(_mlaBlocks(Lt, 4), _mlaBlocks(Lt, 128)) : 0;
     const gSwaT = _swaBlocksTyp(Lt, window, swaBlock);
-    const gC4T = full4 ? _swaBlocksTyp(Lt, c4Window, c4Block) : 0;
-    const gC128T = full128 ? _swaBlocksTyp(Lt, c128Window, c128Block) : 0;
-    const typicalNumBlocksPerRequest = gMlaT + swGroups * gSwaT + state4 * gC4T + state128 * gC128T;
+    const gC4T = nR4 ? _swaBlocksTyp(Lt, c4Window, c4Block) : 0;
+    const gC128T = nR128 ? _swaBlocksTyp(Lt, c128Window, c128Block) : 0;
+    const typicalNumBlocksPerRequest = gMlaT + gSwaT + gC4T + gC128T;
 
     // --- nbpr_vllm(6-group 口径,legacy audit) ---
-    const g0Max = full4 ? _mlaBlocks(La, 4) : 0;
-    const g1Max = full128 ? _mlaBlocks(La, 128) : 0;
+    const g0Max = nR4 ? _mlaBlocks(La, 4) : 0;
+    const g1Max = nR128 ? _mlaBlocks(La, 128) : 0;
     const g2Max = _swaBlocksAdm(La, window, swaBlock);
     const g3Max = g2Max;
     const g4Max = gC4A;
     const g5Max = gC128A;
     const g0Page = nR4 * mainMlaPage + nR4 * indexerPage;
     const g1Page = nR128 * mainMlaPage;
-    // SWA 按全局层号交错分组。单个 stage 的最宽分组向上取整。
-    const g2Page = cdiv(allLayers, swGroups) * swaPage;
-    const g3Page = Math.floor(allLayers / swGroups) * swaPage;
+    const swaSplit = numLayerTuples ? cdiv(nAll, numLayerTuples) : 1;
+    const g2Page = (Math.floor(nAll / swaSplit) + (nAll % swaSplit ? 1 : 0)) * swaPage;
+    const g3Page = Math.floor(nAll / swaSplit) * swaPage;
     const g4Page = nR4 * c4CompPage + nR4 * c4IndexerStatePage;
     const g5Page = nR128 * c128CompPage;
-    const nbprVllm = numBlocksPerRequest;
+    const vllmGroups = [
+      [g0Max, g0Page], [g1Max, g1Page],
+      [g2Max, g2Page], [g3Max, g3Page],
+      [g4Max, g4Page], [g5Max, g5Page],
+    ];
+    const sumMaxMem = vllmGroups.reduce((acc, [mp, sp]) => acc + mp * sp, 0);
+    const nbprVllm = g0Page ? cdiv(sumMaxMem, g0Page) : 0;
+
+    // --- 稳态持有口径（按 actual seqLen = input + output 与 spec_tokens/async_scheduling 计算） ---
+    // kv_cache_manager.py:526-529: num_tokens_need_slot = (L - 1) + (1 + spec) + spec = L + 2*spec（Sync/Async 相同）
     const runtimeSpec = Math.max(0, Math.trunc(opts.runtimeSpecTokens || 0));
     const lookaheadSteady = 2 * runtimeSpec;
     const inFlightSteady = asyncOn ? (1 + runtimeSpec) : 0;
     function _v4SteadyGroup(Lv, win, blk) {
       if (!Lv) return 0;
-      const alloc = cdiv(Math.min(Lv + lookaheadSteady, La), blk);
+      const alloc = cdiv(Lv + lookaheadSteady, blk);
       const freed = Math.floor(Math.max(0, Lv - inFlightSteady - win) / blk);
       return Math.max(0, alloc - freed);
     }
-    const LSteady = Math.max(1, (Lt || La) - Number(opts.outputTokens > 0 && !runtimeSpec));
-    const g0St = full4 ? _mlaBlocks(Math.min(LSteady + lookaheadSteady, La), 4) : 0;
-    const g1St = full128 ? _mlaBlocks(Math.min(LSteady + lookaheadSteady, La), 128) : 0;
+    const LSteady = Lt || La;
+    const g0St = nR4 ? _mlaBlocks(LSteady + lookaheadSteady, 4) : 0;
+    const g1St = nR128 ? _mlaBlocks(LSteady + lookaheadSteady, 128) : 0;
     const g2St = _v4SteadyGroup(LSteady, window, swaBlock);
-    const g4St = full4 ? _v4SteadyGroup(LSteady, c4Window, c4Block) : 0;
-    const g5St = full128 ? _v4SteadyGroup(LSteady, c128Window, c128Block) : 0;
-    const expand = (pages) => pages.flatMap((value, i) => Array(partitions[i]).fill(value));
-    const steadyPagesPerGroup = expand([g0St, g1St, g2St, g4St, g5St]);
-    const maxPagesPerGroup = expand([g0Max, g1Max, g2Max, g4Max, g5Max]);
+    const g3St = g2St;
+    const g4St = nR4 ? _v4SteadyGroup(LSteady, c4Window, c4Block) : 0;
+    const g5St = nR128 ? _v4SteadyGroup(LSteady, c128Window, c128Block) : 0;
+    const steadyPagesPerGroup = [g0St, g1St, g2St, g3St, g4St, g5St];
+    const maxPagesPerGroup = [g0Max, g1Max, g2Max, g3Max, g4Max, g5Max];
     const transientPagesPerGroup = maxPagesPerGroup.map((mx, i) => Math.max(0, mx - steadyPagesPerGroup[i]));
     const steadyBlocksPerRequest = steadyPagesPerGroup.reduce((a, b) => a + b, 0);
     const transientBlocksPerPool = transientPagesPerGroup.reduce((a, b) => a + b, 0);
@@ -233,7 +253,6 @@
 
     return {
       is_v4: true,
-      partitions,
       block_size_resolved: mlaBlock,
       launch_block_size: blockSize,
       device_family: String(deviceFamily || "A2").toUpperCase(),

@@ -42,7 +42,7 @@
     `<col style="width:15%"><col style="width:15%"><col style="width:16%"></colgroup>` +
     `<thead><tr><th style="text-align:left">模块</th>` +
     `<th style="text-align:left">计算公式</th><th>模块权重</th>` +
-    `<th style="text-align:left">分片</th><th>每 rank 权重</th></tr></thead><tbody>`;
+    `<th style="text-align:left">分片</th><th>每卡权重</th></tr></thead><tbody>`;
 
   function tableHtml(rows, totalFullBytes, totalPerBytes) {
     const body = rows.map((r) =>
@@ -85,7 +85,7 @@
       const fullText = rs.length ? (fullKnown ? gibStr(full, 3) : "—") : gibStr(0, 3);
       return `<details class="weight-block">` +
         `<summary><span class="wb-title">${esc(title)}</span>` +
-        `<span class="wb-meta">每 rank ${gibStr(per, 3)} · 全模型 ${fullText}</span></summary>` +
+        `<span class="wb-meta">每卡 ${gibStr(per, 3)} · 全模型 ${fullText}</span></summary>` +
         `${body}</details>`;
     };
     host.innerHTML =
@@ -115,21 +115,13 @@
     const cfg = innerConfig() || {};
     const st = (KVC.app && KVC.app.state) || {};
     return {
-      ppPartition: c.pp_layer_partition || null,
-      specMethod: c.spec_method || null,
       tp: Number(c.tp) || 1,
       ep: Number(c.ep) || Number(c.tp) || 1,
       isMoe: isMoeFromConfig(cfg, kv),
       mainLayers: Math.trunc(Number(cfg.num_hidden_layers) || 0),
       enableMtp: Number(kv.num_speculative_tokens) > 0,
       // attention 分片规则按模型族查表（checkpoint.js ATTENTION_SUBMODULE）
-      numExperts: cfg.n_routed_experts || cfg.num_experts || cfg.num_local_experts || cfg.moe_num_experts,
-      enableEp: c.runtime_meta?.enable_expert_parallel ?? c.enable_expert_parallel ?? (global.document?.getElementById("f-ep")?.value !== "0"),
       modelType: String(cfg.model_type || ""),
-      numKeyValueHeads: cfg.num_key_value_heads, numAttentionHeads: cfg.num_attention_heads,
-      isMla: Boolean(cfg.kv_lora_rank || cfg.compress_ratios),
-      tieWordEmbeddings: Boolean(cfg.tie_word_embeddings),
-      visionHeads: KVC.catalog?.activeModelConfig(st.currentModel, st)?.vision_config?.num_attention_heads,
       // DSA CP：开 = wq_b 复制，关 = ÷TP（deepseek_v41/model.py:407）
       dsaCp: st.enableDsaCp !== false,
       useSequenceParallelMoe: Boolean(st.useSequenceParallelMoe),
@@ -161,7 +153,7 @@
       lastPaint = now;
       if (seq === renderSeq && app.weightLoadProgress) app.weightLoadProgress(p.done, p.total);
     }).then((res) => {
-      if (seq !== renderSeq || st?.currentVariant?.repo !== repo || st?.currentVariant?.owner !== owner) return;
+      if (seq !== renderSeq) return;
       inFlightKey = null;
       const latest = (pendingOpts && KVC.checkpoint.rowsFromCache)
         ? (KVC.checkpoint.rowsFromCache(owner, repo, pendingOpts) || res)
@@ -177,7 +169,7 @@
           perBytes: totalPer(latest.rows) });
       }
     }).catch((err) => {
-      if (seq !== renderSeq || st?.currentVariant?.repo !== repo || st?.currentVariant?.owner !== owner) return;
+      if (seq !== renderSeq) return;
       inFlightKey = null;
       const reason = (err && err.message) ? err.message : String(err);
       renderError(host, reason);
@@ -210,12 +202,7 @@
     if (cached && cached.rows.length) {
       renderSeq += 1;
       inFlightKey = null;
-      // The formula and full_bytes describe the checkpoint; the last column
-      // must reconcile with the rank shown in the memory overview.
-      const rows = c.pp_binding_stage == null ? cached.rows : cached.rows.map(r => ({
-        ...r, per_bytes: r.stageBytes?.[c.pp_binding_stage] || 0,
-      }));
-      renderBlocks(host, rows);
+      renderBlocks(host, cached.rows);
       if (cached.caps && KVC.app && KVC.app.onWeightCaps) KVC.app.onWeightCaps(cached.caps);
       if (KVC.app && KVC.app.endWeightLoad) {
         KVC.app.endWeightLoad({ owner: owner, repo: repo,

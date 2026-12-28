@@ -102,43 +102,11 @@
     }
   }
 
-  // 目录精简 config 缺省的结构/MoE/Mamba 字段兜底（仅当真实 repoConfig 未提供该键时生效）
-  const CATALOG_CONFIG_PATCHES = {
-    "Ling-2.5-1T": { layer_group_size: 8 },
-    "Ling-2.6-1T": { layer_group_size: 8 },
-    "Ling-3.0-flash": { layer_group_size: 6 },
-    "Ring-2.5-1T": { layer_group_size: 8 },
-    "Hy4-preview": { indexer_types: Array.from({ length: 78 }, (_, i) =>
-      i === 0 || i % 4 === 1 ? "full" : "shared") },
-    "MiniMax-M3": {
-      sparse_attention_config: {
-        use_sparse_attention: true,
-        sparse_index_dim: 128,
-        sparse_attention_freq: [0, 0, 0].concat(Array(57).fill(1)),
-      },
-    },
-    "Step-3.5-Flash": { moe_num_experts: 288, moe_top_k: 8 },
-    "Step-3.7-Flash": { moe_num_experts: 288, moe_top_k: 8 },
-    "Step-5-Preview": { moe_num_experts: 384 },
-    "GLM-5.3": { index_topk_freq: 4, index_skip_topk_offset: 3 },
-    "Kimi-K3": { num_experts_per_token: 16 },
-    "Qwen3.8-27B": { mamba_ssm_dtype: "float32" },
-  };
-
-  /** 非破坏性合并目录补丁：保留 config 原有或远端 repoConfig 实读字段，仅补全缺失键。 */
-  function applyCatalogConfigPatch(name, cfg) {
-    const patch = name && Object.prototype.hasOwnProperty.call(CATALOG_CONFIG_PATCHES, name)
-      ? CATALOG_CONFIG_PATCHES[name] : null;
-    if (!patch) return cfg;
-    const base = (cfg && typeof cfg === "object") ? cfg : {};
-    return Object.assign({}, patch, base);
-  }
-
   /** 目录里没有内置条目的模型:用目录(ModelScope)config 生成合成条目。 */
   function synthCatalogEntry(name, brand, model) {
     const variants = model.variants || [];
     const v0 = variants[0] || null;
-    const cfg = applyCatalogConfigPatch(name, (v0 && v0.config) || {});
+    const cfg = (v0 && v0.config) || {};
     const inner = innerConfig(cfg);
     const q = (v0 && v0.quant) || "w8a8";
     const maxPos = Math.trunc(Number(inner.max_position_embeddings) || 131072);
@@ -163,56 +131,6 @@
     };
   }
 
-  // GLM-5.3-Flash 的四个 config 共用同一文本塔和视觉塔。保留完整仓库标识，
-  // 因为两种 Ascend 权重在通用量化分类中均为 w8a8。
-  function glm5FlashEntry() {
-    const name = "GLM-5.3-Flash";
-    const layers = Array.from({ length: 45 }, (_, i) => i);
-    const sparse = i => i % 4 === 3;
-    const config = {
-      model_type: "glm5_next", architectures: ["Glm5NextForConditionalGeneration"],
-      text_config: {
-        model_type: "glm5_next_text", dtype: "bfloat16", max_position_embeddings: 1048576,
-        hidden_size: 4096, vocab_size: 154880, intermediate_size: 12288, tie_word_embeddings: false,
-        num_hidden_layers: 45, num_nextn_predict_layers: 1, num_attention_heads: 64, num_key_value_heads: 64,
-        n_routed_experts: 288, n_shared_experts: 1, num_experts_per_tok: 8,
-        first_k_dense_replace: 3, moe_intermediate_size: 2048, mhc: true, hc_mult: 4,
-        q_lora_rank: 1536, kv_lora_rank: 512, qk_nope_head_dim: 256, qk_rope_head_dim: 0,
-        head_dim: 0, qk_head_dim: 256, v_head_dim: 256, mla_use_nope: true,
-        index_head_dim: 128, index_n_heads: 32, index_topk: 2048, index_kpool: 4, index_kpool_compress: true,
-        layer_types: layers.map(i => sparse(i) ? "deepseek_sparse_attention" : "linear_attention"),
-        linear_attn_config: {
-          num_heads: 64, head_dim: 128, short_conv_kernel_size: 4,
-          kda_layers: layers.filter(i => !sparse(i)), full_attn_layers: layers.filter(sparse),
-        },
-      },
-      vision_config: {
-        model_type: "glm5_next_vision", hidden_size: 1024, depth: 24, num_heads: 16,
-        image_size: 448, patch_size: 14, temporal_patch_size: 2, spatial_merge_size: 2,
-        intermediate_size: 4096, projection_intermediate_size: 10240, out_hidden_size: 4096,
-      },
-    };
-    return { name, variants: [
-      { owner: "Eco-Tech", repo: name + "-w8a8-mxfp8", quant: "w8a8", weightBytes: 338074909560, config },
-      { owner: "Eco-Tech", repo: name + "-w8a8", quant: "w8a8", weightBytes: 331637823356, config },
-      { owner: "ZhipuAI", repo: name, quant: "fp8", weightBytes: 328326771576,
-        config: { ...config, quantization_config: { quant_method: "fp8" } } },
-      { owner: "ZhipuAI", repo: name + "-BF16", quant: "bf16", weightBytes: 642646653816, config },
-    ] };
-  }
-
-  function defaultIndexerDtype(device, variant) {
-    const key = (typeof variant === "string" ? variant : variantKey(variant || {})).toLowerCase();
-    return device === "950DT" && key === "eco-tech/glm-5.3-flash-w8a8-mxfp8" ? "fp8" : "auto";
-  }
-
-  function defaultKvDtype(device, variant) {
-    const key = (typeof variant === "string" ? variant : variantKey(variant || {})).toLowerCase();
-    if (device === "950DT" && key === "eco-tech/glm-5.3-flash-w8a8-mxfp8") return "fp8";
-    if (device === "A3" && key === "eco-tech/glm-5.3-flash-w8a8") return "int8";
-    return "auto";
-  }
-
   /** 返回可见的家族→模型列表(优先 VISUALIZER_CATALOG,按 released 升序)。 */
   function visibleFamilies() {
     const cat = KVC.VISUALIZER_CATALOG;
@@ -228,25 +146,12 @@
         }
       }
       return cat.vendors.map((v) => {
-        const models = v.brand === "GLM" && !v.models.some(m => m.name === "GLM-5.3-Flash")
-          ? [...v.models, glm5FlashEntry()] : v.models;
-        const rows = models.map((mm, i) => {
+        const rows = v.models.map((mm, i) => {
           const lib = ours.get(mm.name);
           const e = lib ? Object.assign({}, lib) : synthCatalogEntry(mm.name, v.brand, mm);
           if (lib && mm.variants && mm.variants[0] && mm.variants[0].config) {
             // 非破坏性补齐：保留内置 models.js 全部字段，用目录 config 补充缺失结构字段（如 V4.1 engram / vision_config）
-            e.model_config = applyCatalogConfigPatch(
-              mm.name, Object.assign({}, mm.variants[0].config, lib.model_config || {}));
-          } else if (lib && lib.model_config) {
-            e.model_config = applyCatalogConfigPatch(mm.name, lib.model_config);
-          }
-          // 文本塔 28 个 Q 头不能按 8 路分片，保留 8 卡参考配置，改用 DP2×TP4。
-          if (mm.name === "Qwen2.5-VL-7B-Instruct") {
-            e.defaults = { ...e.defaults, serving: { ...e.defaults.serving, tp: 4, dp: 2 } };
-          }
-          if (mm.name === "Command-R-V01") {
-            e.defaults = { ...e.defaults, input_len: 4096,
-              serving: { ...e.defaults.serving, max_model_len: 8192 } };
+            e.model_config = Object.assign({}, mm.variants[0].config, lib.model_config || {});
           }
           e.catalogVariants = mm.variants || [];
           e.vendorOwner = v.owner || null;
@@ -338,21 +243,15 @@
   /** 当前生效的原始 model_config(目录模型优先取实读 repoConfig → 当前变体 config → 模型内置)。 */
   function activeModelConfig(m, st) {
     if (!m && (!st || !st.currentVariant)) return null;
-    const local = m?.model_config;
-    const selected = st?.currentVariant?.config;
-    const remote = st?.repoConfig;
-    if (!remote && !selected) return local ? applyCatalogConfigPatch(m.name, local) : null;
-    // 结构字段始终由当前仓库决定。嵌套文本模型也按同样次序补齐缺项。
-    const raw = { ...local, ...selected, ...remote };
-    const keys = ["text_config", "llm_config", "language_config"];
-    const target = remote || selected;
-    const nested = keys.find(key => target?.[key]);
-    const text = { ...innerConfig(local), ...innerConfig(selected), ...innerConfig(remote) };
-    // 仓库可能从嵌套文本配置换成平铺配置，避免旧 text_config 遮住新字段。
-    for (const key of keys) delete raw[key];
-    if (nested) raw[nested] = text;
-    else Object.assign(raw, text);
-    return applyCatalogConfigPatch(m?.name, raw);
+    if (m && m.synthetic) {
+      return (st && st.repoConfig)
+        || (st && st.currentVariant && st.currentVariant.config)
+        || m.model_config || null;
+    }
+    return (m && m.model_config)
+      || (st && st.repoConfig)
+      || (st && st.currentVariant && st.currentVariant.config)
+      || null;
   }
 
   function activeInnerConfig(m, st) {
@@ -361,24 +260,22 @@
   }
 
   function capsFromModel(m, st) {
-    const repo = st?.repoConfig || st?.currentVariant?.config;
-    const inner = repo ? innerConfig(repo) : activeInnerConfig(m, st);
+    const inner = activeInnerConfig(m, st);
     const mtpLayers = Number(inner.num_nextn_predict_layers
-      || inner.mtp_num_hidden_layers || inner.num_mtp_layers
-      || inner.num_mtp_modules || 0);
+      || inner.mtp_num_hidden_layers || inner.num_mtp_layers || 0);
     const dspark = Boolean(
       (Array.isArray(inner.dspark_target_layer_ids) && inner.dspark_target_layer_ids.length)
       || inner.dspark_block_size || inner.dspark_markov_rank);
     return {
-      mtp: mtpLayers > 0 || Boolean(!repo && m?.spec_method === "mtp"),
-      dspark: dspark || Boolean(!repo && m?.spec_method === "dspark"),
+      mtp: mtpLayers > 0 || Boolean(m && m.spec_method === "mtp"),
+      dspark: dspark || Boolean(m && m.spec_method === "dspark"),
     };
   }
 
   KVC.catalog = {
     QUANT_OPTIONS, MODEL_WHITELIST, OFFICIAL_VARIANTS,
     installOfficialVariants, patchGeneratedModels, synthCatalogEntry,
-    visibleFamilies, defaultKvDtype, defaultIndexerDtype, variantKey, variantOptions, pickDefaultVariant,
+    visibleFamilies, variantKey, variantOptions, pickDefaultVariant,
     activeModelConfig, activeInnerConfig, capsFromModel,
   };
 })(globalThis);

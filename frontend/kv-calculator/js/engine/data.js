@@ -9,7 +9,7 @@
  "memoryDefaults": {
   "npu_hbm_gb": 64,
   "os_reserved_gb": 3.5,
-  "gpu_memory_utilization": 0.92,
+  "gpu_memory_utilization": 0.9,
 
   "os_reserved_gb_by_device": {
    "950DT": 4.25,
