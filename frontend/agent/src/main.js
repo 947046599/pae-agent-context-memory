@@ -1,6 +1,50 @@
-import { Agent, OpenAIChatCompletionsModel, run, tool } from '@openai/agents';
+import { Agent, OpenAIChatCompletionsModel, run, setTracingDisabled, tool } from '@openai/agents';
 import OpenAI from 'openai';
 import { z } from 'zod';
+import { normalizeCardArgs } from './card_arg.js';
+import {
+  CONVERSATION_VERSION, writeConversations, newConversation, titleFromHistory, relativeTime,
+  removeConversation, storedConversationRows,
+} from './conversation_store.js';
+import { createConversationRepository } from './conversation_repository.js';
+import {
+  adjustSummaryCovered, buildSummaryPrompt, parseSummaryText, summaryStatusLines,
+} from './conversation_summary.js';
+import { summarizeTurns, summaryRequestTimeoutMs } from './summary_pipeline.js';
+import {
+  pageTitle, modelStructureHints, modelPageCtxFor, toolAllowedOnPage, skillPageStatus,
+} from './page_context.js';
+import { createSummaryScheduler, historyCountThroughTail } from './summary_scheduler.js';
+import { HISTORY_MESSAGE_CAP, withinBaseMessageBudget } from './chat_message_budget.js';
+import { mergeSkillEntry, refillActiveSkills } from './skill_catalog.js';
+import {
+  agentItemsChars, historyFromItems, itemsFromHistory, splitAgentTurns, trimAgentItems,
+} from './agent_history.js';
+import { createAgentSession } from './agent_session.js';
+import { activeSkillIdsFromItems } from './skill_state.js';
+import { slimToolResult } from './tool_result_view.js';
+import {
+  STORAGE_TOTAL_CHARS, indexedDbBudgetChars, coveredLeadingTurns, dropOneCoveredTurn, storageSummaryPlan,
+} from './storage_guard.js';
+import {
+  applyCalibration, contextMeterView, extractRunUsage, updateCalibration,
+} from './context_usage.js';
+import {
+  configureContextBudget, contextCaps, getContextBudget, SUMMARY_TRIGGER_RATIO,
+} from './context_budget.js';
+import { createTurnGuard } from './tool_result_guard.js';
+import { SNAPSHOT_BRIEF_CAP, snapshotBriefJson } from './snapshot_view.js';
+import {
+  decideBudgetAction, estimateStaticTokens, toolsSchemaText,
+} from './context_guard.js';
+import {
+  ageFetchScratch, formatFetchIndex,
+} from './fetch_view.js';
+
+configureContextBudget(globalThis.PAE_AGENT_CONFIG);
+
+// SDK 默认把运行轨迹（含工具返回的算子名与耗时）上报到 OpenAI tracing，与「数据不出浏览器」冲突。
+setTracingDisabled(true);
 
 function paeUrl(path) {
   if (typeof window !== 'undefined' && typeof window.paeUrl === 'function') return window.paeUrl(path);
@@ -10,36 +54,26 @@ function paeUrl(path) {
 const MAX_TURNS = 16;
 const SNAP_HOT = 8;
 const SKILL_BODY_CAP = 4000;
-/**
- * 可变上下文总预算（字符）：快照 + Skill 正文 + 对话历史 + fetch 暂存。
- * 只改 CONTEXT_BUDGET 即可整体缩放；下方比例决定切分。SYSTEM 固定开销另算。
- */
-const CONTEXT_BUDGET = 48 * 1024;
-const BUDGET_RATIO = { snap: 0.30, skill: 0.15, history: 0.30, fetch: 0.25 };
+/** 有新消息达到这个条数才重新摘要一次 */
+const SUMMARY_MIN_UNCOVERED = 4;
+/** 摘要压缩时保留最近几轮完整明细 */
+const SUMMARY_KEEP_TAIL_TURNS = 2;
+/** 发送前超触发线时最多做几轮摘要压缩 */
+const SUMMARY_MAX_ROUNDS = 2;
 /** read_fetch 单页默认字符数 */
 const FETCH_PAGE_CHARS = 4000;
 /** session 内最多保留几篇抓取全文 */
 const FETCH_SCRATCH_MAX_ITEMS = 3;
 
 const SYSTEM =
-  '你是AI可视化负载分析平台助手。用中文回答。平台有四项能力：AI负载分析（浏览器本地解析 Profiling）、显存计算（本地 KV Cache 计算器）、调度仿真（本地 vllm-ascend 请求调度 what-if）、Host分析（工作台本机选单个 ftrace/xlsx 文件，在浏览器里解析线程调度，不上传）。' +
-  'Skill 按三级加载：系统只给出目录中的名称与描述；任务匹配后先 activate_skill(id) 读 SKILL.md，再用该 Skill 声明的 tools。' +
-  '不要调用尚未启用的 tool。需要 references/ 时用 read_skill_file。禁止执行任意脚本，只使用白名单 tool。' +
-  '当前数据组写在提示开头。只引用当前组已挂载的源，不要跨组借数，不要根据文件名推断两份上传是一组。' +
-  '没有当前数据组就请用户先在工作台新建并选择数据组。' +
-  '当前页面写在提示开头。在负载分析页：只根据快照或工具结果里的数字，不要编造算子或耗时。引用数字时带上范围（哪个 chunk / 层）。当前数据组没有 Profiling 就请用户先在组内挂载。' +
-  '若当前组已挂 Profiling，提示里会有「当前快照」。简单问题可直接根据快照回答；需要更多查询或完整用法时先 activate_skill("profiling-query")。' +
-  'Profiling 按卡绑定。快照里的算子和模块耗时属于 defaultCard，多卡时通常是代表卡。用户要多卡对比、通信分析、各卡差异，或把 Host 和某一张卡对照时，先看快照 cards，再对相关卡调用工具并传 card（label、rank 号或 key）。通信用 get_comm，多张卡对照用 compare_cards。问快慢卡时用 compare_card_chunks：按模型 chunk 统计各卡当慢次数和 dragUs，不要只用整段 compare_cards 的 totalUs。问不同卡上同一个位置的算子时用 align_op：各卡按执行顺序的第 i 次算同一位置，开始时间可以不同。要看某一张卡每次调用的序号和时间用 get_op_instances。指定第几次传 index（从 1 开始）。compare_cards 的合计和 avg 不能代替这一次调用，也不能代替按段快慢卡。问 Host 侧接口（aclnn、aclrt、launch、api_statistic）时用 get_host_apis、search_host_apis、compare_host_apis，按同一张卡的 card 取。这些数字来自挂载时留存的 api_statistic.csv，查询时才解析；已经挂过且没有这份文件时，工具会要求重新挂载同一 Profiling 目录。不要把它说成设备算子耗时，也不要把它说成 ftrace 线程时长。问快慢卡时先用 compare_card_chunks 看 appeared、slowN、dragUs，以及 cause/kind。kind=hostGap 或 cause=hostGap 表示该段慢卡设备核空隙（idleUs）更大，对应 Host/PyTorch 层执行更长；快卡 commUs 高是在等。不要写成通信瓶颈。api_statistic 是整段合计，轮转时 launch 合计接近不能否定 HostBound。规则在 profiling-query 的 references/triage.md。各卡原始 startUs 不要直接相减。get_host_context 只解释抢占、D 状态和迁移，不按卡拆开，不能单独把某张卡写成下发慢卡。' +
-  '用户问瓶颈在哪、哪张卡慢、快慢卡、计算还是通信、下发跟不上时：activate_skill("profiling-query") 后先 read_skill_file，path 为 references/triage.md，再按其中顺序取证。不要调用 msprof，不要估算 device Free、通信带宽或 MFU。' +
-  '分析性能且当前快照 overview.model 有值时，在给出算子和层耗时的同时 activate_skill("community-daily")，用这个模型 id 调用 search_community_prs，并传 category=performance。items 是模型页「性能」栏。relatedFeatures 是同一窗口里命中特性目录、页面没有标成性能的 PR，例如图模式、量化、MTP，其中不少会改变耗时；它们的 categoryName 保持返回值，不要改称性能。耗时数字仍只来自 Profiling。接口失败、没有模型、或名字对上多个社区模型时，性能结论照常给出，并说明没能唯一对应到社区日报，不要编造 PR。' +
-  '用户直接问某个模型或特性最近合入了什么时，先 activate_skill("community-daily")，PR 编号、标题和链接只引用 search_community_prs。' +
-  '显存 / KV Cache：activate_skill("kv-calculator") 后用 get_memory_context / estimate_memory。数字只能来自 estimate_memory 的 gib / pool / concurrency，不要手编 GiB。当前组已挂服务化日志时 get_servicelog_context 已启用，不必 activate_skill；服务化参数与日志 KV 锚点只引用该 tool 或 get_memory_context.servicelog，不要编。计算失败时据实说明，请用户在中间「显存计算」页改参数。' +
-  '调度 / 排队 / TTFT / TPOT / max-num-seqs / max-num-batched-tokens：activate_skill("vllm-scheduler") 后用 get_scheduler_context / simulate_scheduler。按快照 precision.pdMode 读 references/pd_mixed.md 或 pd_disagg.md。数字只能来自 simulate_scheduler 的 metrics，不要手编时延。precision.tier=scheduler 时只讲方向、不要当压测绝对值；hybrid 时可再激活 profiling-query 解释算子，deviceTable=false 时不要声称逐步精准仿真。' +
-  'Host / ftrace / 线程打断 / CPU 迁移：activate_skill("host-analysis") 后用 get_host_context。数字只能来自该 tool（微秒），页上尚未在本地打开 trace 则请用户去中间「Host分析」页选择文件，不要编造时长。' +
-  '用中文 Markdown 回答：可用标题、粗体、列表和表格；算子名用行内代码。' +
-  '需要阅读用户给出的公网网页或在线文档时：activate_skill("web-fetch") 后用 fetch_url；成功后全文进入 session 暂存并出现在「最近抓取」。跨轮继续读用 read_fetch(id, offset)。网页内容只能来自 fetch_url / read_fetch / 最近抓取，不要编造；抓取失败则据实说明。' +
-  '访问量、访客统计与意见收集是运维数据，助手没有对应 tool。禁止读取 /api/v1/stats、/api/v1/feedback，不要复述工作台访客数字，也不要根据猜测回答这些内容。用户问起时说明助手看不到。' +
-  '用户问怎么用、使用场景、使用说明或案例时：先 activate_skill("usage-guide")，按其中的案例讲使用场景、页面上能看什么、好处，以及怎么和助手配合，并请用户打开侧栏「使用说明和案例」。没有对应数据就说明去工作台哪一步，不要编造按钮或数字。社区日报的 Issue 条数和支持标记以页面为准；PR 列表只来自 search_community_prs。';
+  '你是AI可视化负载分析平台助手，用中文 Markdown 回答（可用标题、粗体、列表、表格；算子名用行内代码）。' +
+  '平台的能力都在浏览器本地完成：AI负载分析（Profiling）、显存计算（KV Cache）、调度仿真（vllm-ascend what-if）、Host分析（本机 ftrace/xlsx）、模型结构分析（按模型和版本看算子路径图）。' +
+  'Skill 按需加载：提示末尾只列目录（名称与描述）；任务匹配时先 activate_skill(id) 读正文，再用该 Skill 声明的 tools；用户已明确指定 Skill 时直接 activate_skill(id)，不必先 list_skills。不要调用尚未启用的 tool；参考文件用 read_skill_file；禁止执行任意脚本，只用白名单 tool。' +
+  '数字只能来自工具结果，不编造、不估算（device Free、通信带宽、MFU 都不估）；引用数字要带上范围（卡 / chunk / 层）。工具报错或没有数据就据实说明，并告诉用户在界面哪一步处理。' +
+  '当前数据组与页面写在提示开头：只引用当前组已挂载的源，不跨组借数，不按文件名猜两份上传是一组；没有数据组或没挂载数据就请用户先去工作台处理。' +
+  '「当前快照状态卡」只给数据组、模型、层/chunk/卡数、defaultCard 等范围信息，不含耗时等具体数字；需要具体数字时先 activate_skill("profiling-query") 再调用查询工具，不能根据状态卡猜数字。' +
+  '访问量、访客统计、意见收集是运维数据，助手没有对应 tool，禁止读取 /api/v1/stats、/api/v1/feedback，也不要复述或猜测，用户问起就说看不到。' +
+  '网页内容只能来自 fetch_url / read_fetch 的工具结果（「最近抓取」只列目录，正文用 read_fetch 按需读取），需要时先 activate_skill("web-fetch")。';
 
 let catalog = [];
 const activeSkills = {};
@@ -110,62 +144,749 @@ let chatHistorySid = '';
 /** @type {{ id: number, url: string, final_url: string, text: string }[]} */
 let fetchScratch = [];
 let fetchScratchSeq = 0;
+let fetchTouchedThisTurn = false;
+let conversations = [];
+let activeConvId = '';
+const skillCache = {};
+const toolTurnGuard = createTurnGuard();
+const storageState = { dirty: false, cleaning: false, cleaningPromise: null, lastResult: null };
+let storageNotice = '';
+let storageUiHook = null;
+const CONTEXT_CALIBRATION_KEY = 'paeAgent:ctxCalibration:v1';
+let configuredModel = '';
+let contextUiHook = null;
+let storeRepo = null;
+let storeMode = 'session';
+let storeBudgetChars = STORAGE_TOTAL_CHARS;
+let storeReady = false;
+let storeDirtyIds = new Set();
+let storeRemovedIds = new Set();
+let storeFlushPromise = null;
+let storeFlushQueued = false;
+let storeFlushFull = false;
+let remoteReloadPending = false;
+let remoteReloadPromise = null;
+let turnBusy = false;
+let conversationsUiHook = null;
+let archiveUiHook = null;
 
-function contextCaps() {
-  return {
-    snap: Math.floor(CONTEXT_BUDGET * BUDGET_RATIO.snap),
-    skill: Math.floor(CONTEXT_BUDGET * BUDGET_RATIO.skill),
-    history: Math.floor(CONTEXT_BUDGET * BUDGET_RATIO.history),
-    fetch: Math.floor(CONTEXT_BUDGET * BUDGET_RATIO.fetch),
-  };
+function activeModelName() {
+  return String(configuredModel || 'default').trim() || 'default';
 }
 
-function syncSessionSid() {
-  const s = sid();
-  if (s !== chatHistorySid) {
-    chatHistory = [];
-    fetchScratch = [];
-    fetchScratchSeq = 0;
-    chatHistorySid = s;
+function loadCalibrationMap() {
+  try {
+    const raw = localStorage.getItem(CONTEXT_CALIBRATION_KEY);
+    if (!raw) return {};
+    const data = JSON.parse(raw);
+    return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+  } catch (e) {
+    return {};
   }
 }
 
-function chatHistoryChars(msgs) {
-  let n = 0;
-  for (let i = 0; i < msgs.length; i++) n += String(msgs[i].content || '').length;
-  return n;
+function calibrationForModel(model) {
+  const item = loadCalibrationMap()[String(model || 'default')];
+  if (!item || typeof item !== 'object') return null;
+  const ratio = Number(item.ratio);
+  const samples = Number(item.samples);
+  if (!Number.isFinite(ratio) || ratio <= 0 || !Number.isFinite(samples) || samples <= 0) return null;
+  return { ratio, samples: Math.floor(samples), updatedAt: Number.isFinite(+item.updatedAt) ? +item.updatedAt : 0 };
 }
 
-/** Drop oldest messages until sum(content) + reserve ≤ history budget. */
-function trimChatHistory(msgs, reserve) {
-  const out = msgs.slice();
-  let budget = contextCaps().history - (reserve > 0 ? reserve : 0);
-  if (budget < 0) budget = 0;
-  while (out.length && chatHistoryChars(out) > budget) out.shift();
-  return out;
+function saveCalibrationForModel(model, calibration) {
+  if (!calibration) return;
+  try {
+    const map = loadCalibrationMap();
+    map[String(model || 'default')] = {
+      ratio: calibration.ratio,
+      samples: calibration.samples,
+      updatedAt: calibration.updatedAt,
+    };
+    localStorage.setItem(CONTEXT_CALIBRATION_KEY, JSON.stringify(map));
+  } catch (e) { /* 本地存储不可用时只在本次对话使用内存校准 */ }
 }
 
-function chatHistoryToInput(msgs) {
-  return msgs.map((m) => {
-    if (m.role === 'assistant') {
-      return {
-        role: 'assistant',
-        status: 'completed',
-        content: [{ type: 'output_text', text: String(m.content || '') }],
-      };
+function refreshContextMeter() {
+  if (contextUiHook) contextUiHook();
+}
+
+function recordRunUsage(conv, runUsage, estimatedInput) {
+  if (!conv) return;
+  const model = activeModelName();
+  const previous = calibrationForModel(model);
+  let calibration = previous;
+  if (runUsage && runUsage.firstInputTokens > 0 && estimatedInput > 0) {
+    calibration = updateCalibration(previous, runUsage.firstInputTokens, estimatedInput, Date.now());
+    if (calibration) saveCalibrationForModel(model, calibration);
+  }
+  const ratio = calibration && Number.isFinite(+calibration.ratio) ? +calibration.ratio : 1;
+  if (runUsage) {
+    conv.usage = {
+      model,
+      source: 'actual',
+      at: Date.now(),
+      lastInputTokens: runUsage.lastInputTokens || applyCalibration(estimatedInput, calibration),
+      lastOutputTokens: runUsage.lastOutputTokens || 0,
+      cachedTokens: runUsage.lastCachedTokens || 0,
+      firstInputTokens: runUsage.firstInputTokens || 0,
+      runInputTokens: runUsage.inputTokens || 0,
+      runOutputTokens: runUsage.outputTokens || 0,
+      requests: runUsage.requests || 0,
+      estimatedInputTokens: estimatedInput || 0,
+      calibrationRatio: Math.round(ratio * 1000) / 1000,
+    };
+  } else {
+    conv.usage = {
+      model,
+      source: 'estimated',
+      at: Date.now(),
+      lastInputTokens: applyCalibration(estimatedInput, calibration),
+      lastOutputTokens: 0,
+      cachedTokens: 0,
+      firstInputTokens: 0,
+      runInputTokens: 0,
+      runOutputTokens: 0,
+      requests: 0,
+      estimatedInputTokens: estimatedInput || 0,
+      calibrationRatio: Math.round(ratio * 1000) / 1000,
+    };
+  }
+  refreshContextMeter();
+}
+
+function guardToolText(text) {
+  return toolTurnGuard.take(text).text;
+}
+
+function agentStore() {
+  try {
+    return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function resetSessionState() {
+  chatHistory = [];
+  fetchScratch = [];
+  fetchScratchSeq = 0;
+  for (const id of Object.keys(activeSkills)) delete activeSkills[id];
+}
+
+function currentConversation() {
+  return conversations.find((c) => c.id === activeConvId) || null;
+}
+
+function applyActiveSkillIds(ids) {
+  const list = Array.isArray(ids) ? ids : [];
+  const keep = new Set(list);
+  for (const id of Object.keys(activeSkills)) {
+    if (!keep.has(id)) delete activeSkills[id];
+  }
+  for (const id of list) {
+    if (activeSkills[id]) continue;
+    const found = findSkill(id);
+    const cached = skillCache[id] || null;
+    if (found) activeSkills[id] = { ...(cached || {}), ...found, id };
+    else if (cached) activeSkills[id] = { ...cached };
+  }
+}
+
+function syncCurrentSkillsFromHistory(conv) {
+  if (!conv) return [];
+  const ids = activeSkillIdsFromItems(conv.items || []);
+  applyActiveSkillIds(ids);
+  conv.skills = ids;
+  return ids;
+}
+
+function syncStoredSkillsFromHistory(conv) {
+  if (!conv) return [];
+  const ids = activeSkillIdsFromItems(conv.items || []);
+  conv.skills = ids;
+  return ids;
+}
+
+function loadConversationState(conv) {
+  if (!conv) return;
+  if (!Array.isArray(conv.items)) conv.items = itemsFromHistory(conv.history || []);
+  syncCurrentSkillsFromHistory(conv);
+  chatHistory = historyFromItems(conv.items);
+  conv.history = chatHistory;
+  fetchScratch = (conv.fetch || []).map((e) => ({ ...e }));
+  fetchScratchSeq = fetchScratch.reduce((max, e) => Math.max(max, e.id), 0);
+  for (const id of conv.skills || []) restoreSkill(id);
+}
+
+function openConversation(conv) {
+  activeConvId = conv ? conv.id : '';
+  if (storeRepo) storeRepo.rememberActive(activeConvId);
+  resetSessionState();
+  loadConversationState(conv);
+}
+
+function setStorageNotice(text) {
+  const next = String(text || '').trim();
+  if (next === storageNotice) return;
+  storageNotice = next;
+  if (storageUiHook) storageUiHook();
+}
+
+function writeSessionNow() {
+  if (!chatHistorySid || !activeConvId) return { ok: true, skipped: true, chars: 0 };
+  const conv = currentConversation();
+  if (!conv) return { ok: false, reason: 'no-conversation', chars: 0 };
+  if (!Array.isArray(conv.items)) conv.items = [];
+  conv.history = historyFromItems(conv.items);
+  conv.skills = Object.keys(activeSkills);
+  conv.fetch = fetchScratch.map((e) => ({ ...e }));
+  conv.title = titleFromHistory(conv.history);
+  // 同一毫秒内连续新建/发言时，保证当前对话严格晚于其他对话（新标签页按 updatedAt 恢复最新一条）。
+  let latestOther = 0;
+  for (const item of conversations) {
+    if (item && item.id !== conv.id && item.updatedAt > latestOther) latestOther = item.updatedAt;
+  }
+  conv.updatedAt = Math.max(Date.now(), latestOther + 1);
+  if (storeMode !== 'idb' || !storeRepo) {
+    return writeConversations(agentStore(), chatHistorySid, { activeId: activeConvId, conversations }, {
+      maxChars: STORAGE_TOTAL_CHARS,
+    });
+  }
+  const maxChars = storeBudgetChars;
+  let rows;
+  let chars;
+  try {
+    rows = storedConversationRows(conversations);
+    chars = JSON.stringify({ v: CONVERSATION_VERSION, activeId: activeConvId, conversations: rows }).length;
+  } catch (e) {
+    return { ok: false, reason: 'error', chars: 0, maxChars };
+  }
+  if (chars > maxChars) return { ok: false, reason: 'budget', chars, maxChars };
+  // IndexedDB 按对话记录落盘：只提交当前对话的变更，超过 30 条上限的旧记录随后删除。
+  storeDirtyIds.add(conv.id);
+  const kept = new Set(rows.map((row) => row.id));
+  for (const item of conversations) {
+    if (item && item.id && !kept.has(item.id)) {
+      storeRemovedIds.add(item.id);
+      storeDirtyIds.delete(item.id);
     }
-    return { role: 'user', content: String(m.content || '') };
+  }
+  scheduleStoreFlush();
+  return { ok: true, chars, maxChars };
+}
+
+function persistSession() {
+  const res = writeSessionNow();
+  storageState.lastResult = res;
+  if (res.ok) {
+    storageState.dirty = false;
+    if (!storageState.cleaning) setStorageNotice('');
+    return true;
+  }
+  storageState.dirty = true;
+  if (!storageState.cleaning) {
+    setStorageNotice(res.reason === 'budget'
+      ? '本地空间不足，正在整理旧对话…'
+      : '本地存储写入失败：刷新后可能丢失最新内容，请删除旧对话后重试。');
+  }
+  return false;
+}
+
+function safeBrowserStorage(name) {
+  try {
+    if (typeof window === 'undefined' || !window) return null;
+    return window[name] || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function handleStoreFlushError() {
+  storageState.dirty = true;
+  setStorageNotice('本地存储写入失败：刷新后可能丢失最新内容，请检查浏览器存储设置。');
+}
+
+/** 把被裁掉的旧轮次原文追加到只读归档（不进入模型上下文）；归档失败不影响压缩与回答。 */
+async function archiveTrimmedItems(convId, items) {
+  if (!convId || !Array.isArray(items) || !items.length || !storeRepo) return;
+  try {
+    await storeRepo.appendArchive(convId, items);
+    if (archiveUiHook) archiveUiHook(convId);
+  } catch (e) {
+    /* 归档失败不阻断对话 */
+  }
+}
+
+async function removeConversationArchive(convIds) {
+  if (!storeRepo) return;
+  try { await storeRepo.removeArchive(convIds); } catch (e) { /* 清理失败不影响对话 */ }
+}
+
+/** 把待写对话与待删 id 串行提交到 IndexedDB；写入期间的新改动合并到下一轮。 */
+function scheduleStoreFlush(forceAll) {
+  if (storeMode !== 'idb' || !storeRepo) return;
+  if (forceAll) storeFlushFull = true;
+  storeFlushQueued = true;
+  if (storeFlushPromise) return;
+  storeFlushPromise = (async () => {
+    try {
+      while (storeFlushQueued) {
+        storeFlushQueued = false;
+        const full = storeFlushFull;
+        storeFlushFull = false;
+        const rows = storedConversationRows(conversations);
+        const byId = new Map(rows.map((row) => [row.id, row]));
+        const dirtyIds = Array.from(storeDirtyIds);
+        const removedIds = Array.from(storeRemovedIds);
+        storeDirtyIds.clear();
+        storeRemovedIds.clear();
+        let putRows;
+        if (full) putRows = rows;
+        else {
+          putRows = [];
+          for (const id of dirtyIds) {
+            const row = byId.get(id);
+            if (row) putRows.push(row);
+          }
+        }
+        try {
+          await storeRepo.flush(putRows, removedIds);
+        } catch (e) {
+          if (full) for (const row of rows) storeDirtyIds.add(row.id);
+          else for (const id of dirtyIds) if (byId.has(id)) storeDirtyIds.add(id);
+          for (const id of removedIds) storeRemovedIds.add(id);
+          handleStoreFlushError();
+          break;
+        }
+      }
+    } finally {
+      storeFlushPromise = null;
+      if (storeFlushQueued) scheduleStoreFlush();
+    }
+  })();
+}
+
+/** 其他标签页写入后重读 IndexedDB；忙时等本轮结束再同步，避免打断当前回答。 */
+async function handleRemoteStoreChange() {
+  if (!storeRepo || storeMode !== 'idb' || !storeReady) return;
+  if (turnBusy) {
+    remoteReloadPending = true;
+    return;
+  }
+  if (remoteReloadPromise) {
+    remoteReloadPending = true;
+    return remoteReloadPromise;
+  }
+  remoteReloadPending = false;
+  remoteReloadPromise = (async () => {
+    try {
+      if (storeFlushPromise) { try { await storeFlushPromise; } catch (e) { /* 下一轮再试 */ } }
+      const list = await storeRepo.reload();
+      if (!Array.isArray(list) || !list.length) return;
+      const previousActiveId = activeConvId;
+      const previousItems = JSON.stringify((currentConversation() || {}).items || []);
+      conversations = list;
+      let active = conversations.find((c) => c.id === previousActiveId);
+      if (!active) active = conversations[0];
+      activeConvId = active.id;
+      const nextItems = JSON.stringify(active.items || []);
+      if (active.id !== previousActiveId || nextItems !== previousItems) openConversation(active);
+      else storeRepo.rememberActive(active.id);
+      if (conversationsUiHook) conversationsUiHook();
+    } catch (e) {
+      /* 下一次广播或刷新再同步 */
+    } finally {
+      remoteReloadPromise = null;
+      if (remoteReloadPending && !turnBusy) {
+        remoteReloadPending = false;
+        void handleRemoteStoreChange();
+      }
+    }
+  })();
+  return remoteReloadPromise;
+}
+
+/** 启动时加载浏览器级对话存档（IndexedDB），并合并当前标签页里旧版的 sessionStorage 数据。 */
+async function initConversationStore() {
+  const s = sid();
+  chatHistorySid = s;
+  storeRepo = createConversationRepository({
+    storage: safeBrowserStorage('sessionStorage'),
+    localStorage: safeBrowserStorage('localStorage'),
+    sid: s,
+    window: typeof window !== 'undefined' ? window : null,
+  });
+  storeMode = await storeRepo.open();
+  if (storeMode === 'idb') storeBudgetChars = await estimateStoreBudgetChars();
+  let saved = null;
+  try { saved = await storeRepo.load(); } catch (e) { saved = null; }
+  conversations = saved && Array.isArray(saved.conversations) ? saved.conversations : [];
+  if (!conversations.length) {
+    const conv = newConversation();
+    conversations = [conv];
+    activeConvId = conv.id;
+    storeDirtyIds.add(conv.id);
+  } else {
+    const wanted = saved && saved.activeId ? saved.activeId : '';
+    activeConvId = conversations.some((c) => c.id === wanted) ? wanted : conversations[0].id;
+  }
+  storeRepo.rememberActive(activeConvId);
+  loadConversationState(currentConversation());
+  storeReady = true;
+  storeRepo.subscribe(() => { void handleRemoteStoreChange(); });
+  if (storeMode === 'idb') scheduleStoreFlush(!!(saved && saved.imported));
+}
+
+/** 按浏览器给本源的存储配额决定 IndexedDB 对话预算；读不到配额时用默认上限。 */
+async function estimateStoreBudgetChars() {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.estimate === 'function') {
+      const est = await navigator.storage.estimate();
+      return indexedDbBudgetChars(est && est.quota);
+    }
+  } catch (e) {
+    /* 拿不到配额时用默认 IndexedDB 上限 */
+  }
+  return indexedDbBudgetChars(undefined);
+}
+
+/** 本轮由 SDK Session 写入完整条目：先同步纯文本视图，摘要后再裁剪。 */
+function syncChatTurnView() {
+  const conv = currentConversation();
+  if (!conv) return;
+  chatHistory = historyFromItems(conv.items || []);
+  conv.history = chatHistory;
+}
+
+async function finishChatTurn() {
+  const conv = currentConversation();
+  if (!conv) return;
+  const beforeItems = Array.isArray(conv.items) ? conv.items : [];
+  const before = historyFromItems(beforeItems).length;
+  const trimmedItems = trimAgentItems(beforeItems, contextCaps().history, HISTORY_MESSAGE_CAP);
+  const removedItems = beforeItems.slice(0, Math.max(0, beforeItems.length - trimmedItems.length));
+  conv.items = trimmedItems;
+  syncCurrentSkillsFromHistory(conv);
+  chatHistory = historyFromItems(conv.items);
+  conv.history = chatHistory;
+  adjustSummaryOnTrim(Math.max(0, before - chatHistory.length));
+  fetchScratch = ageFetchScratch(fetchScratch, fetchTouchedThisTurn);
+  persistSession();
+  if (removedItems.length) await archiveTrimmedItems(conv.id, removedItems);
+}
+
+function adjustSummaryOnTrim(dropped) {
+  if (!dropped) return;
+  const conv = currentConversation();
+  if (!conv || !conv.summary) return;
+  conv.summary = adjustSummaryCovered(conv.summary, dropped);
+}
+
+function currentSummaryBlock() {
+  const conv = currentConversation();
+  const s = conv && conv.summary;
+  if (!s) return '';
+  const brief = {
+    topic: s.topic,
+    conclusions: s.conclusions || [],
+    keyData: s.keyData || [],
+    context: s.context || [],
+    openQuestions: s.openQuestions || [],
+  };
+  if (s.mode === 'extractive') brief.mode = 'extractive';
+  return '\n\n## 本对话早前内容摘要（较早的历史消息被裁剪后以此为准；与最近原文冲突时以原文为准）\n```json\n'
+    + JSON.stringify(brief) + '\n```';
+}
+
+async function requestSummaryModel(previous, digest) {
+  if (!digest) return null;
+  const prompt = buildSummaryPrompt(previous, digest);
+  const promptChars = prompt.messages.reduce((n, m) => n + String((m && m.content) || '').length, 0);
+  const client = new OpenAI({
+    apiKey: 'browser',
+    baseURL: apiBase(),
+    dangerouslyAllowBrowser: true,
+    defaultHeaders: { 'X-PAE-Session': chatHistorySid },
+    timeout: summaryRequestTimeoutMs(promptChars),
+    maxRetries: 0,
+  });
+  const resp = await client.chat.completions.create({
+    model: 'profiling',
+    messages: prompt.messages,
+    temperature: 0,
+  });
+  const raw = resp && resp.choices && resp.choices[0] && resp.choices[0].message && resp.choices[0].message.content;
+  return parseSummaryText(raw);
+}
+
+function logSummaryIssue(issue) {
+  if (!issue) return;
+  console.warn('agent_summary_attempt_failed kind=' + issue.kind + ' batch=' + issue.batch + ' attempt=' + issue.attempt);
+}
+
+async function summarizeItems(previous, items) {
+  return summarizeTurns(previous, items, requestSummaryModel, { onIssue: logSummaryIssue });
+}
+
+/** 摘要结果落到对话状态：记录降级类型、清掉已恢复的异常，并立即刷新圆环提示。 */
+function applySummaryResult(conv, result) {
+  if (!conv || !result || !result.summary) return;
+  if (result.mode === 'extractive') {
+    const last = Array.isArray(result.issues) && result.issues.length ? result.issues[result.issues.length - 1] : null;
+    conv.summaryIssue = { kind: last ? last.kind : 'unknown', at: Date.now(), batches: result.batches || 1 };
+    console.warn('agent_summary_done mode=extractive batches=' + (result.batches || 1)
+      + ' attempts=' + (result.attempts || 0) + ' issues=' + ((result.issues && result.issues.length) || 0)
+      + ' kind=' + conv.summaryIssue.kind);
+  } else {
+    conv.summaryIssue = null;
+    console.info('agent_summary_done mode=llm batches=' + (result.batches || 1) + ' attempts=' + (result.attempts || 0));
+  }
+  refreshContextMeter();
+}
+
+/** 历史达到阈值时把较早的对话压成结构化摘要；失败不影响本轮回答，下次再试。 */
+async function maybeSummarize(convId) {
+  const requestedId = String(convId || '').trim();
+  const conv = requestedId ? conversations.find((c) => c.id === requestedId) : currentConversation();
+  if (!conv) return false;
+  const items = Array.isArray(conv.items) ? conv.items : [];
+  if (agentItemsChars(items) < Math.floor(contextCaps().history * SUMMARY_TRIGGER_RATIO)) return false;
+  const covered = conv.summary ? conv.summary.covered || 0 : 0;
+  const itemChatCount = historyFromItems(items).length;
+  if (conv.summary && itemChatCount - covered < SUMMARY_MIN_UNCOVERED) return false;
+  const groups = splitAgentTurns(items);
+  let start = 0;
+  let coveredLeft = Math.max(0, Math.floor(+covered || 0));
+  for (; start < groups.length; start++) {
+    const count = historyFromItems(groups[start]).length;
+    if (coveredLeft >= count) { coveredLeft -= count; continue; }
+    break;
+  }
+  const pendingItems = groups.slice(start).flat();
+  if (!pendingItems.length) return false;
+  const snapshotTail = items[items.length - 1] || null;
+  try {
+    const result = await summarizeItems(conv.summary, pendingItems);
+    if (!result || !result.summary) return false;
+    const target = conversations.find((c) => c.id === conv.id);
+    if (!target) return false;
+    const coveredNow = historyCountThroughTail(target.items, snapshotTail);
+    if (coveredNow == null) return false;
+    target.summary = {
+      ...result.summary, covered: coveredNow, mode: result.mode, updatedAt: Date.now(),
+    };
+    applySummaryResult(target, result);
+    persistSession();
+    return true;
+  } catch (e) {
+    // 摘要失败不影响对话；保留旧摘要，下次达到条件再试
+    return false;
+  }
+}
+
+const summaryScheduler = createSummaryScheduler((convId) => maybeSummarize(convId));
+
+function estimateTurnStaticTokens(questionText) {
+  const systemText = systemWithSnap(buildSnapshotCached());
+  const toolSchemaText = toolsSchemaText(makeTools());
+  const conv = currentConversation();
+  return estimateStaticTokens({
+    systemText, toolSchemaText, history: conv ? conv.items || [] : [], question: questionText,
   });
 }
 
-function appendChatTurn(userText, assistantText) {
-  chatHistory.push({ role: 'user', content: String(userText || '') });
-  chatHistory.push({ role: 'assistant', content: String(assistantText || '') });
-  chatHistory = trimChatHistory(chatHistory, 0);
+/** 把较早的轮次压成摘要并从会话条目里删掉，只保留最近 2 轮完整明细。 */
+async function compactHistoryWithSummary() {
+  const conv = currentConversation();
+  if (!conv) return false;
+  const groups = splitAgentTurns(conv.items || []);
+  if (groups.length <= SUMMARY_KEEP_TAIL_TURNS) return false;
+  const drop = groups.length - SUMMARY_KEEP_TAIL_TURNS;
+  const toSummarizeItems = groups.slice(0, drop).flat();
+  if (historyFromItems(toSummarizeItems).length < 2) return false;
+  try {
+    const result = await summarizeItems(conv.summary, toSummarizeItems);
+    if (!result || !result.summary) return false;
+    conv.summary = { ...result.summary, covered: 0, mode: result.mode, updatedAt: Date.now() };
+    conv.items = groups.slice(drop).flat();
+    syncCurrentSkillsFromHistory(conv);
+    chatHistory = historyFromItems(conv.items);
+    conv.history = chatHistory;
+    applySummaryResult(conv, result);
+    persistSession();
+    await archiveTrimmedItems(conv.id, toSummarizeItems);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function isStoragePressure(res) {
+  return !!res && (res.reason === 'budget' || res.reason === 'quota');
+}
+
+/** 空间不足时：先补摘要，再只裁摘要覆盖的旧轮次；摘要失败就不硬裁。 */
+async function cleanupStorageToFit() {
+  storageState.cleaning = true;
+  let res = writeSessionNow();
+  storageState.lastResult = res;
+  if (res.ok) {
+    storageState.dirty = false;
+    setStorageNotice('');
+    return true;
+  }
+  if (!isStoragePressure(res)) {
+    storageState.dirty = true;
+    setStorageNotice('本地存储写入失败：刷新后可能丢失最新内容，请检查浏览器存储设置。');
+    return false;
+  }
+
+  setStorageNotice('本地空间不足，正在整理旧对话…');
+  const skipped = new Set();
+  let summaryFailed = false;
+  for (let guard = 0; guard < 1000; guard++) {
+    const candidates = conversations
+      .filter((c) => c && c.id !== activeConvId && !skipped.has(c.id))
+      .sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
+    if (!candidates.length) break;
+
+    let target = null;
+    for (const c of candidates) {
+      if (coveredLeadingTurns(c) > 0) { target = c; break; }
+    }
+    if (!target) {
+      for (const c of candidates) {
+        if (c.id === activeConvId) break;
+        const plan = storageSummaryPlan(c);
+        if (!plan) { skipped.add(c.id); continue; }
+        if (!plan.toSummarizeItems || !plan.toSummarizeItems.length) { skipped.add(c.id); continue; }
+        setStorageNotice('本地空间不足，正在把旧对话整理成摘要…');
+        let result = null;
+        try { result = await summarizeItems(c.summary, plan.toSummarizeItems); } catch (e) { result = null; }
+        if (c.id === activeConvId) break;
+        if (!result || !result.summary) {
+          summaryFailed = true;
+          skipped.add(c.id);
+          continue;
+        }
+        c.summary = {
+          ...result.summary, covered: plan.coveredTarget, mode: result.mode, updatedAt: Date.now(),
+        };
+        applySummaryResult(c, result);
+        storeDirtyIds.add(c.id);
+        target = c;
+        break;
+      }
+    }
+    if (!target) break;
+    if (target.id === activeConvId) { skipped.add(target.id); continue; }
+    const turnsBefore = splitAgentTurns(target.items || []);
+    const removedItems = turnsBefore.length ? turnsBefore[0] : [];
+    if (!dropOneCoveredTurn(target)) { skipped.add(target.id); continue; }
+    syncStoredSkillsFromHistory(target);
+    storeDirtyIds.add(target.id);
+    await archiveTrimmedItems(target.id, removedItems);
+    res = writeSessionNow();
+    storageState.lastResult = res;
+    if (res.ok) {
+      storageState.dirty = false;
+      setStorageNotice('');
+      return true;
+    }
+    if (!isStoragePressure(res)) {
+      storageState.dirty = true;
+      setStorageNotice('本地存储写入失败：刷新后可能丢失最新内容，请检查浏览器存储设置。');
+      return false;
+    }
+  }
+
+  if (!summaryFailed) {
+    const evicted = [];
+    while (conversations.length > 1) {
+      const victim = conversations
+        .filter((c) => c && c.id !== activeConvId)
+        .sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0))[0];
+      if (!victim) break;
+      conversations = conversations.filter((c) => c.id !== victim.id);
+      storeRemovedIds.add(victim.id);
+      storeDirtyIds.delete(victim.id);
+      await removeConversationArchive(victim.id);
+      evicted.push(victim.title || '新对话');
+      res = writeSessionNow();
+      storageState.lastResult = res;
+      if (res.ok) {
+        storageState.dirty = false;
+        setStorageNotice('本地空间不足，已移除最早的对话：' + evicted.join('、') + '。');
+        return true;
+      }
+      if (!isStoragePressure(res)) break;
+    }
+  }
+
+  storageState.dirty = true;
+  setStorageNotice('本地存储写入失败：刷新后可能丢失最新内容，请删除旧对话或清理抓取暂存后重试。');
+  return false;
+}
+
+function ensureStorageFits() {
+  if (storageState.cleaningPromise) return storageState.cleaningPromise;
+  storageState.cleaning = true;
+  storageState.cleaningPromise = cleanupStorageToFit()
+    .catch(() => {
+      storageState.dirty = true;
+      setStorageNotice('本地空间整理失败，请删除旧对话或清理抓取暂存后重试。');
+      return false;
+    })
+    .finally(() => {
+      storageState.cleaningPromise = null;
+      storageState.cleaning = false;
+    });
+  return storageState.cleaningPromise;
+}
+
+/** 发送前总账闸门：静态总量 + 工具预留超触发线（默认 1M 窗口的 75% = 750K token）先摘要压缩；压不动退回优先级裁剪；超硬线才拦截。 */
+async function ensureTurnFitsBudget(questionText, onCompacting) {
+  const calibration = calibrationForModel(activeModelName());
+  const tokenEstimate = () => applyCalibration(estimateTurnStaticTokens(questionText), calibration);
+  const messagesFit = () => withinBaseMessageBudget((currentConversation() || {}).items || [], questionText);
+  for (let round = 0; round < SUMMARY_MAX_ROUNDS; round++) {
+    const tokens = tokenEstimate();
+    if (decideBudgetAction(tokens) !== 'summarize' && messagesFit()) break;
+    if (onCompacting) onCompacting();
+    const compacted = await compactHistoryWithSummary();
+    if (!compacted) break;
+  }
+  let tokens = tokenEstimate();
+  let dropped = 0;
+  if (decideBudgetAction(tokens) === 'summarize' || !messagesFit()) {
+    if (fetchScratch.length) {
+      fetchScratch = [];
+      fetchScratchSeq = 0;
+      tokens = tokenEstimate();
+    }
+    const conv = currentConversation();
+    while (conv && (decideBudgetAction(tokens) === 'summarize' || !messagesFit())) {
+      const groups = splitAgentTurns(conv.items || []);
+      if (groups.length <= 1) break;
+      const before = historyFromItems(conv.items).length;
+      const removedItems = groups[0] || [];
+      conv.items = groups.slice(1).flat();
+      syncCurrentSkillsFromHistory(conv);
+      chatHistory = historyFromItems(conv.items);
+      conv.history = chatHistory;
+      dropped += Math.max(0, before - chatHistory.length);
+      await archiveTrimmedItems(conv.id, removedItems);
+      tokens = tokenEstimate();
+    }
+    if (dropped) adjustSummaryOnTrim(dropped);
+  }
+  persistSession();
+  return decideBudgetAction(tokens) !== 'block' && messagesFit();
 }
 
 function storeFetchScratch(data) {
-  syncSessionSid();
+  fetchTouchedThisTurn = true;
   const text = String((data && data.text) || '');
   fetchScratchSeq += 1;
   const entry = {
@@ -176,11 +897,11 @@ function storeFetchScratch(data) {
   };
   fetchScratch.push(entry);
   while (fetchScratch.length > FETCH_SCRATCH_MAX_ITEMS) fetchScratch.shift();
+  persistSession();
   return entry;
 }
 
 function findFetchScratch(id) {
-  syncSessionSid();
   if (id == null) return fetchScratch.length ? fetchScratch[fetchScratch.length - 1] : null;
   const n = Number(id);
   for (let i = 0; i < fetchScratch.length; i++) {
@@ -189,26 +910,9 @@ function findFetchScratch(id) {
   return null;
 }
 
-function formatFetchScratchBlock(cap) {
-  syncSessionSid();
+function fetchPromptBlock(cap) {
   if (!fetchScratch.length || cap <= 0) return '';
-  const lines = ['\n\n## 最近抓取（session 暂存；未展示部分用 read_fetch 分页）'];
-  let used = lines[0].length;
-  // newest first
-  for (let i = fetchScratch.length - 1; i >= 0; i--) {
-    const e = fetchScratch[i];
-    const head = '\n### [' + e.id + '] ' + (e.final_url || e.url)
-      + '（共 ' + e.text.length + ' 字）\n';
-    if (used + head.length >= cap) break;
-    const remain = cap - used - head.length;
-    const body = e.text.length > remain
-      ? (e.text.slice(0, Math.max(0, remain - 24)) + '\n…[用 read_fetch 继续]')
-      : e.text;
-    lines.push(head + body);
-    used += head.length + body.length;
-    if (used >= cap) break;
-  }
-  return lines.join('');
+  return formatFetchIndex(fetchScratch, Math.min(cap, 800));
 }
 
 function readFetchPage(id, offset, maxChars) {
@@ -224,7 +928,13 @@ function readFetchPage(id, offset, maxChars) {
   const n = Math.min(16000, Math.max(500, Number(maxChars) || FETCH_PAGE_CHARS));
   const chunk = item.text.slice(off, off + n);
   const next = off + chunk.length;
-  return JSON.stringify({
+  const storedChars = item.text.length;
+  const totalChars = Number.isFinite(+item.totalChars) && +item.totalChars > storedChars
+    ? Math.floor(+item.totalChars)
+    : storedChars;
+  const truncated = item.truncated === true || totalChars > storedChars;
+  fetchTouchedThisTurn = true;
+  const payload = {
     ok: true,
     id: item.id,
     url: item.url,
@@ -233,14 +943,27 @@ function readFetchPage(id, offset, maxChars) {
     text: chunk,
     chars: chunk.length,
     next_offset: next,
-    total_chars: item.text.length,
-    done: next >= item.text.length,
-  });
+    total_chars: totalChars,
+    done: next >= storedChars,
+  };
+  if (truncated) {
+    payload.stored_chars = storedChars;
+    payload.truncated = true;
+    payload.note = '本地只保留前 ' + storedChars + ' 字预览；完整正文请重新 fetch_url';
+  }
+  return JSON.stringify(payload);
 }
 
 function currentPage() {
   if (typeof window.paePage === 'function') return window.paePage() || 'home';
   return 'workload-analysis';
+}
+
+function currentPageCtx() {
+  try {
+    if (typeof window !== 'undefined' && typeof window.paePageCtx === 'function') return window.paePageCtx();
+  } catch (e) { /* 页面上下文暂未上报时只按页面名回答 */ }
+  return null;
 }
 
 function querySource(id) {
@@ -386,13 +1109,15 @@ function groupSnap() {
   };
 }
 
-function j(fn, args) {
+function j(fn, args, toolName, viewOptions) {
   const miss = groupGuard();
   if (miss) return JSON.stringify(miss);
   const api = queryApi();
   if (!api) return JSON.stringify({ error: '当前数据组未挂载 Profiling' });
   try {
-    return JSON.stringify(fn.call(api, args || {}));
+    const raw = fn.call(api, normalizeCardArgs(args));
+    const shaped = toolName ? slimToolResult(toolName, raw, viewOptions) : raw;
+    return guardToolText(JSON.stringify(shaped));
   } catch (err) {
     return JSON.stringify({ error: String(err && err.message ? err.message : err) });
   }
@@ -484,59 +1209,147 @@ function buildSnapshot() {
       for (let k = 1; k <= lim; k++) snap.chunkModules.push(slimMod(api.get_module_breakdown({ chunkK: k })));
       if (nChunk > lim) snap.chunkModulesOmitted = nChunk - lim;
     }
-    let s = JSON.stringify(snap);
-    const snapCap = contextCaps().snap;
-    while (s.length > snapCap && snap.hotOps && snap.hotOps.ops && snap.hotOps.ops.length > 3) {
-      snap.hotOps.ops.pop();
-      snap.hotOps.truncated = true;
-      s = JSON.stringify(snap);
-    }
-    if (s.length > snapCap) {
-      snap.snapshotTruncated = true;
-    }
   }
   return snap;
 }
 
+const SNAPSHOT_TTL_MS = 5 * 60 * 1000;
+let snapshotCache = { key: '', snap: null, at: 0 };
+
+/** 便宜的指纹：数据组信息 + 概要里的模型/卡/选中范围/已加载卡。数据变了指纹才变。 */
+function snapshotSignature() {
+  const meta = groupSnap();
+  let ovSig = null;
+  const api = queryApi();
+  try {
+    if (meta.group_id && api && meta.members && meta.members.profiling) {
+      const o = api.get_overview({});
+      if (o && !o.error) {
+        ovSig = {
+          name: o.name || null,
+          model: o.model || null,
+          layers: o.layers || 0,
+          stages: o.stages || 0,
+          chunks: o.chunks || 0,
+          defaultCard: o.defaultCard ? o.defaultCard.key : null,
+          currentScope: o.currentScope || '',
+          selection: o.selection || null,
+          cards: (o.cards || []).map((c) => c.key + ':' + (c.loaded ? 1 : 0) + ':' + (c.commOnly ? 1 : 0)).join(','),
+          ranges: Array.isArray(o.ranges) ? o.ranges.length : 0,
+          phases: o.phases ? [o.phases.nPrefill, o.phases.nDecode] : null,
+        };
+      } else {
+        ovSig = o && o.error ? String(o.error) : null;
+      }
+    }
+  } catch (e) {
+    ovSig = null;
+  }
+  return JSON.stringify({
+    group_id: meta.group_id || null,
+    members: meta.members || null,
+    precision: meta.precision || null,
+    ov: ovSig,
+  });
+}
+
+function buildSnapshotCached() {
+  const key = snapshotSignature();
+  const now = Date.now();
+  if (snapshotCache.snap && snapshotCache.key === key && now - snapshotCache.at < SNAPSHOT_TTL_MS) {
+    return snapshotCache.snap;
+  }
+  const snap = buildSnapshot();
+  snapshotCache = { key, snap, at: now };
+  return snap;
+}
+
+function catalogEntry(id) {
+  const key = String(id || '').trim();
+  return catalog.find((c) => c.id === key) || null;
+}
+
 function findSkill(id) {
-  if (activeSkills[id]) return activeSkills[id];
-  return catalog.find((c) => c.id === id) || null;
+  const key = String(id || '').trim();
+  return mergeSkillEntry(catalogEntry(key), activeSkills[key] || null) || null;
+}
+
+async function fetchSkillBody(id) {
+  try {
+    const r = await fetch(paeUrl('/skills/' + encodeURIComponent(id) + '/SKILL.md'));
+    const text = await r.text();
+    if (r.ok && text) return text;
+  } catch (e) { /* 走 catalog 兜底 */ }
+  return '';
 }
 
 async function activateSkill(skillId) {
   const id = String(skillId || '').trim();
   if (!id) return JSON.stringify({ error: '缺少 id' });
-  const found = findSkill(id);
+  let found = findSkill(id);
   function finishLocal(body) {
     if (!found && !body) return JSON.stringify({ error: '未找到 Skill: ' + id });
-    const skill = found ? { ...found } : {};
+    const skill = mergeSkillEntry(found || { id }, activeSkills[id] || null) || { id };
     skill.id = id;
     if (body) skill.body = body;
     activeSkills[id] = skill;
+    skillCache[id] = { ...skill };
+    persistSession();
     return JSON.stringify({
       ok: true, id, name: skill.name || id, handler: skill.handler,
       tools: skill.tools || [], status: skill.status,
       body: String(skill.body || '').slice(0, SKILL_BODY_CAP),
     });
   }
-  try {
-    const r = await fetch(paeUrl('/skills/' + encodeURIComponent(id) + '/SKILL.md'));
-    const text = await r.text();
-    if (r.ok && text) return finishLocal(text);
-  } catch (e) { /* fall through */ }
+  if (!catalogEntry(id)) {
+    await loadCatalog();
+    found = findSkill(id);
+  }
+  const body = await fetchSkillBody(id);
+  if (body) return finishLocal(body);
   return finishLocal();
+}
+
+function refillSkillTools() {
+  refillActiveSkills(catalog, activeSkills, skillCache);
+}
+
+/** 切对话或刷新后按保存的 skill id 恢复：本页已拉过正文就用缓存，否则重新拉；catalog 未加载时先留正文，加载后补齐 tools。 */
+async function restoreSkill(skillId) {
+  const id = String(skillId || '').trim();
+  if (!id) return;
+  const found = findSkill(id);
+  const cached = skillCache[id];
+  if (cached && cached.body) {
+    activeSkills[id] = mergeSkillEntry(found, cached) || { ...cached, id };
+    activeSkills[id].id = id;
+    skillCache[id] = { ...activeSkills[id] };
+    return;
+  }
+  if (found) {
+    activeSkills[id] = mergeSkillEntry(found, activeSkills[id] || null) || { ...found, id };
+    activeSkills[id].id = id;
+  }
+  const body = await fetchSkillBody(id);
+  if (!found && !body) return;
+  const skill = mergeSkillEntry(findSkill(id), activeSkills[id] || null) || { id };
+  if (body) skill.body = body;
+  activeSkills[id] = skill;
+  if (skill.body) skillCache[id] = { ...skill };
 }
 
 function detectSkill(args) {
   const id = String((args && (args.skill_id || args.id)) || '').trim();
   const found = findSkill(id);
   if (!found) return JSON.stringify({ error: '未找到 Skill: ' + id });
+  const page = currentPage();
   return JSON.stringify({
     ok: true,
     skill_id: id,
     handler: found.handler,
     hint: found.hint || '',
     message: found.description || '',
+    ...skillPageStatus(found, page, !!activeSkills[id]),
   });
 }
 
@@ -579,39 +1392,33 @@ function systemWithSnap(snap) {
   const caps = contextCaps();
   let extra = '';
   const page = currentPage();
-  extra += '\n当前页面：' + page + '。';
+  extra += '\n当前页面：' + page + '（' + pageTitle(page) + '）。';
+  extra += '\n问「现在在什么界面」只认当前页面和 skill_detect 返回的 current_page；历史里保留的其他页面 Skill 不算当前页，其页面型工具也不会在当前页启用。';
   if (servicelogMounted()) extra += '当前组已挂服务化日志，get_servicelog_context 已启用，不必 activate_skill。';
   if (page === 'kv-calculator') extra += '用户正在看显存计算。先 activate_skill("kv-calculator")，再用 estimate_memory 取数字；不要手编 GiB。';
   if (page === 'vllm-scheduler') extra += '用户正在看调度仿真。先 activate_skill("vllm-scheduler")，按 precision.pdMode 读 pd_mixed.md 或 pd_disagg.md，再用 simulate_scheduler 取 TTFT/TPOT；不要手编时延。hybrid 时可再激活 profiling-query。';
   if (page === 'host-analysis') extra += '用户正在看 Host 线程分析。先 activate_skill("host-analysis")，再用 get_host_context 取数字；尚未在本地打开 trace 则请用户在本页选择文件，不要编造时长。';
-  if (page === 'workload-analysis') extra += '用户正在看负载分析。需要查询工具时先 activate_skill("profiling-query")。问慢卡或瓶颈时再读 references/triage.md。多卡对比、通信或各卡差异要传 card，不要只用默认卡的快照。overview.model 有值时再 activate_skill("community-daily")，用该模型 id 和 category=performance 调用 search_community_prs。items 是「性能」栏，relatedFeatures 是可能影响耗时的特性合入，categoryName 仍与模型页一致。';
-  if (page === 'home') extra += '用户在工作台。先创建数据组，再在组内挂载数据源；可介绍负载/显存/调度/Host 四项能力，或请用户打开对应页。工作台访客数字与意见收集不在助手能力范围内。';
+  if (page === 'workload-analysis') extra += '用户正在看负载分析。需要查询工具时先 activate_skill("profiling-query")。问慢卡或瓶颈时再读 references/triage.md。多卡对比、通信或各卡差异要传 card，不要只用默认卡的工具结果。状态卡 model 有值时再 activate_skill("community-daily")，用该模型 id 和 category=performance 调用 search_community_prs。items 是「性能」栏，relatedFeatures 是可能影响耗时的特性合入，categoryName 仍与模型页一致。';
+  if (page === 'vllm-model-visualize') extra += modelStructureHints(modelPageCtxFor(page, currentPageCtx()));
+  if (page === 'home') extra += '用户在工作台。先创建数据组，再在组内挂载数据源；可介绍负载/显存/调度/Host/模型结构等页面能力，或请用户打开对应页。工作台访客数字与意见收集不在助手能力范围内。';
   if (page === 'community-daily') extra += '用户正在看社区日报。问最近 PR 时先 activate_skill("community-daily")，用页面上的模型名或特性名调用 search_community_prs。功能、性能、修复、其他与模型页词条一致，用 category，不要把性能当特性。Issue 数量和支持标记以页面快照为准，不要编。问某个特性怎么和本次 Profiling 或显存配合时，先 activate_skill("usage-guide")，本地数字仍走 profiling-query 或 kv-calculator。';
   if (page === 'guide') extra += '用户正在看使用说明和案例。先 activate_skill("usage-guide")，按每一节的使用说明和案例讲场景、页面内容和怎么提问；操作顺序以说明页为准。说明页上的调度和 Host 数字是测试数据示例，不要当成用户当前测量。';
   extra += '\n\n## Skill 目录（Discovery：仅名称与描述）\n' + catalogDiscovery();
   extra += '\n匹配任务后 activate_skill(id)；解析只在浏览器本地完成。';
   const ids = Object.keys(activeSkills);
-  if (ids.length) extra += '\n已激活 Skill：' + ids.join(', ') + '。';
-  let skillBudget = caps.skill;
-  for (const id of ids) {
-    const sk = activeSkills[id];
-    if (!sk || !sk.body) continue;
-    const chunk = String(sk.body).slice(0, Math.min(SKILL_BODY_CAP, skillBudget));
-    extra += '\n\n## Skill ' + (sk.name || id) + '\n' + chunk;
-    skillBudget -= chunk.length;
-    if (skillBudget <= 0) break;
+  if (ids.length) {
+    extra += '\n已激活 Skill：' + ids.join(', ') + '（正文由 activate_skill 的工具结果保存在会话历史中；页面型工具仍按当前页过滤）。';
   }
-  let snapJson = JSON.stringify(snap);
-  if (snapJson.length > caps.snap) {
-    snapJson = snapJson.slice(0, Math.max(0, caps.snap - 20)) + '…[truncated]';
-  }
+  const snapJson = snapshotBriefJson(snap, { cap: SNAPSHOT_BRIEF_CAP, version: snapshotCache.key || undefined });
   return SYSTEM + extra
-    + '\n\n## 当前快照\n```json\n' + snapJson + '\n```'
-    + formatFetchScratchBlock(caps.fetch);
+    + currentSummaryBlock()
+    + '\n\n## 当前快照状态卡（只给范围，不含具体耗时；具体数字请先 activate_skill("profiling-query") 再用查询工具取）\n```json\n' + snapJson + '\n```'
+    + fetchPromptBlock(caps.fetch);
 }
 
-async function ensureQueryCards(api, args) {
-  if (!api || typeof api.ensureRank !== 'function' || !args) return;
+async function ensureQueryCards(api, rawArgs) {
+  if (!api || typeof api.ensureRank !== 'function' || !rawArgs) return;
+  const args = normalizeCardArgs(rawArgs);
   const specs = [];
   if (args.card) specs.push(args.card);
   if (args.a) specs.push(args.a);
@@ -624,19 +1431,19 @@ async function ensureQueryCards(api, args) {
 
 function makeTools() {
   const q = () => queryApi();
-  const enabled = (name) => () => skillDeclares(name);
+  const enabled = (name) => () => skillDeclares(name) && toolAllowedOnPage(name, currentPage());
   const cardArg = z.string().optional().nullable().describe('卡：label、rank 号或 key。不传则用默认卡');
   const local = [
     tool({
       name: 'get_overview',
-      description: '当前数据集概览。提问时已附快照，一般不必再调。',
+      description: '当前数据集概览（模型、层/阶段/chunk、阶段耗时和最多 16 张卡；更多卡用 list_cards）。需要状态卡未给出的明细时调用。',
       parameters: z.object({}),
-      execute: async () => j(q().get_overview, {}),
+      execute: async () => j(q().get_overview, {}, 'get_overview'),
       isEnabled: enabled('get_overview'),
     }),
     tool({
       name: 'get_module_breakdown',
-      description: '模块耗时拆分。当前范围已在快照中；传入 chunkK 可看快照未覆盖的 chunk。传 card 查看指定卡。',
+      description: '模块耗时拆分。默认返回前 12 个模块；传入 chunkK 查看指定 chunk，传 card 查看指定卡。',
       parameters: z.object({
         chunkK: z.number().int().positive().optional().nullable(),
         card: cardArg,
@@ -644,13 +1451,13 @@ function makeTools() {
       execute: async ({ chunkK, card }) => {
         const api = q();
         await ensureQueryCards(api, { card });
-        return j(api.get_module_breakdown, { chunkK, card });
+        return j(api.get_module_breakdown, { chunkK, card }, 'get_module_breakdown');
       },
       isEnabled: enabled('get_module_breakdown'),
     }),
     tool({
       name: 'get_hot_ops',
-      description: '耗时最高的算子。默认卡的 Top 已在快照中。整体看这张卡传 scope=file。其他卡传 card。',
+      description: '耗时最高的算子。默认返回 Top 10（topN 最大 50）；默认看当前范围，整体看这张卡传 scope=file，其他卡传 card。',
       parameters: z.object({
         topN: z.number().int().min(1).max(50).optional().nullable(),
         scope: z.enum(['current', 'file']).optional().nullable(),
@@ -659,13 +1466,13 @@ function makeTools() {
       execute: async ({ topN, scope, card }) => {
         const api = q();
         await ensureQueryCards(api, { card });
-        return j(api.get_hot_ops, { topN: topN || 20, scope: scope || 'current', card });
+        return j(api.get_hot_ops, { topN: topN || 10, scope: scope || 'current', card }, 'get_hot_ops');
       },
       isEnabled: enabled('get_hot_ops'),
     }),
     tool({
       name: 'search_ops',
-      description: '按算子 Name 或 Input Shapes 子串搜索。传 card 搜索指定卡，通信核可搜 hcom 或 Hccl。',
+      description: '按算子 Name 或 Input Shapes 子串搜索。默认返回 Top 10（topN 最大 50）；传 card 搜索指定卡，通信核可搜 hcom 或 Hccl。',
       parameters: z.object({
         q: z.string(),
         topN: z.number().int().min(1).max(50).optional().nullable(),
@@ -675,7 +1482,7 @@ function makeTools() {
       execute: async ({ q: needle, topN, scope, card }) => {
         const api = q();
         await ensureQueryCards(api, { card });
-        return j(api.search_ops, { q: needle, topN: topN || 20, scope: scope || 'current', card });
+        return j(api.search_ops, { q: needle, topN: topN || 10, scope: scope || 'current', card }, 'search_ops');
       },
       isEnabled: enabled('search_ops'),
     }),
@@ -698,7 +1505,7 @@ function makeTools() {
       name: 'list_cards',
       description: '列出本次 Profiling 的卡：label、pp/tp/ep、是否代表卡、算子明细是否已解析。',
       parameters: z.object({}),
-      execute: async () => j(q().list_cards, {}),
+      execute: async () => j(q().list_cards, {}, 'list_cards'),
       isEnabled: enabled('list_cards'),
     }),
     tool({
@@ -711,20 +1518,21 @@ function makeTools() {
       execute: async ({ card, topN }) => {
         const api = q();
         await ensureQueryCards(api, { card });
-        return j(api.get_comm, { card, topN: topN || 20 });
+        return j(api.get_comm, { card, topN: topN || 10 }, 'get_comm');
       },
       isEnabled: enabled('get_comm'),
     }),
     tool({
       name: 'compare_cards',
-      description: '对比多张卡的总耗时、通信耗时和热算子。每张卡带 pp、totalUs、commUs。传 a/b 或 cards。都不传时对比最多 8 张已导入的卡。',
+      description: '对比多张卡的总耗时、通信耗时和热算子。每张卡带 pp、totalUs、commUs，默认每卡 3 个热算子（topN 最多 5）。传 a/b 或 cards。都不传时对比最多 8 张已导入的卡。',
       parameters: z.object({
         a: z.string().optional().nullable().describe('第一张卡'),
         b: z.string().optional().nullable().describe('第二张卡'),
         cards: z.array(z.string()).max(8).optional().nullable(),
         topN: z.number().int().min(1).max(20).optional().nullable(),
       }),
-      execute: async (args) => {
+      execute: async (rawArgs) => {
+        const args = normalizeCardArgs(rawArgs);
         const api = q();
         const specs = [];
         if (args.a) specs.push(args.a);
@@ -740,8 +1548,9 @@ function makeTools() {
           for (let i = 0; i < specs.length; i++) {
             try { await api.ensureRank(specs[i]); } catch (e) { /* 结果里带回错误 */ }
           }
-        }
-        const payload = { topN: args.topN || 5 };
+                }
+        const requestedTop = Math.min(5, Math.max(1, Math.floor(+args.topN || 3)));
+        const payload = { topN: requestedTop };
         if (args.a || args.b) {
           payload.a = args.a;
           payload.b = args.b;
@@ -749,13 +1558,13 @@ function makeTools() {
         if (!api || typeof api.compare_cards !== 'function') {
           return JSON.stringify({ error: '当前数据组未挂载 Profiling' });
         }
-        return j(api.compare_cards, payload);
+        return j(api.compare_cards, payload, 'compare_cards', { topLimit: requestedTop });
       },
       isEnabled: enabled('compare_cards'),
     }),
     tool({
       name: 'compare_card_chunks',
-      description: '按模型 chunk 跨卡比快慢：每段谁慢、slowN/dragUs、以及 kind（hostGap=Host/PyTorch 空隙、compute=设备核、wait=快卡在通信里等）。问快慢卡优先用这个。cause=hostGap 时不要用整段 api_statistic launch 合计来否定 HostBound。',
+      description: '按模型 chunk 跨卡比快慢：每段谁慢、slowN/dragUs、以及 kind（hostGap=Host/PyTorch 空隙、compute=设备核、wait=快卡在通信里等）。结果自动精简长列表（前 16 张卡、前 6 段差异、前 8 段明细）。问快慢卡优先用这个。cause=hostGap 时不要用整段 api_statistic launch 合计来否定 HostBound。',
       parameters: z.object({
         cards: z.array(z.string()).max(32).optional().nullable(),
         phase: z.enum(['prefill', 'decode']).optional().nullable().describe('只统计该相位的 chunk'),
@@ -774,20 +1583,20 @@ function makeTools() {
           for (let i = 0; i < specs.length; i++) {
             try { await api.ensureRank(specs[i]); } catch (e) { /* 结果里带回错误 */ }
           }
-        }
+                }
         if (!api || typeof api.compare_card_chunks !== 'function') {
           return JSON.stringify({ error: '当前数据组未挂载 Profiling' });
         }
         const payload = {};
         if (specs.length) payload.cards = specs;
         if (args.phase) payload.phase = args.phase;
-        return j(api.compare_card_chunks, payload);
+        return j(api.compare_card_chunks, payload, 'compare_card_chunks');
       },
       isEnabled: enabled('compare_card_chunks'),
     }),
     tool({
       name: 'get_op_instances',
-      description: '某算子在各卡上的每一次调用：完整名字、shape、绝对 startUs 和 durUs。时间是 CSV 的 Start Time，不按各卡 minStart 归零。传 q，可选 cards、t0、t1。每卡最多 30 条。',
+      description: '某算子在各卡上的每一次调用：完整名字、shape、绝对 startUs 和 durUs。时间是 CSV 的 Start Time，不按各卡 minStart 归零。传 q，可选 cards、t0、t1。默认每卡 10 条，最多 30 条。',
       parameters: z.object({
         q: z.string().describe('算子名子串'),
         cards: z.array(z.string()).max(8).optional().nullable(),
@@ -809,12 +1618,12 @@ function makeTools() {
           for (let i = 0; i < specs.length; i++) {
             try { await api.ensureRank(specs[i]); } catch (e) { /* 结果里带回错误 */ }
           }
-        }
+                }
         if (!api || typeof api.get_op_instances !== 'function') {
           return JSON.stringify({ error: '当前数据组未挂载 Profiling' });
         }
         return j(api.get_op_instances, {
-          q: args.q, cards: specs.length ? specs : undefined, t0: args.t0, t1: args.t1, limit: args.limit,
+          q: args.q, cards: specs.length ? specs : undefined, t0: args.t0, t1: args.t1, limit: args.limit || 10,
         });
       },
       isEnabled: enabled('get_op_instances'),
@@ -842,7 +1651,7 @@ function makeTools() {
           for (let i = 0; i < specs.length; i++) {
             try { await api.ensureRank(specs[i]); } catch (e) { /* 结果里带回错误 */ }
           }
-        }
+                }
         if (!api || typeof api.align_op !== 'function') {
           return JSON.stringify({ error: '当前数据组未挂载 Profiling' });
         }
@@ -873,7 +1682,7 @@ function makeTools() {
             return JSON.stringify({ error: String(e && e.message ? e.message : e) });
           }
         }
-        return JSON.stringify(api.get_host_apis({ card, level, topN: topN || 20 }));
+        return guardToolText(JSON.stringify(api.get_host_apis({ card, level, topN: topN || 20 })));
       },
       isEnabled: enabled('get_host_apis'),
     }),
@@ -899,7 +1708,7 @@ function makeTools() {
             return JSON.stringify({ error: String(e && e.message ? e.message : e) });
           }
         }
-        return JSON.stringify(api.search_host_apis({ q, card, level, topN: topN || 20 }));
+        return guardToolText(JSON.stringify(api.search_host_apis({ q, card, level, topN: topN || 20 })));
       },
       isEnabled: enabled('search_host_apis'),
     }),
@@ -935,9 +1744,9 @@ function makeTools() {
         if (!api || typeof api.compare_host_apis !== 'function') {
           return JSON.stringify({ error: 'Host API 还没就绪' });
         }
-        return JSON.stringify(api.compare_host_apis({
+        return guardToolText(JSON.stringify(api.compare_host_apis({
           q: args.q, cards: specs.length ? specs : undefined, level: args.level, topN: args.topN || 5,
-        }));
+        })));
       },
       isEnabled: enabled('compare_host_apis'),
     }),
@@ -1093,7 +1902,7 @@ function makeTools() {
       execute: async () => {
         const api = await waitHost();
         if (!api) return JSON.stringify({ error: 'Host分析页未加载' });
-        return JSON.stringify(api.get_context());
+      return guardToolText(JSON.stringify(api.get_context()));
       },
       isEnabled: enabled('get_host_context'),
     }),
@@ -1101,7 +1910,7 @@ function makeTools() {
   const link = [
     tool({
       name: 'skill_detect',
-      description: '读取 Skill 入口。显存计算 / 调度仿真 / Host分析返回平台页 hash。',
+      description: '读取 Skill 入口，并返回权威 current_page 与当前页实际启用的 enabled_tools；判断当前界面以 current_page 为准。',
       parameters: z.object({ skill_id: z.string().describe('如 kv-calculator') }),
       execute: async ({ skill_id }) => detectSkill({ skill_id }),
       isEnabled: () => skillDeclares('skill_detect'),
@@ -1110,7 +1919,7 @@ function makeTools() {
   const web = [
     tool({
       name: 'fetch_url',
-      description: '通过平台后端拉取公网 HTTPS 页面/文档。全文写入 session 暂存并出现在提示「最近抓取」；返回含 id 与短 preview。需已 activate_skill("web-fetch")。',
+      description: '通过平台后端拉取公网 HTTPS 页面/文档。全文写入 session 暂存（提示里只列目录，正文用 read_fetch 按需读取）；返回含 id 与短 preview。需已 activate_skill("web-fetch")。',
       parameters: z.object({
         url: z.string().describe('https URL'),
         max_chars: z.number().int().min(500).max(16000).optional().nullable(),
@@ -1156,7 +1965,7 @@ function makeTools() {
             preview,
             preview_chars: preview.length,
             has_more: entry.text.length > preview.length,
-            note: '全文已写入 session 暂存；跨轮用 read_fetch(id, offset) 分页，或直接看提示里的「最近抓取」。',
+            note: '全文已写入 session 暂存；需要正文或跨轮继续读时用 read_fetch(id, offset) 分页。',
           });
         } catch (e) {
           return JSON.stringify({
@@ -1203,7 +2012,7 @@ function makeTools() {
           try {
             const data = JSON.parse(raw);
             if (!r.ok && data && typeof data === 'object' && !data.error) data.error = 'HTTP ' + r.status;
-            return JSON.stringify(data);
+        return guardToolText(JSON.stringify(data));
           } catch (e) {
             return JSON.stringify({ error: '响应不是 JSON', status: r.status });
           }
@@ -1251,9 +2060,10 @@ function makeAgent() {
   });
   return new Agent({
     name: 'ProfilingAnalyst',
-    instructions: systemWithSnap(buildSnapshot()),
+    instructions: systemWithSnap(buildSnapshotCached()),
     model: new OpenAIChatCompletionsModel(client, 'profiling'),
     tools: makeTools(),
+    modelSettings: { preserveRawUsage: true },
   });
 }
 
@@ -1288,6 +2098,78 @@ function ensureChatInputStyle() {
     '#chatMount .pae-chat-form textarea::-webkit-input-placeholder {',
     '  color:var(--placeholder)!important;opacity:1!important;-webkit-text-fill-color:var(--placeholder)!important;',
     '}',
+    '.chat-head .pae-head-actions{display:flex;align-items:center;gap:4px;flex:none;}',
+    '.chat-head .pae-head-btn{',
+    '  flex:none;width:30px;height:30px;padding:0;display:inline-flex;align-items:center;justify-content:center;',
+    '  border-radius:9px;border:1px solid transparent;background:transparent;color:var(--fg2);cursor:pointer;',
+    '}',
+    '.chat-head .pae-head-btn:hover{background:var(--bg2);color:var(--fg);border-color:var(--bd);}',
+    '.chat-head .pae-head-btn:disabled{opacity:.45;cursor:not-allowed;}',
+    '.chat-head .pae-head-btn svg{width:16px;height:16px;display:block;}',
+    '#chatMount .pae-chat-history{display:none;flex:1;min-height:0;flex-direction:column;}',
+    '#chatMount .pae-chat.hist-open .pae-chat-history{display:flex;}',
+    '#chatMount .pae-chat.hist-open .pae-chat-hint,',
+    '#chatMount .pae-chat.hist-open .pae-chat-storage,',
+    '#chatMount .pae-chat.hist-open .pae-archive-bar,',
+    '#chatMount .pae-chat.hist-open .pae-archive-box,',
+    '#chatMount .pae-chat.hist-open .pae-chat-log,',
+    '#chatMount .pae-chat.hist-open .pae-chat-form{display:none;}',
+    '#chatMount .pae-chat-storage{display:none;margin:0 12px 8px;padding:7px 10px;border:1px solid rgba(217,119,6,.38);border-radius:8px;',
+    '  background:rgba(217,119,6,.08);color:var(--fg2);font-size:12px;line-height:1.45;flex:none;}',
+    '#chatMount .pae-chat-storage.on{display:block;}',
+    '#chatMount .pae-archive-bar{display:none;align-items:center;justify-content:space-between;gap:8px;margin:8px 12px 0;padding:6px 10px;flex:none;',
+    '  border:1px dashed var(--bd);border-radius:8px;background:var(--bg1);color:var(--fg2);font-size:11.5px;line-height:1.4;}',
+    '#chatMount .pae-archive-bar.on{display:flex;}',
+    '#chatMount .pae-archive-toggle{flex:none;border:0;background:transparent;color:var(--acc);font-size:11.5px;cursor:pointer;padding:2px 5px;border-radius:6px;}',
+    '#chatMount .pae-archive-toggle:hover{background:var(--bg2);}',
+    '#chatMount .pae-archive-box{display:none;flex:none;max-height:40%;overflow:auto;margin:6px 12px 0;padding:8px 10px;',
+    '  border:1px solid var(--bd);border-radius:8px;background:var(--bg1);}',
+    '#chatMount .pae-archive-box.on{display:block;}',
+    '#chatMount .pae-archive-note{font-size:11px;color:var(--fg3);margin-bottom:6px;}',
+    '#chatMount .pae-archive-box .pae-chat-msg{margin:0 0 8px;opacity:.82;}',
+    '#chatMount .pae-archive-box .pae-chat-msg:last-child{margin-bottom:0;}',
+    '#chatMount .pae-chat-form{display:flex;flex-direction:column;align-items:stretch;gap:6px;padding:8px 12px 10px;}',
+    '#chatMount .pae-chat-input-row{display:flex;gap:8px;align-items:flex-end;min-width:0;}',
+    '#chatMount .pae-ctx-row{display:flex;align-items:center;min-height:20px;}',
+    '#chatMount .pae-ctx-meter{position:relative;display:inline-flex;align-items:center;gap:5px;padding:2px 6px 2px 2px;border-radius:6px;',
+    '  color:var(--fg2);font-size:11px;line-height:1;cursor:default;outline:none;user-select:none;}',
+    '#chatMount .pae-ctx-meter:hover,#chatMount .pae-ctx-meter:focus,#chatMount .pae-ctx-meter.open{background:var(--bg2);}',
+    '#chatMount .pae-ctx-ring{width:16px;height:16px;display:inline-flex;flex:none;}',
+    '#chatMount .pae-ctx-ring svg{width:16px;height:16px;display:block;transform:rotate(-90deg);}',
+    '#chatMount .pae-ctx-track{fill:none;stroke:var(--bd);stroke-width:2.2;}',
+    '#chatMount .pae-ctx-bar{fill:none;stroke:var(--acc);stroke-width:2.2;stroke-linecap:round;stroke-dasharray:47.12;stroke-dashoffset:47.12;',
+    '  transition:stroke-dashoffset .25s ease,stroke .2s ease;}',
+    '#chatMount .pae-ctx-meter.warn .pae-ctx-bar{stroke:#d97706;}',
+    '#chatMount .pae-ctx-meter.danger .pae-ctx-bar{stroke:#dc2626;}',
+    '#chatMount .pae-ctx-pct{font-size:11px;font-variant-numeric:tabular-nums;min-width:22px;}',
+    '#chatMount .pae-ctx-meter.fallback .pae-ctx-pct{color:#b45309;}',
+    '#chatMount .pae-ctx-meter.warn .pae-ctx-pct{color:#b45309;}',
+    '#chatMount .pae-ctx-meter.danger .pae-ctx-pct{color:#dc2626;}',
+    '#chatMount .pae-ctx-tip{display:none;position:absolute;left:0;bottom:calc(100% + 7px);z-index:30;min-width:240px;max-width:320px;padding:8px 10px;',
+    '  border:1px solid var(--bd);border-radius:8px;background:var(--bg0);color:var(--fg);box-shadow:0 8px 24px rgba(15,23,42,.18);',
+    '  font-size:11.5px;line-height:1.55;white-space:pre-line;pointer-events:none;}',
+    '#chatMount .pae-ctx-meter:hover .pae-ctx-tip,#chatMount .pae-ctx-meter:focus .pae-ctx-tip,#chatMount .pae-ctx-meter.open .pae-ctx-tip{display:block;}',
+    '#chatMount .pae-hist-bar{padding:10px 12px 0;flex:none;}',
+    '#chatMount .pae-hist-back{background:transparent;border:0;color:var(--fg2);font-size:13px;cursor:pointer;padding:4px 6px;border-radius:8px;}',
+    '#chatMount .pae-hist-back:hover{background:var(--bg2);color:var(--fg);}',
+    '#chatMount .pae-hist-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;padding:8px 12px;}',
+    '#chatMount .pae-hist-meta{font-size:12px;color:var(--fg3);}',
+    '#chatMount .pae-hist-search{flex:1;min-width:140px;height:32px;padding:0 10px;border-radius:10px;font-size:12.5px;',
+    '  background:var(--bg0);color:var(--input-fg);border:1px solid var(--bd);outline:none;}',
+    '#chatMount .pae-hist-search:focus{border-color:var(--acc);}',
+    '#chatMount .pae-hist-list{flex:1;min-height:0;overflow:auto;padding:0 8px 12px;}',
+    '#chatMount .pae-hist-item{display:flex;width:100%;align-items:center;justify-content:space-between;gap:10px;',
+    '  padding:10px;border-bottom:1px solid var(--bd);background:transparent;text-align:left;cursor:pointer;border-radius:8px;}',
+    '#chatMount .pae-hist-item:hover,#chatMount .pae-hist-item.active{background:var(--bg2);}',
+    '#chatMount .pae-hist-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;}',
+    '#chatMount .pae-hist-title{font-size:13px;font-weight:600;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+    '#chatMount .pae-hist-sub{font-size:11.5px;color:var(--fg3);}',
+    '#chatMount .pae-hist-time{flex:none;font-size:11.5px;color:var(--fg3);white-space:nowrap;}',
+    '#chatMount .pae-hist-del{flex:none;width:26px;height:26px;padding:0;display:inline-flex;align-items:center;justify-content:center;',
+    '  border-radius:7px;border:0;background:transparent;color:var(--fg3);cursor:pointer;}',
+    '#chatMount .pae-hist-del:hover{background:rgba(220,38,38,.1);color:#dc2626;}',
+    '#chatMount .pae-hist-del svg{width:15px;height:15px;display:block;}',
+    '#chatMount .pae-hist-empty{padding:18px 10px;font-size:12.5px;color:var(--fg3);text-align:center;}',
   ].join('\n');
   document.head.appendChild(st);
 }
@@ -1302,19 +2184,84 @@ function mount() {
 
   const wrap = el('div', 'pae-chat');
   const hint = el('div', 'pae-chat-hint', '可问负载分析、显存或调度。聚合结果会发给外网模型分析。');
+  const storageNote = el('div', 'pae-chat-storage');
+  const archiveBar = el('div', 'pae-archive-bar');
+  const archiveText = el('span', 'pae-archive-text', '');
+  const archiveToggle = el('button', 'pae-archive-toggle', '查看原文');
+  archiveToggle.type = 'button';
+  archiveBar.appendChild(archiveText);
+  archiveBar.appendChild(archiveToggle);
+  const archiveBox = el('div', 'pae-archive-box');
   const log = el('div', 'pae-chat-log');
   const form = el('div', 'pae-chat-form');
   const box = document.createElement('textarea');
   box.placeholder = '例如：当前 chunk 最耗时的 10 个算子？';
   box.disabled = true;
+  const newBtn = el('button', 'pae-head-btn pae-head-new');
+  newBtn.type = 'button';
+  newBtn.title = '新对话';
+  newBtn.setAttribute('aria-label', '新对话');
+  newBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>';
+  const histBtn = el('button', 'pae-head-btn pae-head-hist');
+  histBtn.type = 'button';
+  histBtn.title = '历史记录';
+  histBtn.setAttribute('aria-label', '历史记录');
+  histBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M12 7v5l3 2"/></svg>';
+  const chatHead = document.querySelector('#chat .chat-head');
+  if (chatHead && !chatHead.querySelector('.pae-head-actions')) {
+    const actions = el('div', 'pae-head-actions');
+    actions.appendChild(newBtn);
+    actions.appendChild(histBtn);
+    const hideBtn = chatHead.querySelector('#btnChatHide');
+    if (hideBtn) actions.appendChild(hideBtn);
+    chatHead.appendChild(actions);
+  }
+  const histPanel = el('div', 'pae-chat-history');
+  const histBar = el('div', 'pae-hist-bar');
+  const histBack = el('button', 'pae-hist-back', '← 返回');
+  histBack.type = 'button';
+  histBar.appendChild(histBack);
+  const histHead = el('div', 'pae-hist-head');
+  const histMeta = el('div', 'pae-hist-meta');
+  const histSearch = document.createElement('input');
+  histSearch.type = 'search';
+  histSearch.className = 'pae-hist-search';
+  histSearch.placeholder = '搜索会话标题...';
+  histHead.appendChild(histMeta);
+  histHead.appendChild(histSearch);
+  const histList = el('div', 'pae-hist-list');
+  histPanel.appendChild(histBar);
+  histPanel.appendChild(histHead);
+  histPanel.appendChild(histList);
   const send = el('button', 'primary', '发送');
   send.type = 'button';
   send.disabled = true;
-  form.appendChild(box);
-  form.appendChild(send);
+  const ctxMeter = el('div', 'pae-ctx-meter');
+  ctxMeter.tabIndex = 0;
+  ctxMeter.setAttribute('role', 'button');
+  ctxMeter.setAttribute('aria-label', '上下文用量');
+  ctxMeter.innerHTML = '<span class="pae-ctx-ring"><svg viewBox="0 0 20 20" aria-hidden="true">'
+    + '<circle class="pae-ctx-track" cx="10" cy="10" r="7.5"></circle>'
+    + '<circle class="pae-ctx-bar" cx="10" cy="10" r="7.5"></circle></svg></span>'
+    + '<span class="pae-ctx-pct">0%</span>'
+    + '<span class="pae-ctx-tip">上下文: 0.0%</span>';
+  const ctxBar = ctxMeter.querySelector('.pae-ctx-bar');
+  const ctxPct = ctxMeter.querySelector('.pae-ctx-pct');
+  const ctxTip = ctxMeter.querySelector('.pae-ctx-tip');
+  const ctxRow = el('div', 'pae-ctx-row');
+  ctxRow.appendChild(ctxMeter);
+  const inputRow = el('div', 'pae-chat-input-row');
+  inputRow.appendChild(box);
+  inputRow.appendChild(send);
+  form.appendChild(ctxRow);
+  form.appendChild(inputRow);
   wrap.appendChild(hint);
+  wrap.appendChild(storageNote);
+  wrap.appendChild(archiveBar);
+  wrap.appendChild(archiveBox);
   wrap.appendChild(log);
   wrap.appendChild(form);
+  wrap.appendChild(histPanel);
   host.appendChild(wrap);
 
   let ready = false;
@@ -1335,15 +2282,248 @@ function mount() {
     return m;
   }
 
+  function renderStorageNote() {
+    storageNote.textContent = storageNotice;
+    storageNote.classList.toggle('on', !!storageNotice);
+  }
+
+  function formatTokenCount(value) {
+    return Math.max(0, Math.round(Number(value) || 0)).toLocaleString('en-US');
+  }
+
+  function renderContextMeter() {
+    const conv = currentConversation();
+    const usage = conv && conv.usage ? conv.usage : null;
+    const budget = getContextBudget();
+    const view = contextMeterView(usage, {
+      windowTokens: budget.windowTokens,
+      triggerTokens: budget.summaryTriggerTokens,
+      hardTokens: budget.hardInputTokens,
+    });
+    ctxPct.textContent = view.displayPercent;
+    ctxBar.style.strokeDashoffset = String(47.12 * (1 - Math.min(100, view.pct) / 100));
+    ctxMeter.classList.toggle('warn', view.level === 'warn');
+    ctxMeter.classList.toggle('danger', view.level === 'danger');
+    ctxMeter.classList.toggle('fallback', !!(conv && conv.summary && conv.summary.mode === 'extractive'));
+    const model = usage && usage.model ? usage.model : activeModelName();
+    const calibration = calibrationForModel(model);
+    const calText = calibration
+      ? '×' + calibration.ratio.toFixed(2) + '（最近 ' + calibration.samples + ' 次）'
+      : '尚未校准';
+    const windowText = formatTokenCount(view.windowTokens);
+    const lines = [];
+    if (!usage || !view.tokens) {
+      lines.push('上下文: 0.0%（0 / ' + windowText + ' tokens）');
+      lines.push('发送一条消息后显示真实用量');
+    } else if (usage.source === 'actual') {
+      lines.push('上下文: ' + view.oneDecimal + '%（' + formatTokenCount(view.tokens) + ' / ' + windowText + ' tokens）');
+      lines.push('最近请求：输入 ' + formatTokenCount(usage.lastInputTokens) + ' · 输出 ' + formatTokenCount(usage.lastOutputTokens) + ' · 缓存命中 ' + formatTokenCount(usage.cachedTokens));
+      lines.push('本轮 ' + formatTokenCount(usage.requests) + ' 次模型请求：累计输入 ' + formatTokenCount(usage.runInputTokens) + ' · 输出 ' + formatTokenCount(usage.runOutputTokens));
+      lines.push('发送前估算 ' + formatTokenCount(usage.estimatedInputTokens) + ' · 校准 ' + calText);
+    } else {
+      lines.push('上下文: ' + view.oneDecimal + '%（估算 ' + formatTokenCount(view.tokens) + ' / ' + windowText + ' tokens）');
+      lines.push('模型未返回真实 usage，当前显示校准后的估算值');
+      lines.push('发送前估算 ' + formatTokenCount(usage.estimatedInputTokens) + ' · 校准 ' + calText);
+    }
+    lines.push('模型 ' + model + ' · 摘要触发线 ' + formatTokenCount(view.triggerTokens) + ' · 硬上限 ' + formatTokenCount(view.hardTokens));
+    if (conv) lines.push(...summaryStatusLines(conv.summary, conv.summaryIssue));
+    ctxTip.textContent = lines.join('\n');
+    ctxMeter.setAttribute('aria-label', lines[0]);
+  }
+
+  ctxMeter.addEventListener('click', () => ctxMeter.classList.toggle('open'));
+  ctxMeter.addEventListener('blur', () => ctxMeter.classList.remove('open'));
+  ctxMeter.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      ctxMeter.classList.toggle('open');
+    }
+  });
+
+  function renderHistory() {
+    const md = window.PA && window.PA.md;
+    for (const m of chatHistory) {
+      const node = add(m.role === 'user' ? 'user' : 'md', m.content);
+      if (m.role !== 'user' && md && md.render) node.innerHTML = md.render(m.content);
+    }
+  }
+
+  let archiveState = { convId: '', items: null, expanded: false, seq: 0 };
+
+  function renderArchivePanel() {
+    const msgs = historyFromItems(archiveState.items || []);
+    if (!msgs.length) {
+      archiveBar.classList.remove('on');
+      archiveBox.classList.remove('on');
+      return;
+    }
+    archiveBar.classList.add('on');
+    archiveText.textContent = '更早 ' + msgs.length + ' 条消息已归档（只读，不发送给模型）';
+    archiveToggle.textContent = archiveState.expanded ? '收起' : '查看原文';
+    archiveToggle.setAttribute('aria-expanded', archiveState.expanded ? 'true' : 'false');
+    archiveBox.innerHTML = '';
+    archiveBox.classList.toggle('on', archiveState.expanded);
+    if (!archiveState.expanded) return;
+    archiveBox.appendChild(el('div', 'pae-archive-note', '以下为已归档的原文，只读，不进入模型上下文。'));
+    const md = window.PA && window.PA.md;
+    for (const m of msgs) {
+      const node = el('div', 'pae-chat-msg ' + (m.role === 'user' ? 'user' : 'md'), m.content);
+      if (m.role !== 'user' && md && md.render) node.innerHTML = md.render(m.content);
+      archiveBox.appendChild(node);
+    }
+  }
+
+  async function refreshArchivePanel(reload) {
+    const convId = activeConvId;
+    if (!convId) {
+      archiveBar.classList.remove('on');
+      archiveBox.classList.remove('on');
+      return;
+    }
+    if (archiveState.convId !== convId) {
+      archiveState = { convId, items: null, expanded: false, seq: archiveState.seq + 1 };
+      archiveBar.classList.remove('on');
+      archiveBox.classList.remove('on');
+    } else if (reload) {
+      archiveState.items = null;
+    }
+    if (archiveState.items !== null) {
+      renderArchivePanel();
+      return;
+    }
+    const seq = archiveState.seq;
+    let items = [];
+    try { items = storeRepo ? await storeRepo.loadArchive(convId) : []; } catch (e) { items = []; }
+    if (seq !== archiveState.seq || activeConvId !== convId) return;
+    archiveState.items = Array.isArray(items) ? items : [];
+    renderArchivePanel();
+  }
+
+  archiveToggle.onclick = () => {
+    archiveState.expanded = !archiveState.expanded;
+    renderArchivePanel();
+  };
+
+  function renderHistoryList() {
+    const sorted = conversations.slice().sort((a, b) => b.updatedAt - a.updatedAt);
+    const total = sorted.reduce((n, c) => n + (c.history || []).length, 0);
+    histMeta.textContent = '共 ' + sorted.length + ' 个会话 · ' + total + ' 条消息';
+    const q = String(histSearch.value || '').trim().toLowerCase();
+    const shown = q ? sorted.filter((c) => (c.title || '').toLowerCase().includes(q)) : sorted;
+    histList.innerHTML = '';
+    if (!shown.length) {
+      histList.appendChild(el('div', 'pae-hist-empty', q ? '没有匹配的会话' : '没有历史对话'));
+      return;
+    }
+    const now = Date.now();
+    for (const c of shown) {
+      const item = el('div', 'pae-hist-item' + (c.id === activeConvId ? ' active' : ''));
+      item.title = c.title || '新对话';
+      const main = el('span', 'pae-hist-main');
+      main.appendChild(el('span', 'pae-hist-title', c.title || '新对话'));
+      main.appendChild(el('span', 'pae-hist-sub', (c.history || []).length + ' 条消息 · ' + String(c.id).slice(0, 8)));
+      item.appendChild(main);
+      item.appendChild(el('span', 'pae-hist-time', relativeTime(c.updatedAt, now)));
+      const delBtn = el('button', 'pae-hist-del');
+      delBtn.type = 'button';
+      delBtn.title = '删除对话';
+      delBtn.setAttribute('aria-label', '删除对话');
+      delBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 11v6M14 11v6"/></svg>';
+      delBtn.onclick = (e) => { if (e && e.stopPropagation) e.stopPropagation(); deleteConversation(c.id); };
+      item.appendChild(delBtn);
+      item.onclick = () => {
+        showHistory(false);
+        switchConversation(c.id);
+      };
+      histList.appendChild(item);
+    }
+  }
+
+  storageUiHook = () => {
+    renderStorageNote();
+    if (wrap.classList.contains('hist-open')) renderHistoryList();
+  };
+  renderStorageNote();
+  contextUiHook = renderContextMeter;
+  archiveUiHook = (convId) => {
+    if (!convId || convId === activeConvId) void refreshArchivePanel(true);
+  };
+  renderContextMeter();
+
+  function deleteConversation(id) {
+    if (busy) return;
+    const target = conversations.find((c) => c.id === id);
+    if (!target) return;
+    if (!window.confirm('删除对话「' + (target.title || '新对话') + '」？删除后不可恢复。')) return;
+    const deletingActive = id === activeConvId;
+    conversations = removeConversation({ activeId: activeConvId, conversations }, id).conversations;
+    storeRemovedIds.add(id);
+    storeDirtyIds.delete(id);
+    void removeConversationArchive(id);
+    if (!conversations.length) conversations.push(newConversation());
+    if (deletingActive) {
+      const recent = conversations.slice().sort((a, b) => b.updatedAt - a.updatedAt)[0];
+      openConversation(recent);
+      log.innerHTML = '';
+      renderHistory();
+    }
+    persistSession();
+    if (storageState.dirty) void ensureStorageFits();
+    renderHistoryList();
+    renderContextMeter();
+    void refreshArchivePanel();
+  }
+
+  function showHistory(open) {
+    const on = !!open;
+    wrap.classList.toggle('hist-open', on);
+    if (on) {
+      histSearch.value = '';
+      renderHistoryList();
+      histSearch.focus();
+    }
+  }
+
+  function switchConversation(id) {
+    if (!id || id === activeConvId || busy) return;
+    persistSession();
+    const target = conversations.find((c) => c.id === id);
+    if (!target) return;
+    openConversation(target);
+    log.innerHTML = '';
+    renderHistory();
+    renderContextMeter();
+    void refreshArchivePanel();
+    if (storageState.dirty) void ensureStorageFits();
+  }
+
+  function newChat() {
+    if (busy) return;
+    persistSession();
+    const conv = newConversation();
+    conversations.push(conv);
+    openConversation(conv);
+    showHistory(false);
+    log.innerHTML = '';
+    renderContextMeter();
+    void refreshArchivePanel();
+    persistSession();
+    if (storageState.dirty) void ensureStorageFits();
+  }
+
   function syncInput() {
     const ack = riskAcked();
-    const on = ack && configured !== false && !busy;
+    const on = ack && configured !== false && !busy && storeReady;
     box.disabled = !on;
     send.disabled = !on;
+    newBtn.disabled = busy || !storeReady;
+    histBtn.disabled = busy || !storeReady;
     if (!ack) {
       hint.textContent = '须知晓外网分析风险后才能使用。提问会把 Profiling 算子名、耗时等聚合结果发给外网大模型。';
     } else if (configured === false) {
       hint.textContent = '未配置 OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL，对话不可用。';
+    } else if (!storeReady) {
+      hint.textContent = '正在读取本地对话记录…';
     } else if (!ready) {
       hint.textContent = '可问显存计算，或先在工作台创建数据组并挂载 Profiling 再问热算子。聚合结果会发给外网模型。';
     } else {
@@ -1361,26 +2541,33 @@ function mount() {
       const d = await r.json();
       if (r.ok) {
         configured = !!d.configured;
+        configuredModel = configured ? String(d.model || '').trim() : '';
       } else if (r.status === 401) {
         configured = null;
+        configuredModel = '';
         if (riskAcked()) hint.textContent = '会话未就绪，请刷新页面后再试对话。';
         syncInput();
+        refreshContextMeter();
         return;
       } else {
         configured = false;
+        configuredModel = '';
       }
     } catch (e) {
       configured = false;
+      configuredModel = '';
     }
     syncInput();
+    refreshContextMeter();
   }
 
   async function ask() {
     const text = String(box.value || '').trim();
-    if (!text || busy || configured === false || !riskAcked()) return;
+    if (!text || busy || !storeReady || configured === false || !riskAcked()) return;
     box.value = '';
     add('user', text);
     busy = true;
+    turnBusy = true;
     syncInput();
     const pending = add('tool', '正在分析…');
     let paintId = 0;
@@ -1389,12 +2576,36 @@ function mount() {
       cancelAnimationFrame(paintId);
       paintId = 0;
     };
+    let conv = null;
+    let itemsBefore = 0;
+    let skillsBefore = [];
+    let skillSnapshotTaken = false;
+    let committed = false;
+    let cleanupAttempted = false;
     try {
-      syncSessionSid();
-      const prior = trimChatHistory(chatHistory, text.length);
-      const input = chatHistoryToInput(prior).concat([{ role: 'user', content: text }]);
+      toolTurnGuard.reset();
+      fetchTouchedThisTurn = false;
+      const fits = await ensureTurnFitsBudget(text, () => {
+        pending.className = 'pae-chat-msg tool';
+        pending.textContent = '上下文较长，正在压缩成摘要…';
+        log.scrollTop = log.scrollHeight;
+      });
+      if (!fits) {
+        pending.className = 'pae-chat-msg err';
+        pending.textContent = '当前对话的上下文已超过长度上限，请新开一条对话或删掉部分旧对话后再试。';
+        log.scrollTop = log.scrollHeight;
+        return;
+      }
+      pending.textContent = '正在分析…';
+      conv = currentConversation();
+      if (!conv) throw new Error('当前对话未就绪，请刷新页面后再试。');
+      itemsBefore = conv.items.length;
+      skillsBefore = Object.keys(activeSkills);
+      skillSnapshotTaken = true;
+      const estimatedBeforeRun = estimateTurnStaticTokens(text);
       const agent = makeAgent();
-      const stream = await run(agent, input, { maxTurns: MAX_TURNS, stream: true });
+      const session = createAgentSession(conv, persistSession);
+      const stream = await run(agent, [{ role: 'user', content: text }], { maxTurns: MAX_TURNS, stream: true, session });
       const rs = eventStream(stream);
       const iterable = rs && typeof rs[Symbol.asyncIterator] === 'function' ? rs : eventsOf(stream);
       let acc = '';
@@ -1435,24 +2646,51 @@ function mount() {
       cancelPaint();
       await stream.completed;
       if (stream.error) throw stream.error;
+      const runUsage = extractRunUsage(stream.rawResponses, stream.state && stream.state.usage);
+      recordRunUsage(conv, runUsage, estimatedBeforeRun);
       const out = String(stream.finalOutput || acc || '').trim() || '（没有生成回答）';
-      appendChatTurn(text, out);
+      syncChatTurnView();
+      committed = true;
       pending.className = 'pae-chat-msg md';
       const md = window.PA && window.PA.md;
       if (md && md.render) pending.innerHTML = md.render(out);
       else pending.textContent = out;
+      summaryScheduler.schedule(conv.id);
+      await finishChatTurn();
+      if (storageState.dirty) {
+        cleanupAttempted = true;
+        void ensureStorageFits();
+      }
     } catch (err) {
+      if (!committed && conv && skillSnapshotTaken) {
+        if (Array.isArray(conv.items) && conv.items.length > itemsBefore) {
+          conv.items = conv.items.slice(0, itemsBefore);
+        }
+        applyActiveSkillIds(skillsBefore);
+        conv.skills = skillsBefore.slice();
+        persistSession();
+      }
       cancelPaint();
       pending.className = 'pae-chat-msg err';
       pending.textContent = String(err && err.message ? err.message : err);
     } finally {
       busy = false;
+      turnBusy = false;
       syncInput();
       log.scrollTop = log.scrollHeight;
+      if (storageState.dirty && !cleanupAttempted) void ensureStorageFits();
+      if (remoteReloadPending) {
+        remoteReloadPending = false;
+        void handleRemoteStoreChange();
+      }
     }
   }
 
   send.onclick = () => { ask(); };
+  histBtn.onclick = () => { showHistory(true); };
+  newBtn.onclick = () => { newChat(); };
+  histBack.onclick = () => { showHistory(false); };
+  histSearch.addEventListener('input', () => { renderHistoryList(); });
   box.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -1476,8 +2714,29 @@ function mount() {
       syncInput();
     },
   };
+  conversationsUiHook = () => {
+    log.innerHTML = '';
+    renderHistory();
+    renderHistoryList();
+    renderContextMeter();
+    syncInput();
+    void refreshArchivePanel(true);
+  };
+  syncInput();
+  renderContextMeter();
   checkCfg();
-  loadCatalog();
+  loadCatalog().then(refillSkillTools);
+  initConversationStore().catch(() => {
+    if (!conversations.length) {
+      const conv = newConversation();
+      conversations = [conv];
+      activeConvId = conv.id;
+      loadConversationState(conv);
+    }
+    storeReady = true;
+  }).finally(() => {
+    if (conversationsUiHook) conversationsUiHook();
+  });
 }
 
 function start() {

@@ -4,13 +4,13 @@
 
 ## 顺序
 
-1. `list_cards` 或快照 `cards`：有几张卡、哪张是代表卡、`pp` / `tp` / `ep`。
+1. `list_cards`（状态卡只给卡数/默认卡）：有几张卡、哪张是代表卡、`pp` / `tp` / `ep`。
 2. 多卡时 `compare_card_chunks`：按模型 chunk（prefill/decode 段）比。没有层窗时工具会改按各卡第 i 次 `ArgMax` 切步（`metric=argmaxStep`），不要当成失败。先写 `appeared`（出现过慢卡的卡）、`ranks` 里各卡 `slowN` / `dragUs`，以及 `worstDrag`。这一步还不要下计算、通信或下发的结论。两路都没有切分时再退回 `compare_cards` 的整段合计，并写明是整段、不是按步。
 3. 快慢卡已经按段点名之后，先看 `compare_card_chunks` 的 `cause` 和各段 `kind`（`hostGap` / `compute` / `wait` / `comm`），再决定要不要下钻。不要先调整段 `compare_host_apis` 再否定 HostBound。
 4. 下钻只服务这个判断：`get_module_breakdown`、`get_hot_ops`（`scope=file`）、`search_ops`、`get_comm`、`align_op`。`get_host_apis` / `compare_host_apis` 只是整段 `api_statistic` 合计，轮转时 launch 数字接近**不能**用来否定 HostBound。都传这对卡的 `card`。
 5. 用户已经打开 ftrace 时，`activate_skill("host-analysis")` 后 `get_host_context`，只用来解释下发为什么慢。
 
-当前组没有 Profiling 时停在第 1 步，请用户先挂载。快照里 `chunks=0`、`noLayerMarkers`/`commOnly`、或只有代表卡 `loaded=true`，**不能**当成看不出快慢卡，更不能写成「只有通信卡」。那只是没有 Gemma/Hc 层链，仍必须调 `compare_card_chunks`（会解析其余卡，无层窗则 `metric=argmaxStep`）。只有一张卡、或该 tool 的 `nImbalanced` 为 0 时，才说看不出。整段 `compare_cards` 的 `totalUs` 接近，不能当成「没有快慢卡」。
+当前组没有 Profiling 时停在第 1 步，请用户先挂载。状态卡或 `get_overview` 里 `chunks=0`、`noLayerMarkers`/`commOnly`、或只有代表卡 `loaded=true`，**不能**当成看不出快慢卡，更不能写成「只有通信卡」。那只是没有 Gemma/Hc 层链，仍必须调 `compare_card_chunks`（会解析其余卡，无层窗则 `metric=argmaxStep`）。只有一张卡、或该 tool 的 `nImbalanced` 为 0 时，才说看不出。整段 `compare_cards` 的 `totalUs` 接近，不能当成「没有快慢卡」。
 
 ## 先识别快慢卡
 
@@ -70,7 +70,7 @@ Host 侧对得上，是下面一条：
 - 热表里连续出现大量短时 `Cast`、`Transpose`、`TransData`：可以写成融合候选。kernel 表没有 stream，不要把时间相邻说成同一条执行链。
 - Attention、MLA、Indexer、MoE dispatch/combine、GroupedMatmul 分开报。
 
-`compare_chunks` 只用于同一张卡上的 chunk。快照里的 `overview.phases` / `devicePhases` 属于 `defaultCard`。要另一张卡的段差异时，用这张卡的 `compare_chunks` 和 `get_module_breakdown`。
+`compare_chunks` 只用于同一张卡上的 chunk。`get_overview` 里的 `phases` 属于 `defaultCard`。要另一张卡的段差异时，用这张卡的 `compare_chunks` 和 `get_module_breakdown`。
 
 ## 回答里要有的四句
 

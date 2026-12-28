@@ -1,4 +1,4 @@
-FROM node:18-bookworm-slim AS agentbuild
+FROM node:22-bookworm-slim AS agentbuild
 
 WORKDIR /src
 COPY frontend/agent/package.json frontend/agent/package-lock.json frontend/agent/vite.config.js ./

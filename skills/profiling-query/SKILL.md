@@ -17,14 +17,14 @@ description: "查询浏览器本地已导入的昇腾 Profiling：热算子、�
 - 模块耗时 → `get_module_breakdown`（指定 chunk 时传 `chunkK`，其他卡传 `card`）
 - 按名 / shape 搜 → `search_ops`（其他卡传 `card`）
 - chunk 对比 → `compare_chunks`（其他卡传 `card`）
-- 卡列表 → `list_cards`。快照里的 `cards` / `defaultCard` 已够用时不必再调
+- 卡列表 → `list_cards`（状态卡只给卡数/默认卡，需要完整卡列表和 pp/tp/ep 时调用）
 - 通信核 → `get_comm`（传 `card` 看指定卡）
 - 多卡对照 → `compare_cards`（传 `a`/`b` 或 `cards`；都不传时最多对比 8 张卡的总耗时、通信耗时和热算子）。这是整卡合计，不能代替同一次调用，也不能代替按段快慢卡
 - 按段快慢卡 → `compare_card_chunks`（可选 `cards`、`phase=prefill|decode`）。每段用模型 chunk 墙钟，累计 `slowN` / `dragUs`，并给出 `kind`（`hostGap`/`compute`/`wait`/`comm`）和 `idleUs`。问快慢卡优先用这个
 - 同一位置的同名算子 → `align_op`（传 `q`；可选 `cards`、`index`）。各卡按执行顺序的第 i 次是同一位置，开始时间可以不同。只看第几次时传 `index`（从 1 开始）
 - 某张卡上每次调用的开始时间 → `get_op_instances`（传 `q`；可选 `cards`、`t0`、`t1`）
 - Host 接口汇总 → `get_host_apis` / `search_host_apis` / `compare_host_apis`。挂载 Profiling 时把每张卡的 `api_statistic.csv` 留在浏览器，查询时才解析。已经挂过、还没有这份缓存的数据组，需要重新挂载同一目录。`card` 与设备侧相同。这是 Host 侧接口耗时，不是 kernel 耗时，也不是 ftrace
-- 概览已在快照里，不要调用 `get_overview`
+- 数据集概览 → `get_overview`（状态卡只给模型/层/chunk/卡数摘要；需要完整概览、阶段耗时和卡明细时调用）
 
 `card` 可以用 label（如 `tp1·ep1·rank1`）、`rank1` 或卡的 key。不传 `card` 时结果属于默认卡。引用数字时带上卡名。
 
