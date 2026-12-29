@@ -11,9 +11,7 @@ import {
   adjustSummaryCovered, buildSummaryPrompt, parseSummaryText, summaryStatusLines,
 } from './conversation_summary.js';
 import { summarizeTurns, summaryRequestTimeoutMs } from './summary_pipeline.js';
-import {
-  pageTitle, modelStructureHints, modelPageCtxFor, toolAllowedOnPage, skillPageStatus,
-} from './page_context.js';
+import { pageTitle, modelStructureHints, toolAllowedOnPage, skillPageStatus } from './page_context.js';
 import { createSummaryScheduler, historyCountThroughTail } from './summary_scheduler.js';
 import { HISTORY_MESSAGE_CAP, withinBaseMessageBudget } from './chat_message_budget.js';
 import { mergeSkillEntry, refillActiveSkills } from './skill_catalog.js';
@@ -1103,13 +1101,6 @@ function currentPage() {
   return 'workload-analysis';
 }
 
-function currentPageCtx() {
-  try {
-    if (typeof window !== 'undefined' && typeof window.paePageCtx === 'function') return window.paePageCtx();
-  } catch (e) { /* 页面上下文暂未上报时只按页面名回答 */ }
-  return null;
-}
-
 function querySource(id) {
   const bus = window.PA && window.PA.query;
   if (bus && typeof bus.get === 'function') {
@@ -1543,7 +1534,7 @@ function systemWithSnap(snap) {
   if (page === 'vllm-scheduler') extra += '用户正在看调度仿真。先 activate_skill("vllm-scheduler")，按 precision.pdMode 读 pd_mixed.md 或 pd_disagg.md，再用 simulate_scheduler 取 TTFT/TPOT；不要手编时延。hybrid 时可再激活 profiling-query。';
   if (page === 'host-analysis') extra += '用户正在看 Host 线程分析。先 activate_skill("host-analysis")，再用 get_host_context 取数字；尚未在本地打开 trace 则请用户在本页选择文件，不要编造时长。';
   if (page === 'workload-analysis') extra += '用户正在看负载分析。需要查询工具时先 activate_skill("profiling-query")。问慢卡或瓶颈时再读 references/triage.md。多卡对比、通信或各卡差异要传 card，不要只用默认卡的工具结果。状态卡 model 有值时再 activate_skill("community-daily")，用该模型 id 和 category=performance 调用 search_community_prs。items 是「性能」栏，relatedFeatures 是可能影响耗时的特性合入，categoryName 仍与模型页一致。';
-  if (page === 'vllm-model-visualize') extra += modelStructureHints(modelPageCtxFor(page, currentPageCtx()));
+  if (page === 'vllm-model-visualize') extra += modelStructureHints();
   if (page === 'home') extra += '用户在工作台。先创建数据组，再在组内挂载数据源；可介绍负载/显存/调度/Host/模型结构等页面能力，或请用户打开对应页。工作台访客数字与意见收集不在助手能力范围内。';
   if (page === 'community-daily') extra += '用户正在看社区日报。问最近 PR 时先 activate_skill("community-daily")，用页面上的模型名或特性名调用 search_community_prs。功能、性能、修复、其他与模型页词条一致，用 category，不要把性能当特性。Issue 数量和支持标记以页面快照为准，不要编。问某个特性怎么和本次 Profiling 或显存配合时，先 activate_skill("usage-guide")，本地数字仍走 profiling-query 或 kv-calculator。';
   if (page === 'guide') extra += '用户正在看使用说明和案例。先 activate_skill("usage-guide")，按每一节的使用说明和案例讲场景、页面内容和怎么提问；操作顺序以说明页为准。说明页上的调度和 Host 数字是测试数据示例，不要当成用户当前测量。';

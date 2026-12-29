@@ -237,7 +237,8 @@ console.log("2. host_memory KV + Index Cache 展示校验:");
   KVC.hostMemory.render(res);
   const kpiHtmlZero = fakeEl("kpi-tiles").innerHTML;
   ok(kpiHtmlZero.includes(">Per Token Size</span>") &&
-    (kpiHtmlZero.match(/<strong class="kpi-value">0<\/strong>/g) || []).length === 2, "加载时两种并发显示为 0");
+    kpiHtmlZero.includes(">0 B</span>") && kpiHtmlZero.includes(">0</span>"),
+    "加载时容量指标显示为 0");
   const memKpiVals = Array.from(kpiHtmlZero.matchAll(/<div class="kpi mem-kpi"[\s\S]*?<span class="kpi-label">([^<]+)<\/span>[\s\S]*?<span class="kpi-value mid">([^<]+)<\/span>/g))
     .map((m) => ({ label: m[1], val: m[2] }));
   for (const lbl of ["KV + Index Cache", "peak activation", "HCCL buffer", "NPU graph memory", "CANN + PTA + 算子"]) {
@@ -276,13 +277,128 @@ console.log("2. host_memory KV + Index Cache 展示校验:");
   const flashKpi = fakeEl("kpi-tiles").innerHTML;
   const flashMem = fakeEl("host-memory").innerHTML;
   eq(flashC.kv_cache_size, 3573616, "DeepSeek-V4-Flash KV Cache Size 对齐 GitCode");
-  ok(flashKpi.includes('<span>Prefill:</span> <strong class="kpi-value">64</strong>'),
-    "DeepSeek-V4-Flash Prefill 并发按 max_num_seqs=64 显示");
-  ok(flashKpi.includes('<span>Decode:</span> <strong class="kpi-value">64</strong>'),
-    "DeepSeek-V4-Flash Decode 并发按 max_num_seqs=64 显示");
+  ok(flashKpi.includes('<span class="kpi-value">64</span>'),
+    "DeepSeek-V4-Flash 最大并发按 max_num_seqs=64 显示");
   ok(flashMem.includes("3.401 GiB"), "DeepSeek-V4-Flash KV + Index Cache 显示 3.401 GiB");
   ok(flashMem.includes("0.251 GiB"), "DeepSeek-V4-Flash NPU graph memory 显示 0.251 GiB");
   ok(fakeEl("hero-memory").innerHTML.includes(">41<"), "DeepSeek-V4-Flash 预算显示 41 GiB");
+
+  const flashShortMmlRes = KVC.evaluate.evaluateFromConfig({
+    model: flashM.compute_name || flashM.name,
+    model_config: KVC.catalog.activeModelConfig(flashM, { currentVariant: flashV }),
+    weight_repo: KVC.catalog.variantKey(flashV),
+    quantization: flashV.quant || "w8a8",
+    device_type: "950DT",
+    npu_hbm_override_gb: 96,
+    num_npus: 8,
+    input_len: 16467,
+    output_len: 1024,
+    checkpoint_weight_gb_per_npu: 39.599,
+    enable_dsa_cp: true,
+    enable_prefix_caching: true,
+    serving: {
+      tp: 8, ep: 8, dp: 1, max_model_len: 123, max_num_seqs: 64,
+      max_num_batched_tokens: 8192, gpu_memory_utilization: 0.9,
+      block_size: 128, num_speculative_tokens: 7, spec_method: "dspark",
+    },
+  }, {});
+  const flashShortMmlC = flashShortMmlRes.combinations[0];
+  KVC.kpi.render(flashShortMmlRes);
+  KVC.hostMemory.render(flashShortMmlRes);
+  eq(flashShortMmlC.kv_cache_size, 71459, "max_model_len=123 仍计算 KV Cache Size");
+  ok(fakeEl("hero-memory").innerHTML.includes(">41<"), "max_model_len=123 仍显示预算");
+  ok(fakeEl("kpi-tiles").innerHTML.includes('<span class="kpi-value">64</span>'),
+    "max_model_len=123 仍显示最大并发");
+  ok(fakeEl("kpi-tiles").innerHTML.includes("123"), "max_model_len=123 时最长 token 使用该上限");
+
+  const flashTightMmlRes = KVC.evaluate.evaluateFromConfig({
+    model: flashM.compute_name || flashM.name,
+    model_config: KVC.catalog.activeModelConfig(flashM, { currentVariant: flashV }),
+    weight_repo: KVC.catalog.variantKey(flashV),
+    quantization: flashV.quant || "w8a8",
+    device_type: "950DT",
+    npu_hbm_override_gb: 96,
+    num_npus: 8,
+    input_len: 16467,
+    output_len: 1024,
+    checkpoint_weight_gb_per_npu: 39.599,
+    enable_dsa_cp: true,
+    enable_prefix_caching: true,
+    serving: {
+      tp: 8, ep: 8, dp: 1, max_model_len: 12349, max_num_seqs: 64,
+      max_num_batched_tokens: 8192, gpu_memory_utilization: 0.9,
+      block_size: 128, num_speculative_tokens: 7, spec_method: "dspark",
+    },
+  }, {});
+  const flashTightMmlC = flashTightMmlRes.combinations[0];
+  KVC.kpi.render(flashTightMmlRes);
+  KVC.hostMemory.render(flashTightMmlRes);
+  ok(flashTightMmlC.kv_cache_size > 0, "max_model_len=12349 仍计算 KV Cache Size");
+  ok(fakeEl("hero-memory").innerHTML.includes("<strong>"), "max_model_len=12349 仍显示预算");
+  ok(!fakeEl("kpi-tiles").innerHTML.includes(">—<"), "max_model_len=12349 不显示空指标");
+  ok(fakeEl("kpi-tiles").innerHTML.includes("12,349"), "max_model_len=12349 时最长 token 使用该上限");
+
+  const flashPrRes = KVC.evaluate.evaluateFromConfig({
+    model: flashM.compute_name || flashM.name,
+    model_config: KVC.catalog.activeModelConfig(flashM, { currentVariant: flashV }),
+    weight_repo: KVC.catalog.variantKey(flashV),
+    quantization: flashV.quant || "w8a8",
+    device_type: "950PR",
+    npu_hbm_override_gb: 128,
+    num_npus: 8,
+    input_len: 16467,
+    output_len: 1024,
+    checkpoint_weight_gb_per_npu: 39.599,
+    enable_dsa_cp: true,
+    enable_prefix_caching: true,
+    serving: {
+      tp: 8, ep: 8, dp: 1, max_model_len: 1048576, max_num_seqs: 64,
+      max_num_batched_tokens: 8192, gpu_memory_utilization: 0.9,
+      block_size: 128, num_speculative_tokens: 7, spec_method: "dspark",
+    },
+  }, {});
+  const flashPrC = flashPrRes.combinations[0];
+  KVC.kpi.render(flashPrRes);
+  KVC.hostMemory.render(flashPrRes);
+  const flashPrKpi = fakeEl("kpi-tiles").innerHTML;
+  const flashPrMem = fakeEl("host-memory").innerHTML;
+  eq(flashPrC.kv_cache_size, 6083855, "DeepSeek-V4-Flash 950PR KV Cache Size 对齐模板");
+  ok(flashPrKpi.includes('<span class="kpi-value">64</span>'),
+    "DeepSeek-V4-Flash 950PR 最大并发按 max_num_seqs=64 显示");
+  ok(flashPrMem.includes("3.401 GiB"), "DeepSeek-V4-Flash 950PR KV + Index Cache 显示 3.401 GiB");
+  ok(fakeEl("hero-memory").innerHTML.includes(">69.8<"), "DeepSeek-V4-Flash 950PR 预算显示 69.8 GiB");
+
+  const flashA2Res = KVC.evaluate.evaluateFromConfig({
+    model: flashM.compute_name || flashM.name,
+    model_config: KVC.catalog.activeModelConfig(flashM, { currentVariant: flashV }),
+    weight_repo: KVC.catalog.variantKey(flashV),
+    quantization: flashV.quant || "w8a8",
+    device_type: "A2",
+    npu_hbm_override_gb: 64,
+    num_npus: 8,
+    input_len: 16467,
+    output_len: 1024,
+    checkpoint_weight_gb_per_npu: 39.599,
+    enable_dsa_cp: true,
+    enable_prefix_caching: true,
+    serving: {
+      tp: 8, ep: 8, dp: 1, max_model_len: 1048576, max_num_seqs: 64,
+      max_num_batched_tokens: 8192, gpu_memory_utilization: 0.9,
+      block_size: 128, num_speculative_tokens: 7, spec_method: "dspark",
+    },
+  }, {});
+  const flashA2C = flashA2Res.combinations[0];
+  KVC.kpi.render(flashA2Res);
+  KVC.hostMemory.render(flashA2Res);
+  const flashA2Kpi = fakeEl("kpi-tiles").innerHTML;
+  const flashA2Mem = fakeEl("host-memory").innerHTML;
+  eq(flashA2C.kv_cache_size, 794871, "DeepSeek-V4-Flash A2 KV Cache Size 对齐源码");
+  ok(fakeEl("hero-memory").innerHTML.includes(">12.88<"), "DeepSeek-V4-Flash A2 预算显示 12.88 GiB");
+  ok(flashA2Kpi.includes('<span class="kpi-value">17</span>'), "DeepSeek-V4-Flash A2 最大并发显示 17");
+  ok(flashA2Mem.includes("0.662 GiB"), "DeepSeek-V4-Flash A2 HCCL buffer 显示 0.662 GiB");
+  ok(flashA2Mem.includes("6.761 GiB"), "DeepSeek-V4-Flash A2 KV + Index Cache 显示 6.761 GiB");
+  const flashA2LongToken = (flashA2Kpi.match(/可容纳最长token<\/span>[\s\S]*?<span class="kpi-value mid">([^<]+)</) || [])[1];
+  eq(flashA2LongToken, "454,656", "DeepSeek-V4-Flash A2 可容纳最长 token 显示 454,656");
 
   // 高 KV 场景与 PD 分离双 Sheet 切换 + KPI 联动校验
   const qwenM = byName.get("Qwen3-32B");
@@ -298,8 +414,6 @@ console.log("2. host_memory KV + Index Cache 展示校验:");
   const highC = highKvRes.combinations[0];
   const pdHigh = highC.pd_concurrency;
   const displayCap = highC.effective_concurrency.max_num_seqs;
-  const shownPrefill = Math.min(pdHigh.prefill.total_concurrency, displayCap);
-  const shownDecode = Math.min(pdHigh.decode.total_concurrency, displayCap);
   ok(Boolean(pdHigh && pdHigh.prefill && pdHigh.decode), "Qwen3-32B 产出 pd_concurrency.prefill / decode");
   ok(pdHigh.prefill.resident_held_blocks < pdHigh.decode.peak_held_blocks,
     `长输出 GQA P 节点常驻(${pdHigh.prefill.resident_held_blocks}) < D 节点峰值(${pdHigh.decode.peak_held_blocks})`);
@@ -330,17 +444,14 @@ console.log("2. host_memory KV + Index Cache 展示校验:");
   KVC.hostMemory.setActiveTab("prefill");
   const overflow = KVC.evaluate.evaluateFromConfig({ ...highInput, kv_cache_memory_gb: 48 }, {});
   eq(overflow.combinations[0].runtime_meta.feasibility.physical_fit, false, "手动 KV 预算导致显存不足");
-  KVC.kpi.render(overflow);
-  eq((fakeEl("kpi-tiles").innerHTML.match(/class="kpi-value">—/g) || []).length, 2, "不可行时 P/D 隐藏并发数");
   KVC.kpi.render(highKvRes);
   KVC.hostMemory.render(highKvRes);
   const kpiP = fakeEl("kpi-tiles").innerHTML;
   function checkCapacityTile(html) {
     ok(html.includes(">Max Concurrency</span>") && !html.includes("节点"), "并发标题独立于当前标签");
-    const rows = Array.from(html.matchAll(/<div class="kpi-row kpi-capacity"><span>(Prefill|Decode):<\/span> <strong class="kpi-value">([^<]+)<\/strong><\/div>/g));
-    eq(rows.length, 2, "两行并发");
-    eq(rows[0]?.[1] + " " + rows[0]?.[2], "Prefill " + shownPrefill, "第一行 Prefill");
-    eq(rows[1]?.[1] + " " + rows[1]?.[2], "Decode " + shownDecode, "第二行 Decode");
+    const raw = highC.effective_concurrency.sweep?.[0]?.effective_concurrency ?? 0;
+    const shown = Math.min(raw, displayCap);
+    ok(html.includes(`<span class="kpi-value">${shown}</span>`), "最大并发按 max_num_seqs 封顶");
   }
   checkCapacityTile(kpiP);
   const concP = fakeEl("concurrency").innerHTML;

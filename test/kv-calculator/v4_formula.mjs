@@ -350,9 +350,9 @@ console.log("DeepSeek-V4-Flash-0731(DSpark) 实测锚点:");
   // 自动预算(名义链 (64−3.5)×0.9 = 54.45)：权重 + 激活峰值 + 非 Torch (DP=1 无 DP HCCL)
   const auto = mk0731(null);
   eq(auto.peak_activation_gb > 0, true, "DSpark peak activation 由结构估算给出(>0)");
-  eq(auto.available_kv_gb, 13.5164, "A2 EP8 走 AllGather，DP1 无 DP buffer");
-  eq(auto.num_blocks, 3930, "自动预算 num_blocks = 3,930");
-  eq(auto.effective_concurrency.sweep[0].effective_concurrency, 20, "自动预算并发 = 20");
+  eq(auto.available_kv_gb, 13.0168, "自动预算可用 KV = 54.45 − 39.15 − act − nt (DP=1 扣除 50 MiB)");
+  eq(auto.num_blocks, 3784, "自动预算 num_blocks = 3,784");
+  eq(auto.effective_concurrency.sweep[0].effective_concurrency, 18, "自动预算并发 = 18");
 
   // spec 关闭:不建 draft 层 → 层元组回到 22,权重也不含 draft
   const noSpec = KVC.evaluate.evaluateFromConfig({

@@ -73,6 +73,7 @@
     { key: "pp_layer_partition", label: "PP 层数分配（可选）", type: "text",
       title: "按阶段填写主干层数，用英文逗号分隔。留空使用 vLLM 默认分层，不含草稿层。" },
     { key: "max_model_len", label: "max_model_len", type: "number", step: 1 },
+    { key: "max_num_seqs", label: "max_num_seqs", type: "number", step: 1 },
     { key: "max_num_batched_tokens", label: "max_num_batched_tokens", type: "number", step: 1 },
     { key: "gpu_memory_utilization", label: "gpu_memory_utilization", type: "number", min: 0.1, max: 0.99, step: 0.01 },
     { key: "block_size", label: "block_size", type: "number", step: 1 },
@@ -87,6 +88,7 @@
       { value: "on", label: "开" },
       { value: "off", label: "关" },
     ], title: "开=wq_b 复制(DSV4 默认);关=wq_b 按 TP 切分" },
+    { key: "async_scheduling", label: "async scheduling", type: "tri", triLabels: ["默认", "强制开", "强制关"] },
   ];
 
   // 表单分组:模型配置 / 芯片设置 / 并行策略 / 服务参数 / 负载参数 / 运行时
@@ -97,12 +99,14 @@
   const PARALLEL_FIELDS = byKey(SERVING_FIELDS, ["tp", "ep", "dp", "pp", "pp_layer_partition"]);
   // 运行时:KV Cache Memory 手动值 / NPU graph 张数 / CANN+PTA+算子预估
   const KVRT_FIELDS = byKey(BASIC_FIELDS, ["kv_cache_memory_gb", "aclgraph_count", "cann_gb"]);
-  const KV_DTYPE_FIELD = byKey(BASIC_FIELDS, ["kv_cache_dtype", "indexer_kv_dtype", "attention_backend"]);
-  const RUNTIME_FIELDS = byKey(SERVING_FIELDS, ["max_model_len",
+  const KV_DTYPE_FIELD = byKey(BASIC_FIELDS, ["kv_cache_dtype"]);
+  const EXTRA_DTYPE_FIELD = byKey(BASIC_FIELDS, ["indexer_kv_dtype", "attention_backend"]);
+  const RUNTIME_FIELDS = byKey(SERVING_FIELDS, ["max_model_len", "max_num_seqs",
     "max_num_batched_tokens", "gpu_memory_utilization"])
-    .concat(byKey(SERVING_FIELDS, ["block_size", "spec_type", "num_speculative_tokens"]))
+    .concat(byKey(SERVING_FIELDS, ["spec_type", "num_speculative_tokens", "block_size"]))
     .concat(KV_DTYPE_FIELD)
-    .concat(byKey(SERVING_FIELDS, ["enable_dsa_cp"]));
+    .concat(byKey(SERVING_FIELDS, ["enable_dsa_cp", "async_scheduling"]))
+    .concat(EXTRA_DTYPE_FIELD);
 
   // ---------- DOM helpers ----------
   function el(id) { return document.getElementById(id); }
@@ -376,8 +380,10 @@
     const lightning = state.currentModel && KVC.common.hasLightningIndexer(modelInnerConfig(state.currentModel));
     const indexer = el("f-indexer_kv_dtype");
     const step5 = modelInnerConfig(state.currentModel)?.model_type === "step5";
-    el("fw-indexer_kv_dtype").style.display = lightning || flash || v4 || miniIndex ? "" : "none";
-    indexer.disabled = !(lightning || flash || v4 || miniIndex);
+    // 线上源码的 V4 表单只展示 10 个服务参数；V4.1 等新增索引精度入口继续保留。
+    const showIndexer = Boolean((lightning || flash || miniIndex) && !v4);
+    el("fw-indexer_kv_dtype").style.display = showIndexer ? "" : "none";
+    indexer.disabled = !showIndexer;
     const indexOptions = Array.from(indexer.options || []);
     for (const item of indexOptions) {
       item.hidden = item.disabled = v4 ? !["auto", v4Index].includes(item.value)
@@ -570,7 +576,7 @@
     const baseServing = base.serving || {};
     const serving = Object.assign({}, baseServing);
     // 数值字段:非空覆盖,空=删键(走引擎回退链);dp 空时引擎按 world÷TP÷PP 推导
-    for (const k of ["max_model_len", "max_num_batched_tokens", "gpu_memory_utilization", "block_size", "dp"]) {
+    for (const k of ["max_model_len", "max_num_seqs", "max_num_batched_tokens", "gpu_memory_utilization", "block_size", "dp"]) {
       const v = numFromForm(k);
       if (v !== null) serving[k] = v;
       else delete serving[k];
@@ -580,9 +586,11 @@
     const partition = el("f-pp_layer_partition").value.trim();
     if (serving.pipeline_parallel_size > 1 && partition) serving.pp_layer_partition = partition;
     else delete serving.pp_layer_partition;
-    delete serving.max_num_seqs;
     delete serving.async_scheduling;
-    if (state.runtime?.async_scheduling != null) serving.async_scheduling = state.runtime.async_scheduling;
+    const asyncSel = el("f-async_scheduling").value;
+    if (asyncSel === "1") serving.async_scheduling = true;
+    else if (asyncSel === "2") serving.async_scheduling = false;
+    else if (state.runtime?.async_scheduling != null) serving.async_scheduling = state.runtime.async_scheduling;
     if (state.runtime?.async_scheduling_depth != null) serving.async_scheduling_depth = state.runtime.async_scheduling_depth;
     const tp = numFromForm("tp");
     if (tp !== null) serving.tp = tp;
@@ -663,6 +671,7 @@
       enableEp: isMoeForm && serving.enable_expert_parallel !== false,
       deviceType: el("f-device_type").value,
       mnbts: serving.max_num_batched_tokens || 8192,
+      maxBS: serving.max_num_seqs || 64,
       graphCount: graphCountForm,
       cannGB: cannGbForm,
       intermediateSize: extraActDims.intermediateSize || 0,
@@ -1335,6 +1344,8 @@
     for (const k of [...KVC.common.runtimeFields, "async_scheduling", "async_scheduling_depth"]) {
       if (data[k] != null) runtime[k] = data[k];
     }
+    if (data.async_scheduling === true) el("f-async_scheduling").value = "1";
+    else if (data.async_scheduling === false) el("f-async_scheduling").value = "2";
     const backend = data.attention_backend ?? data.attention_config?.backend;
     if (backend === "auto" || backend === "FLASHMLA_MEGA_ATTN_DSV41") {
       if (backend !== "auto" && el("f-attention_backend").disabled) throw new Error("该模型不支持 V4.1 FlashMLA");
@@ -1375,7 +1386,7 @@
     if (data.output_len !== undefined && data.output_len !== null && Number(data.output_len) >= 0) {
       el("f-output_len").value = String(Math.trunc(Number(data.output_len)));
     }
-    for (const k of ["max_model_len", "max_num_batched_tokens"]) {
+    for (const k of ["max_model_len", "max_num_seqs", "max_num_batched_tokens"]) {
       if (Number(data[k]) > 0 || (k === "max_model_len" && Number(data[k]) === -1)) el("f-" + k).value = String(data[k]);
     }
     // 服务化日志的块长覆盖。

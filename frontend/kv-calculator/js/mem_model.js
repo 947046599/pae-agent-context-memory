@@ -175,20 +175,20 @@
     const active = epActive && opts.hasLocalMoe !== false;
     const a2 = String(opts.deviceType).toLowerCase() === "a2";
     const fused = opts.megaMoe || (opts.fusedMc2 && ep <= 32);
-    // The profiling dummy run also exercises a small MC2 batch, even
-    // when the full profile batch uses AllGather/AllToAll.
-    const mc2 = active && !opts.lora && (fused || !a2 || (ep >= 16 && Math.floor(localExp) <= 24));
+    const mc2 = active && !opts.lora;
+    const mc2Depth = a2 && Number(opts.maxBS) > 0 ? Math.trunc(Number(opts.maxBS)) : MC2_BUFFER_DEPTH;
     const profileComm = !active ? "none" : opts.lora ? "AllToAll"
       : !mc2 ? "AllGather" : fused ? "Fused MC2" : "MC2";
     const hcclMC2 = !mc2 ? 0 : opts.mc2BufferMiB != null ? opts.mc2BufferMiB * MB / GIB
-      : (2 * (localExp * MC2_BUFFER_DEPTH * ep * align(align(2 * hidden, 32) + 64, 512)
-        + topk * MC2_BUFFER_DEPTH * align(2 * hidden, 512))) / GIB;
+      : (2 * (localExp * mc2Depth * ep * align(align(2 * hidden, 32) + 64, 512)
+        + topk * mc2Depth * align(2 * hidden, 512))) / GIB;
     const hccl = hcclDP + hcclTP + hcclEP + hcclMC2 + hcclPP;
     const cann = (opts.cannGB !== undefined && opts.cannGB !== null
       && Number.isFinite(Number(opts.cannGB)))
       ? Math.max(0, Number(opts.cannGB)) : 1.0;
     return {
-      hcclPP, profileComm, hccl: hccl, hcclDP: hcclDP, hcclTP: hcclTP, hcclEP: hcclEP, hcclMC2: hcclMC2,
+      hcclPP, profileComm, mc2BufferDepth: mc2Depth, maxBS: opts.maxBS,
+      hccl: hccl, hcclDP: hcclDP, hcclTP: hcclTP, hcclEP: hcclEP, hcclMC2: hcclMC2,
       cann: cann,
       // NPU graph 不计入(在 available_kv 算完后才 capture_model)
       nonTorch: hccl + cann,
@@ -261,7 +261,7 @@
       hcclTP: hcclTP,
       hcclEP: hcclEP,
       hcclMC2: hcclMC2,
-      mc2BufferDepth: MC2_BUFFER_DEPTH, mc2BufferMiB: opts.mc2BufferMiB,
+      mc2BufferDepth: ntParts.mc2BufferDepth, maxBS: opts.maxBS, mc2BufferMiB: opts.mc2BufferMiB,
       aclgraph: aclgraph,
       cann: cann,
       os: os,

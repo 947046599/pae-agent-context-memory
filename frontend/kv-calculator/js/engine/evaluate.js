@@ -269,6 +269,7 @@
       draftWorkspaceBytes: lastStage && opts.runtimeSpecTokens ? (rt.draft_workspace_gb || 0) * GIB : 0,
       lora: rt.enable_lora, fusedMc2: Number(rt.additional_config?.enable_fused_mc2) === 1,
       megaMoe: rt.additional_config?.use_cann_megamoe === true,
+      maxBS: opts.maxNumSeqs,
       mnbts: mnbtsForMem, graphCount, cannGB,
       isMoe: isMoeFlag, enableEp, osGB: osRes, deviceType: opts.deviceType || "",
       intermediateSize, visionHidden: visionTokens ? visionHidden : 0, visionInter, visionHeads, visionTokens,
@@ -346,7 +347,7 @@
         aclgraph: npuGraphGb, activation: peakAct, nonTorch,
         graphSource: !graphCount ? "disabled" : npuGraphDefault != null ? "override" : "count_estimate",
         intermediateSize, isVL, visionHidden, visionInter, visionHeads, visionTokens,
-        dp, tp, ep: epResolved, mnbts: mnbtsForMem,
+        dp, tp, ep: epResolved, maxBS: opts.maxNumSeqs, mnbts: mnbtsForMem,
         graphCount, cannGB,
       }),
     };
@@ -1616,10 +1617,6 @@
     const maxPos = Math.trunc(dget(profile, "max_position_embeddings", null) || 0);
     const v4MaxModelLen = Math.trunc(maxPos || seqLen || 0);
     const resolvedMaxModelLen = Math.trunc(maxModelLenArg || v4MaxModelLen || 0);
-    if (resolvedMaxModelLen > 0 && inputLen + outputLen > resolvedMaxModelLen) {
-      throw new Error("模板后输入 " + inputLen + " + 输出 " + outputLen
-        + " 超出 max_model_len=" + resolvedMaxModelLen);
-    }
     const resolvedMaxNumSeqs = Math.trunc(maxNumSeqsArg
       || dget(defaults, "max_num_seqs_default", null) || 64);
     const mnsSource = (maxNumSeqsArg !== null && maxNumSeqsArg !== undefined)

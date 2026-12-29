@@ -145,10 +145,8 @@ for (const [name, old, needed] of [
 }
 
 assert.equal(base.runtime_meta.rank_page_bytes_per_token, 18432);
-assert.throws(
-  () => combo({ ...q, serving: { ...q.serving, max_model_len: 4096 } }),
-  /max_model_len/,
-);
+const shortMml = combo({ ...q, serving: { ...q.serving, max_model_len: 4096 } });
+assert.ok(shortMml.kv_cache_size > 0);
 assert.throws(
   () => combo({ ...q, serving: { ...q.serving, gpu_memory_utilization: 1.2 } }),
   /gpu_memory_utilization/,
@@ -195,14 +193,12 @@ for (const m of ms) {
     [e.bytes, e.blocks, e.p, e.d],
     m.name,
   );
-  assert.throws(
-    () =>
-      combo({
-        ...i,
-        input_len: 8192,
-        serving: { ...i.serving, max_model_len: 4096 },
-      }),
-    /max_model_len/,
+  assert.ok(
+    combo({
+      ...i,
+      input_len: 8192,
+      serving: { ...i.serving, max_model_len: 4096 },
+    }).kv_cache_size > 0,
     m.name,
   );
   for (const dev of ["950DT", "950PR", "A2", "A3"])
@@ -226,11 +222,12 @@ for (const m of ms) {
         Math.abs(Math.max(0, exp) - b.available_kv_gb) <= 0.000051,
         m.name,
       );
-      assert.deepEqual(
-        brief(combo({ ...x, serving: { ...x.serving, max_num_seqs: 1 } })),
-        brief(b),
-        m.name,
-      );
+      const mns1 = combo({ ...x, serving: { ...x.serving, max_num_seqs: 1 } });
+      if (dev === "A2" && mc.hcclMC2 > 0) {
+        assert.equal(mns1.mem_components.mc2BufferDepth, 1, m.name);
+      } else {
+        assert.deepEqual(brief(mns1), brief(b), m.name);
+      }
       assertBoundary(b, m.name + dev + asyncOn);
       devices++;
     }

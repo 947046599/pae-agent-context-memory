@@ -638,6 +638,15 @@ console.log("13. DSpark spec_method & host_memory sync / SWA rendering:");
   app.selectByName("DeepSeek-V4-Flash-0731");
   eq(fakeEl("f-gpu_memory_utilization").value, "0.9",
     "DeepSeek-V4-Flash 默认 gpu_memory_utilization 对齐 GitCode 页面");
+  ok(fakeEl("form-runtime").innerHTML.includes("f-max_num_seqs"),
+    "DeepSeek-V4-Flash 表单渲染 max_num_seqs");
+  ok(fakeEl("form-runtime").innerHTML.includes("f-async_scheduling"),
+    "DeepSeek-V4-Flash 表单渲染 async scheduling");
+  eq(fakeEl("f-max_num_seqs").value, 64, "DeepSeek-V4-Flash max_num_seqs 默认 64");
+  eq(fakeEl("fw-indexer_kv_dtype").style.display, "none",
+    "DeepSeek-V4-Flash 不额外展示索引缓存精度");
+  eq(fakeEl("fw-attention_backend").style.display, "none",
+    "DeepSeek-V4-Flash 不额外展示 V4.1 注意力后端");
   app.selectByName("DeepSeek-V4.1-Flash-1017");
   fakeEl("f-spec_type").value = "mtp";
   fakeEl("f-num_speculative_tokens").value = "5";
@@ -645,7 +654,7 @@ console.log("13. DSpark spec_method & host_memory sync / SWA rendering:");
   const effIn = app.buildEffInput();
   eq(effIn.spec_method, "dspark", "buildEffInput preserves dspark spec_method on V4.1 when draft weights are DSpark");
   eq(effIn.serving.async_scheduling, undefined, "buildEffInput does not send serving.async_scheduling from UI");
-  eq(effIn.serving.max_num_seqs, undefined, "buildEffInput does not send serving.max_num_seqs from UI");
+  eq(effIn.serving.max_num_seqs, 64, "buildEffInput sends serving.max_num_seqs from UI");
   eq(app.state.result && app.state.result.combinations[0].v41_layout.draft_slots, 4,
     "V4.1 UI computes draft_slots = spec - 1 = 4");
   eq(app.state.result && app.state.result.combinations[0].v41_layout.async_scheduling, true,

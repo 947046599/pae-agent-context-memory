@@ -107,7 +107,7 @@ assert.equal(combo(bridge.mergeOverrides(draft, {num_speculative_tokens:0},
   {resliceCachedWeights:()=>({total:25})})).pd_concurrency.decode.end_slot_tokens, 4095 + 1023);
 
 const a2 = scenario("Qwen3-30B-A3B", {device_type:"A2", quantization:"bf16"});
-assert.equal(combo(a2).mem_components.hcclMC2, 0);
+assert.ok(combo(a2).mem_components.hcclMC2 > 0);
 assert.ok(combo({...a2, num_npus:16, dp:2}).mem_components.hcclMC2 > 0);
 assert.equal(combo({...a2, num_npus:16, dp:2, enable_lora:true}).mem_components.hcclMC2, 0);
 const q = scenario("Qwen3-8B", {npu_hbm_override_gb:32, kv_cache_memory_gb:1.28});

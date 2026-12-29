@@ -579,13 +579,9 @@
     const poolBlockSize = num(c.block_size) || 0;
     const maxModelLen = num(kv.max_model_len) || num(c.max_model_len) || 0;
     const poolTokens = poolBlocks * poolBlockSize;
-    const pdSingleMax = (!zero && c.pd_concurrency && c.pd_concurrency[activePdTab]
-      && c.pd_concurrency[activePdTab].single_max_tokens != null)
-      ? c.pd_concurrency[activePdTab].single_max_tokens : null;
     const singleMaxTokens = zero ? 0
-      : (pdSingleMax !== null ? pdSingleMax
-        : (num(c.single_max_tokens) !== null ? num(c.single_max_tokens)
-          : (maxModelLen > 0 ? Math.min(poolTokens, maxModelLen) : poolTokens)));
+      : (num(c.single_max_tokens) !== null ? num(c.single_max_tokens)
+        : (maxModelLen > 0 ? Math.min(poolTokens, maxModelLen) : poolTokens));
     const g = (x) => F.fmtGiB(x, 3);
     const pct = deviceHbm ? ((total / deviceHbm) * 100).toFixed(1) : "—";
 

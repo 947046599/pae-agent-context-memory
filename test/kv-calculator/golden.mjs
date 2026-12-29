@@ -284,12 +284,6 @@ if (!EVAL_READY) {
         : snapshot[preset.id];
       assert.ok(expected, "缺失 golden " + preset.id);
       const evaluate = () => KVC.evaluate.evaluateFromConfig(replayInput(preset.input, expected));
-      // 旧快照的 16k 输入 + 1k 输出超过固定 16k 上限。
-      if (preset.id === "glm-5.2-w4a8c8-a2-16k1k") {
-        assert.throws(evaluate, /超出 max_model_len=16384/);
-        report(preset.id, []);
-        continue;
-      }
       const got = evaluate();
       const diffs = [];
       diff(expected, got, preset.id, diffs);
