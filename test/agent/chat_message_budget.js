@@ -93,6 +93,7 @@ assert.equal(withinBaseMessageBudget(null, '问'), true);
 const main = fs.readFileSync(new URL('../../frontend/agent/src/main.js', import.meta.url), 'utf8');
 assert.ok(main.includes('trimAgentItems(beforeItems, contextCaps().history, HISTORY_MESSAGE_CAP)'), '每轮结束按消息上限裁剪');
 assert.ok(main.includes('withinBaseMessageBudget('), '发送前检查消息条数预算');
-assert.ok(main.includes('const removedItems = groups[0] || [];') && main.includes('await archiveTrimmedItems(conv.id, removedItems);'), '消息裁剪的旧轮次仍归档');
+assert.ok(main.includes('const removedItems = groups[0] || [];') && main.includes('await commitTrimmedConversation(conv, candidate, removedItems);'), '消息裁剪的旧轮次仍原子归档');
+assert.ok(!main.includes('await archiveTrimmedItems('), '裁剪与归档不再拆成两个非原子调用');
 
 console.log('test/agent/chat_message_budget.js 通过');

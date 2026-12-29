@@ -1,3 +1,5 @@
+import { planArchiveWrite } from './archive_budget.js';
+
 /** 浏览器级对话存档（IndexedDB）：跨标签页/重启可见，按对话 id 分条存取。 */
 export const CONVERSATION_DB_NAME = 'paeAgentStore';
 export const CONVERSATION_DB_VERSION = 2;
@@ -73,6 +75,83 @@ export async function writeConversationRows(db, rows, removedIds) {
   for (const id of removeList) store.delete(id);
   await transactionDone(tx);
   return { written: putList.length, removed: removeList.length };
+}
+
+/**
+ * 原子提交一次裁剪：写入裁剪后的对话行、追加/淘汰归档，三者处于同一个事务。
+ * 事务失败时不会留下“对话已裁剪但归档没写进去”的状态。
+ */
+export function commitTrimmedState(db, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  if (!db) return Promise.reject(new Error('IndexedDB 未打开'));
+  return new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = db.transaction([CONVERSATION_STORE_NAME, ARCHIVE_STORE_NAME], 'readwrite');
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    const conversationStore = tx.objectStore(CONVERSATION_STORE_NAME);
+    const archiveStore = tx.objectStore(ARCHIVE_STORE_NAME);
+    let request;
+    try {
+      request = archiveStore.getAll();
+    } catch (e) {
+      try { tx.abort(); } catch (e2) { /* 事务已结束 */ }
+      reject(e);
+      return;
+    }
+    let result = null;
+    request.onsuccess = () => {
+      try {
+        const archives = Array.isArray(request.result) ? request.result : [];
+        const plan = planArchiveWrite({
+          totalBudgetChars: opts.totalBudgetChars,
+          archiveBudgetChars: opts.archiveBudgetChars,
+          conversationChars: opts.conversationChars,
+          convId: opts.archiveConvId,
+          items: opts.archiveItems,
+          archives,
+          now: opts.now,
+        });
+        const beforeById = new Map(archives.map((row) => [String(row.id), row]));
+        if (opts.conversationRow) conversationStore.put(opts.conversationRow);
+        for (const row of plan.rows) {
+          const before = beforeById.get(String(row.id));
+          const changed = !before
+            || before.updatedAt !== row.updatedAt
+            || !Array.isArray(before.items)
+            || JSON.stringify(before.items) !== JSON.stringify(row.items);
+          if (changed) archiveStore.put(row);
+        }
+        for (const id of plan.removedIds) archiveStore.delete(String(id));
+        result = plan;
+      } catch (e) {
+        try { tx.abort(); } catch (e2) { /* 事务已结束 */ }
+        reject(e);
+      }
+    };
+    request.onerror = () => reject(request.error || new Error('读取归档失败'));
+    tx.oncomplete = () => {
+      if (!result) {
+        reject(new Error('裁剪事务未生成提交结果'));
+        return;
+      }
+      resolve({
+        rows: result.rows,
+        removedIds: result.removedIds,
+        archiveChars: result.archiveChars,
+        totalChars: result.totalChars,
+        archiveBudgetChars: result.archiveBudgetChars,
+        evictedTurns: result.evictedTurns,
+        droppedTurns: result.droppedTurns,
+        droppedItems: result.droppedItems,
+      });
+    };
+    tx.onerror = () => reject(tx.error || new Error('裁剪写入失败'));
+    tx.onabort = () => reject(tx.error || new Error('裁剪写入中止'));
+  });
 }
 
 /** 读取某条对话的只读原文归档（被裁剪掉的完整 SDK 条目，不进入模型上下文）。 */

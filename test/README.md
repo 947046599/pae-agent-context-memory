@@ -10,6 +10,7 @@ test/
   verify_static_cache.py        JS/CSS 内容 hash（?h=）与 immutable 缓存头
   verify_web_fetch_url.py       web_fetch URL 校验（SSRF / allowlist，无网络）
   agent/
+    archive_budget.js            归档预算：总量约束、最旧轮次淘汰与超大轮次保底
     card_arg.js                 助手工具参数归一（模型把可选卡参数写成 "null" 字符串）
     agent_session.js            SDK Session 适配与历史条目：完整工具结果存取、纯文本视图、按轮裁剪
     session_sdk_integration.js  真实 SDK 集成：run(..., {session}) 自动存取工具调用/结果并跨轮回放
@@ -18,7 +19,7 @@ test/
     skill_catalog.js            技能目录回填：目录晚于正文加载时补回 tools 并同步缓存
     session_store.js            助手会话按 sid 存取 sessionStorage（刷新可恢复、会话隔离、坏数据兜底）
     conversation_store.js       对话列表归一/落盘行转换、标题、数量上限、旧单会话数据迁移
-    conversation_idb.js         IndexedDB 存档薄封装：打开/读取/事务写入对话记录与只读原文归档
+    conversation_idb.js         IndexedDB 原子提交：裁剪对话、追加/淘汰归档同成同败
     conversation_repository.js  浏览器级对话仓库：IndexedDB 优先、旧 sessionStorage 合并迁移、跨标签页变更广播、归档追加/读取/删除
     conversation_summary.js     对话摘要纯函数：字段归一、提示构建、裁剪平移、摘要模式/异常文案
     summary_digest.js           摘要提要与保底：按轮提取问答/工具精确数字/技能摘录、按轮分批（默认 1.6 万字符）、本地 extractive 摘要
@@ -77,6 +78,7 @@ test/
 node test/query/core.js
 node test/query/group.js
 node test/query/servicelog_map.js
+node test/agent/archive_budget.js
 node test/agent/card_arg.js
 node test/agent/agent_session.js
 node test/agent/session_sdk_integration.js
@@ -85,6 +87,7 @@ node test/agent/skill_state.js
 node test/agent/session_store.js
 node test/agent/conversation_store.js
 node test/agent/conversation_repository.js
+node test/agent/conversation_idb.js
 node test/agent/conversation_summary.js
 node test/agent/summary_digest.js
 node test/agent/summary_pipeline.js

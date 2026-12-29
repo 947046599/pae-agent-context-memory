@@ -9,6 +9,7 @@ if [[ ! -x "$PYTHON" ]]; then PYTHON=python3; fi
 node test/query/core.js
 node test/query/group.js
 node test/query/servicelog_map.js
+node test/agent/archive_budget.js
 node test/agent/card_arg.js
 node test/agent/agent_session.js
 node test/agent/session_sdk_integration.js
@@ -18,6 +19,7 @@ node test/agent/skill_catalog.js
 node test/agent/session_store.js
 node test/agent/conversation_store.js
 node test/agent/conversation_repository.js
+node test/agent/conversation_idb.js
 node test/agent/conversation_summary.js
 node test/agent/summary_digest.js
 node test/agent/summary_pipeline.js

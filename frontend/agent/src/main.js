@@ -24,7 +24,7 @@ import { createAgentSession } from './agent_session.js';
 import { activeSkillIdsFromItems } from './skill_state.js';
 import { slimToolResult } from './tool_result_view.js';
 import {
-  STORAGE_TOTAL_CHARS, indexedDbBudgetChars, coveredLeadingTurns, dropOneCoveredTurn, storageSummaryPlan,
+  STORAGE_TOTAL_CHARS, indexedDbBudgetChars, coveredLeadingTurns, storageSummaryPlan,
 } from './storage_guard.js';
 import {
   applyCalibration, contextMeterView, extractRunUsage, updateCalibration,
@@ -40,6 +40,7 @@ import {
 import {
   ageFetchScratch, formatFetchIndex,
 } from './fetch_view.js';
+import { archiveBudgetChars } from './archive_budget.js';
 
 configureContextBudget(globalThis.PAE_AGENT_CONFIG);
 
@@ -301,13 +302,6 @@ function syncCurrentSkillsFromHistory(conv) {
   return ids;
 }
 
-function syncStoredSkillsFromHistory(conv) {
-  if (!conv) return [];
-  const ids = activeSkillIdsFromItems(conv.items || []);
-  conv.skills = ids;
-  return ids;
-}
-
 function loadConversationState(conv) {
   if (!conv) return;
   if (!Array.isArray(conv.items)) conv.items = itemsFromHistory(conv.history || []);
@@ -356,13 +350,19 @@ function writeSessionNow() {
   const maxChars = storeBudgetChars;
   let rows;
   let chars;
+  let conversationChars = 0;
+  let archiveChars = 0;
   try {
     rows = storedConversationRows(conversations);
-    chars = JSON.stringify({ v: CONVERSATION_VERSION, activeId: activeConvId, conversations: rows }).length;
+    conversationChars = JSON.stringify({ v: CONVERSATION_VERSION, activeId: activeConvId, conversations: rows }).length;
+    archiveChars = storeRepo ? storeRepo.archiveChars : 0;
+    chars = conversationChars + archiveChars;
   } catch (e) {
     return { ok: false, reason: 'error', chars: 0, maxChars };
   }
-  if (chars > maxChars) return { ok: false, reason: 'budget', chars, maxChars };
+  if (chars > maxChars) {
+    return { ok: false, reason: 'budget', chars, conversationChars, archiveChars, maxChars };
+  }
   // IndexedDB 按对话记录落盘：只提交当前对话的变更，超过 30 条上限的旧记录随后删除。
   storeDirtyIds.add(conv.id);
   const kept = new Set(rows.map((row) => row.id));
@@ -373,7 +373,7 @@ function writeSessionNow() {
     }
   }
   scheduleStoreFlush();
-  return { ok: true, chars, maxChars };
+  return { ok: true, chars, conversationChars, archiveChars, maxChars };
 }
 
 function persistSession() {
@@ -407,14 +407,89 @@ function handleStoreFlushError() {
   setStorageNotice('本地存储写入失败：刷新后可能丢失最新内容，请检查浏览器存储设置。');
 }
 
-/** 把被裁掉的旧轮次原文追加到只读归档（不进入模型上下文）；归档失败不影响压缩与回答。 */
-async function archiveTrimmedItems(convId, items) {
-  if (!convId || !Array.isArray(items) || !items.length || !storeRepo) return;
+function conversationPayloadChars(list, activeId) {
+  const rows = storedConversationRows(list);
+  return JSON.stringify({ v: CONVERSATION_VERSION, activeId, conversations: rows }).length;
+}
+
+function nextConversationUpdatedAt(conv) {
+  let latestOther = 0;
+  for (const item of conversations) {
+    if (item && item.id !== conv.id && item.updatedAt > latestOther) latestOther = item.updatedAt;
+  }
+  return Math.max(Date.now(), latestOther + 1);
+}
+
+function prepareTrimmedConversation(conv, keptItems, options) {
+  const opts = options || {};
+  const candidate = {
+    ...conv,
+    items: Array.isArray(keptItems) ? keptItems : [],
+    fetch: Array.isArray(opts.fetch) ? opts.fetch : conv.fetch,
+  };
+  candidate.history = historyFromItems(candidate.items);
+  candidate.skills = activeSkillIdsFromItems(candidate.items);
+  candidate.title = titleFromHistory(candidate.history);
+  if (opts.summary !== undefined) candidate.summary = opts.summary;
+  if (opts.droppedTextCount > 0 && candidate.summary) {
+    candidate.summary = adjustSummaryCovered(candidate.summary, opts.droppedTextCount);
+  }
+  if (opts.touch !== false) candidate.updatedAt = nextConversationUpdatedAt(conv);
+  return candidate;
+}
+
+function applyTrimmedConversation(conv, candidate) {
+  const active = conv.id === activeConvId;
+  const fetchChanged = candidate.fetch !== conv.fetch;
+  Object.assign(conv, candidate);
+  if (!active) return;
+  applyActiveSkillIds(conv.skills || []);
+  chatHistory = historyFromItems(conv.items || []);
+  conv.history = chatHistory;
+  if (fetchChanged) {
+    fetchScratch = (conv.fetch || []).map((entry) => ({ ...entry }));
+    fetchScratchSeq = fetchScratch.reduce((max, entry) => Math.max(max, Number(entry.id) || 0), 0);
+  }
+}
+
+function archiveResultNotice(result) {
+  if (!result) return '';
+  if (result.droppedTurns > 0) {
+    return '归档空间不足，有 ' + result.droppedTurns + ' 个较早轮次未保存原文。';
+  }
+  if (result.evictedTurns > 0) {
+    return '归档空间有限，已清理更早的 ' + result.evictedTurns + ' 个归档轮次。';
+  }
+  return '';
+}
+
+/** 先由仓库层原子提交对话裁剪与归档，成功后才更新内存，避免先裁后写导致原文丢失。 */
+async function commitTrimmedConversation(conv, candidate, removedItems) {
+  if (!storeRepo || !conv || !candidate || !Array.isArray(removedItems) || !removedItems.length) return null;
+  const list = conversations.map((item) => (item.id === conv.id ? candidate : item));
+  const conversationChars = conversationPayloadChars(list, activeConvId);
+  const totalBudgetChars = storeMode === 'idb' ? storeBudgetChars : STORAGE_TOTAL_CHARS;
+  const row = storeMode === 'idb' ? storedConversationRows([candidate])[0] : null;
   try {
-    await storeRepo.appendArchive(convId, items);
-    if (archiveUiHook) archiveUiHook(convId);
+    const result = await storeRepo.commitTrimmed({
+      conversationRow: row,
+      archiveConvId: conv.id,
+      archiveItems: removedItems,
+      conversationChars,
+      totalBudgetChars,
+      now: candidate.updatedAt || Date.now(),
+    });
+    applyTrimmedConversation(conv, candidate);
+    refreshContextMeter();
+    storeDirtyIds.delete(conv.id);
+    if (archiveUiHook) archiveUiHook(conv.id);
+    return result;
   } catch (e) {
-    /* 归档失败不阻断对话 */
+    storageState.dirty = true;
+    console.warn('agent_archive_commit_failed message='
+      + String(e && e.message ? e.message : e).replace(/\s+/g, ' ').slice(0, 200));
+    setStorageNotice('归档写入失败，当前对话原文仍保留；请检查浏览器存储空间。');
+    return null;
   }
 }
 
@@ -536,6 +611,9 @@ async function initConversationStore() {
   storeReady = true;
   storeRepo.subscribe(() => { void handleRemoteStoreChange(); });
   if (storeMode === 'idb') scheduleStoreFlush(!!(saved && saved.imported));
+  if (storeMode === 'idb' && storeRepo && storeRepo.archiveChars > archiveBudgetChars(storeBudgetChars)) {
+    void ensureStorageFits();
+  }
 }
 
 /** 按浏览器给本源的存储配额决定 IndexedDB 对话预算；读不到配额时用默认上限。 */
@@ -566,21 +644,26 @@ async function finishChatTurn() {
   const before = historyFromItems(beforeItems).length;
   const trimmedItems = trimAgentItems(beforeItems, contextCaps().history, HISTORY_MESSAGE_CAP);
   const removedItems = beforeItems.slice(0, Math.max(0, beforeItems.length - trimmedItems.length));
+  const nextFetch = ageFetchScratch(fetchScratch, fetchTouchedThisTurn);
+  if (removedItems.length) {
+    const droppedTextCount = Math.max(0, before - historyFromItems(trimmedItems).length);
+    const candidate = prepareTrimmedConversation(conv, trimmedItems, {
+      fetch: nextFetch,
+      droppedTextCount,
+    });
+    const committed = await commitTrimmedConversation(conv, candidate, removedItems);
+    if (!committed) return;
+    persistSession();
+    const notice = archiveResultNotice(committed);
+    if (notice) setStorageNotice(notice);
+    return;
+  }
   conv.items = trimmedItems;
   syncCurrentSkillsFromHistory(conv);
   chatHistory = historyFromItems(conv.items);
   conv.history = chatHistory;
-  adjustSummaryOnTrim(Math.max(0, before - chatHistory.length));
-  fetchScratch = ageFetchScratch(fetchScratch, fetchTouchedThisTurn);
+  fetchScratch = nextFetch;
   persistSession();
-  if (removedItems.length) await archiveTrimmedItems(conv.id, removedItems);
-}
-
-function adjustSummaryOnTrim(dropped) {
-  if (!dropped) return;
-  const conv = currentConversation();
-  if (!conv || !conv.summary) return;
-  conv.summary = adjustSummaryCovered(conv.summary, dropped);
 }
 
 function currentSummaryBlock() {
@@ -704,18 +787,22 @@ async function compactHistoryWithSummary() {
   if (groups.length <= SUMMARY_KEEP_TAIL_TURNS) return false;
   const drop = groups.length - SUMMARY_KEEP_TAIL_TURNS;
   const toSummarizeItems = groups.slice(0, drop).flat();
+  const keptItems = groups.slice(drop).flat();
   if (historyFromItems(toSummarizeItems).length < 2) return false;
   try {
     const result = await summarizeItems(conv.summary, toSummarizeItems);
     if (!result || !result.summary) return false;
-    conv.summary = { ...result.summary, covered: 0, mode: result.mode, updatedAt: Date.now() };
-    conv.items = groups.slice(drop).flat();
-    syncCurrentSkillsFromHistory(conv);
-    chatHistory = historyFromItems(conv.items);
-    conv.history = chatHistory;
-    applySummaryResult(conv, result);
+    const nextSummary = { ...result.summary, covered: 0, mode: result.mode, updatedAt: Date.now() };
+    const candidate = prepareTrimmedConversation(conv, keptItems, {
+      fetch: fetchScratch,
+      summary: nextSummary,
+    });
+    applySummaryResult(candidate, result);
+    const committed = await commitTrimmedConversation(conv, candidate, toSummarizeItems);
+    if (!committed) return false;
     persistSession();
-    await archiveTrimmedItems(conv.id, toSummarizeItems);
+    const notice = archiveResultNotice(committed);
+    if (notice) setStorageNotice(notice);
     return true;
   } catch (e) {
     return false;
@@ -731,21 +818,59 @@ async function cleanupStorageToFit() {
   storageState.cleaning = true;
   let res = writeSessionNow();
   storageState.lastResult = res;
-  if (res.ok) {
+  const archiveOverShare = storeMode === 'idb' && storeRepo
+    && storeRepo.archiveChars > archiveBudgetChars(storeBudgetChars);
+  if (res.ok && !archiveOverShare) {
     storageState.dirty = false;
     setStorageNotice('');
     return true;
   }
-  if (!isStoragePressure(res)) {
+  if (!res.ok && !isStoragePressure(res)) {
     storageState.dirty = true;
     setStorageNotice('本地存储写入失败：刷新后可能丢失最新内容，请检查浏览器存储设置。');
     return false;
   }
 
+  if (storeMode === 'idb' && storeRepo) {
+    let enforced = null;
+    try {
+      enforced = await storeRepo.enforceArchiveBudget({
+        conversationChars: Number.isFinite(+res.conversationChars)
+          ? res.conversationChars
+          : conversationPayloadChars(conversations, activeConvId),
+        totalBudgetChars: storeBudgetChars,
+      });
+    } catch (e) {
+      storageState.dirty = true;
+      setStorageNotice('归档空间整理失败，当前对话原文仍保留；请检查浏览器存储空间。');
+      return false;
+    }
+    res = writeSessionNow();
+    storageState.lastResult = res;
+    if (res.ok) {
+      storageState.dirty = false;
+      if (archiveUiHook) archiveUiHook(activeConvId);
+      setStorageNotice(enforced && enforced.evictedTurns > 0
+        ? '本地归档空间已整理，已清理更早的 ' + enforced.evictedTurns + ' 个归档轮次。'
+        : '');
+      return true;
+    }
+    if (!isStoragePressure(res)) {
+      storageState.dirty = true;
+      setStorageNotice('本地存储写入失败：刷新后可能丢失最新内容，请检查浏览器存储设置。');
+      return false;
+    }
+  }
+
   setStorageNotice('本地空间不足，正在整理旧对话…');
   const skipped = new Set();
   let summaryFailed = false;
+  let pendingArchiveNotice = '';
+  let targetSummary = null;
+  let targetSummaryResult = null;
   for (let guard = 0; guard < 1000; guard++) {
+    targetSummary = null;
+    targetSummaryResult = null;
     const candidates = conversations
       .filter((c) => c && c.id !== activeConvId && !skipped.has(c.id))
       .sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
@@ -770,11 +895,10 @@ async function cleanupStorageToFit() {
           skipped.add(c.id);
           continue;
         }
-        c.summary = {
+        targetSummary = {
           ...result.summary, covered: plan.coveredTarget, mode: result.mode, updatedAt: Date.now(),
         };
-        applySummaryResult(c, result);
-        storeDirtyIds.add(c.id);
+        targetSummaryResult = result;
         target = c;
         break;
       }
@@ -783,15 +907,27 @@ async function cleanupStorageToFit() {
     if (target.id === activeConvId) { skipped.add(target.id); continue; }
     const turnsBefore = splitAgentTurns(target.items || []);
     const removedItems = turnsBefore.length ? turnsBefore[0] : [];
-    if (!dropOneCoveredTurn(target)) { skipped.add(target.id); continue; }
-    syncStoredSkillsFromHistory(target);
-    storeDirtyIds.add(target.id);
-    await archiveTrimmedItems(target.id, removedItems);
+    const keptItems = turnsBefore.slice(1).flat();
+    const textCount = historyFromItems(removedItems).length;
+    const coverage = targetSummary || target.summary;
+    const covered = Math.max(0, Math.floor(Number(coverage && coverage.covered) || 0));
+    if (!textCount || covered < textCount) { skipped.add(target.id); continue; }
+    const candidate = prepareTrimmedConversation(target, keptItems, {
+      fetch: target.fetch,
+      summary: targetSummary || undefined,
+      droppedTextCount: textCount,
+      touch: false,
+    });
+    if (targetSummaryResult) applySummaryResult(candidate, targetSummaryResult);
+    const committed = await commitTrimmedConversation(target, candidate, removedItems);
+    if (!committed) return false;
+    const archiveNotice = archiveResultNotice(committed);
+    if (archiveNotice) pendingArchiveNotice = archiveNotice;
     res = writeSessionNow();
     storageState.lastResult = res;
     if (res.ok) {
       storageState.dirty = false;
-      setStorageNotice('');
+      setStorageNotice(pendingArchiveNotice);
       return true;
     }
     if (!isStoragePressure(res)) {
@@ -858,7 +994,8 @@ async function ensureTurnFitsBudget(questionText, onCompacting) {
     if (!compacted) break;
   }
   let tokens = tokenEstimate();
-  let dropped = 0;
+  let archiveFailed = false;
+  let archiveNotice = '';
   if (decideBudgetAction(tokens) === 'summarize' || !messagesFit()) {
     if (fetchScratch.length) {
       fetchScratch = [];
@@ -869,19 +1006,26 @@ async function ensureTurnFitsBudget(questionText, onCompacting) {
     while (conv && (decideBudgetAction(tokens) === 'summarize' || !messagesFit())) {
       const groups = splitAgentTurns(conv.items || []);
       if (groups.length <= 1) break;
-      const before = historyFromItems(conv.items).length;
       const removedItems = groups[0] || [];
-      conv.items = groups.slice(1).flat();
-      syncCurrentSkillsFromHistory(conv);
-      chatHistory = historyFromItems(conv.items);
-      conv.history = chatHistory;
-      dropped += Math.max(0, before - chatHistory.length);
-      await archiveTrimmedItems(conv.id, removedItems);
+      const keptItems = groups.slice(1).flat();
+      const droppedTextCount = Math.max(0, historyFromItems(conv.items).length - historyFromItems(keptItems).length);
+      const candidate = prepareTrimmedConversation(conv, keptItems, {
+        fetch: fetchScratch,
+        droppedTextCount,
+      });
+      const committed = await commitTrimmedConversation(conv, candidate, removedItems);
+      if (!committed) {
+        archiveFailed = true;
+        break;
+      }
+      const notice = archiveResultNotice(committed);
+      if (notice) archiveNotice = notice;
       tokens = tokenEstimate();
     }
-    if (dropped) adjustSummaryOnTrim(dropped);
   }
+  if (archiveFailed) return false;
   persistSession();
+  if (archiveNotice) setStorageNotice(archiveNotice);
   return decideBudgetAction(tokens) !== 'block' && messagesFit();
 }
 

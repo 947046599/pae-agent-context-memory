@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { createConversationRepository, mergeLegacyConversations } from '../../frontend/agent/src/conversation_repository.js';
 import { conversationsKey, newConversation } from '../../frontend/agent/src/conversation_store.js';
+import { archiveRowChars } from '../../frontend/agent/src/archive_budget.js';
 
 function memoryStorage(seed) {
   const map = new Map(Object.entries(seed || {}));
@@ -182,6 +183,97 @@ const rowOf = (over) => ({
   assert.deepEqual((await memRepo.loadArchive('m1')).map((m) => m.content), ['内存归档'], '降级模式内存归档可读');
   await memRepo.removeArchive('m1');
   assert.deepEqual(await memRepo.loadArchive('m1'), [], '降级模式归档可删');
+}
+
+// 裁剪提交：对话行与归档由同一个仓库调用提交，归档预算缓存随事务结果更新
+{
+  const db = fakeDb();
+  const calls = [];
+  const repo = createConversationRepository({
+    storage: memoryStorage(), sid, openDb: db.openDb, loadRows: db.loadRows, writeRows: db.writeRows,
+    loadArchive: db.loadArchive, appendArchive: db.appendArchive, deleteArchive: db.deleteArchive,
+    commitTrimmedRows: async (_db, options) => {
+      calls.push(options);
+      const rows = [{ id: options.archiveConvId, items: options.archiveItems, updatedAt: options.now }];
+      const archChars = archiveRowChars(rows[0]);
+      return {
+        rows, removedIds: [], archiveChars: archChars, totalChars: options.conversationChars + archChars,
+        archiveBudgetChars: 250, evictedTurns: 0, droppedTurns: 0, droppedItems: 0,
+      };
+    },
+    window: null, localStorage: null,
+  });
+  await repo.open();
+  await repo.load();
+  const result = await repo.commitTrimmed({
+    conversationRow: rowOf({ id: 'conv-a', items: [{ role: 'user', content: '保留' }] }),
+    archiveConvId: 'conv-a',
+    archiveItems: [{ role: 'user', content: '归档' }],
+    conversationChars: 800,
+    totalBudgetChars: 1000,
+    now: 1000,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].conversationRow.id, 'conv-a', '对话行随裁剪提交一起写入');
+  assert.equal(calls[0].archiveBudgetChars, 250, '按总预算推导归档份额');
+  assert.equal(repo.archiveChars, archiveRowChars({
+    id: 'conv-a', items: [{ role: 'user', content: '归档' }],
+  }), '归档占用缓存同步为事务后的值');
+
+  const before = repo.archiveChars;
+  const failed = createConversationRepository({
+    storage: memoryStorage(), sid, openDb: db.openDb, loadRows: db.loadRows, writeRows: db.writeRows,
+    loadArchive: db.loadArchive, appendArchive: db.appendArchive, deleteArchive: db.deleteArchive,
+    commitTrimmedRows: async () => { throw new Error('模拟配额已满'); },
+    window: null, localStorage: null,
+  });
+  await failed.open();
+  await failed.load();
+  await assert.rejects(() => failed.commitTrimmed({
+    conversationRow: rowOf({ id: 'conv-a' }),
+    archiveConvId: 'conv-a',
+    archiveItems: [{ role: 'user', content: '写不进去' }],
+    conversationChars: 800,
+    totalBudgetChars: 1000,
+    now: 1000,
+  }), /模拟配额已满/);
+  assert.equal(failed.archiveChars, 0, '提交失败不污染归档占用缓存');
+  assert.equal(repo.archiveChars, before);
+}
+
+// 降级模式也遵守归档预算，并淘汰旧轮次。
+{
+  const repo = createConversationRepository({
+    storage: memoryStorage(), sid, openDb: async () => null, window: null, localStorage: null,
+  });
+  await repo.open();
+  await repo.load();
+  await repo.commitTrimmed({
+    archiveConvId: 'conv-a',
+    archiveItems: [
+      { role: 'user', content: 'old-1-question-' + 'u'.repeat(45) },
+      { role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'old-1-answer-' + 'a'.repeat(45) }] },
+      { role: 'user', content: 'old-2-question-' + 'u'.repeat(45) },
+      { role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'old-2-answer-' + 'a'.repeat(45) }] },
+    ],
+    conversationChars: 3300,
+    totalBudgetChars: 4000,
+    now: 100,
+  });
+  await repo.commitTrimmed({
+    archiveConvId: 'conv-b',
+    archiveItems: [
+      { role: 'user', content: 'new-1-question-' + 'u'.repeat(45) },
+      { role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'new-1-answer-' + 'a'.repeat(45) }] },
+    ],
+    conversationChars: 3300,
+    totalBudgetChars: 4000,
+    now: 200,
+  });
+  const remaining = (await repo.loadArchive('conv-a')).concat(await repo.loadArchive('conv-b'));
+  assert.ok(JSON.stringify(remaining).includes('new-1-question'), '保留最新归档');
+  assert.ok(repo.archiveChars <= 1000, '降级模式归档占用同样受限');
 }
 
 console.log('test/agent/conversation_repository.js 通过');

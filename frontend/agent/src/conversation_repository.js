@@ -4,8 +4,9 @@ import {
 } from './conversation_store.js';
 import {
   openConversationDb, loadConversationRows, writeConversationRows,
-  loadArchiveItems, appendArchiveItems, deleteArchiveRecords,
+  loadArchiveItems, appendArchiveItems, deleteArchiveRecords, commitTrimmedState,
 } from './conversation_idb.js';
+import { archiveBudgetChars, archiveRowChars, planArchiveWrite } from './archive_budget.js';
 
 /** 当前标签页选中的对话 id（随刷新保留，不跨标签页）。 */
 export const ACTIVE_CONVERSATION_KEY = 'paeAgent:activeConv';
@@ -44,6 +45,7 @@ export function createConversationRepository(options) {
   const loadArchiveRows = typeof opts.loadArchive === 'function' ? opts.loadArchive : loadArchiveItems;
   const appendArchiveRows = typeof opts.appendArchive === 'function' ? opts.appendArchive : appendArchiveItems;
   const deleteArchiveRows = typeof opts.deleteArchive === 'function' ? opts.deleteArchive : deleteArchiveRecords;
+  const commitTrimmedRows = typeof opts.commitTrimmedRows === 'function' ? opts.commitTrimmedRows : commitTrimmedState;
   const tabId = randomTabId();
   let db = null;
   let mode = 'session';
@@ -52,6 +54,8 @@ export function createConversationRepository(options) {
   let lastPing = '';
   const recentRemote = [];
   const memoryArchives = new Map();
+  const memoryArchiveUpdatedAt = new Map();
+  const archiveCharsById = new Map();
   let listeners = [];
 
   function emit() {
@@ -112,6 +116,39 @@ export function createConversationRepository(options) {
     try { if (storage) storage.setItem(ACTIVE_CONVERSATION_KEY, String(id || '')); } catch (e) { /* 忽略 */ }
   }
 
+  function archiveChars() {
+    let total = 0;
+    for (const chars of archiveCharsById.values()) total += chars;
+    return total;
+  }
+
+  function setArchiveChars(id, items) {
+    const key = String(id || '');
+    if (!key || !Array.isArray(items) || !items.length) {
+      if (key) archiveCharsById.delete(key);
+      return;
+    }
+    archiveCharsById.set(key, archiveRowChars({ id: key, items }));
+  }
+
+  function syncArchiveCache(rows, removedIds) {
+    archiveCharsById.clear();
+    for (const row of Array.isArray(rows) ? rows : []) setArchiveChars(row && row.id, row && row.items);
+    for (const id of Array.isArray(removedIds) ? removedIds : []) archiveCharsById.delete(String(id));
+  }
+
+  async function refreshArchiveSizes(conversations) {
+    archiveCharsById.clear();
+    if (mode !== 'idb' || !db) return;
+    for (const conv of Array.isArray(conversations) ? conversations : []) {
+      if (!conv || !conv.id) continue;
+      try {
+        const items = await loadArchiveRows(db, conv.id);
+        setArchiveChars(conv.id, items);
+      } catch (e) { /* 读取失败时按 0 计，后续写入会再次校正 */ }
+    }
+  }
+
   async function open() {
     let opened = null;
     try { opened = await openDb(); } catch (e) { opened = null; }
@@ -147,12 +184,15 @@ export function createConversationRepository(options) {
     let activeId = storedActiveId();
     if (!conversations.some((c) => c.id === activeId)) activeId = legacyActive;
     if (!conversations.some((c) => c.id === activeId)) activeId = conversations[0] ? conversations[0].id : '';
+    await refreshArchiveSizes(conversations);
     return { mode: 'idb', activeId, conversations, imported };
   }
 
   async function reload() {
     if (mode !== 'idb' || !db) return null;
-    return conversationsFromRows(await loadRows(db));
+    const conversations = conversationsFromRows(await loadRows(db));
+    await refreshArchiveSizes(conversations);
+    return conversations;
   }
 
   async function flush(rows, removedIds) {
@@ -162,7 +202,10 @@ export function createConversationRepository(options) {
     if (!put.length && !del.length) return true;
     await writeRows(db, put, del);
     if (del.length) {
-      try { await deleteArchiveRows(db, del); } catch (e) { /* 归档清理失败不影响对话写入 */ }
+      try {
+        const deleted = await deleteArchiveRows(db, del);
+        if (deleted !== 0) for (const id of del) archiveCharsById.delete(String(id));
+      } catch (e) { /* 归档清理失败不影响对话写入 */ }
     }
     broadcast();
     return true;
@@ -174,12 +217,85 @@ export function createConversationRepository(options) {
     if (!convId || !add.length) return 0;
     if (mode === 'idb' && db) {
       await appendArchiveRows(db, convId, add);
+      const saved = await loadArchiveRows(db, convId);
+      setArchiveChars(convId, saved);
       broadcast();
       return add.length;
     }
     const key = String(convId);
     memoryArchives.set(key, (memoryArchives.get(key) || []).concat(add));
+    memoryArchiveUpdatedAt.set(key, Date.now());
+    setArchiveChars(key, memoryArchives.get(key));
     return add.length;
+  }
+
+  /** 对话裁剪与归档写入由数据层一次提交；失败时调用方保持原对话不变。 */
+  async function commitTrimmed(options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const totalBudgetChars = Math.max(0, Math.floor(Number(opts.totalBudgetChars) || 0));
+    const conversationChars = Math.max(0, Math.floor(Number(opts.conversationChars) || 0));
+    const budgetChars = archiveBudgetChars(totalBudgetChars);
+    if (mode === 'idb' && db) {
+      const plan = await commitTrimmedRows(db, {
+        conversationRow: opts.conversationRow || null,
+        archiveConvId: opts.archiveConvId || '',
+        archiveItems: Array.isArray(opts.archiveItems) ? opts.archiveItems : [],
+        conversationChars,
+        totalBudgetChars,
+        archiveBudgetChars: budgetChars,
+        now: Number.isFinite(+opts.now) ? +opts.now : Date.now(),
+      });
+      syncArchiveCache(plan && plan.rows, plan && plan.removedIds);
+      broadcast();
+      return {
+        ok: true,
+        archiveChars: plan.archiveChars || 0,
+        totalChars: plan.totalChars || 0,
+        archiveBudgetChars: plan.archiveBudgetChars == null ? budgetChars : plan.archiveBudgetChars,
+        evictedTurns: plan.evictedTurns || 0,
+        droppedTurns: plan.droppedTurns || 0,
+        droppedItems: plan.droppedItems || 0,
+      };
+    }
+    const archives = Array.from(memoryArchives.entries()).map(([id, items]) => ({
+      id, items, updatedAt: memoryArchiveUpdatedAt.get(id) || 0,
+    }));
+    const plan = planArchiveWrite({
+      convId: opts.archiveConvId || '',
+      items: Array.isArray(opts.archiveItems) ? opts.archiveItems : [],
+      archives,
+      conversationChars,
+      totalBudgetChars,
+      archiveBudgetChars: budgetChars,
+      now: Number.isFinite(+opts.now) ? +opts.now : Date.now(),
+    });
+    memoryArchives.clear();
+    memoryArchiveUpdatedAt.clear();
+    for (const row of plan.rows) {
+      memoryArchives.set(String(row.id), row.items);
+      memoryArchiveUpdatedAt.set(String(row.id), row.updatedAt);
+    }
+    syncArchiveCache(plan.rows, plan.removedIds);
+    return {
+      ok: true,
+      archiveChars: plan.archiveChars,
+      totalChars: plan.totalChars,
+      archiveBudgetChars: plan.archiveBudgetChars,
+      evictedTurns: plan.evictedTurns,
+      droppedTurns: plan.droppedTurns,
+      droppedItems: plan.droppedItems,
+    };
+  }
+
+  async function enforceArchiveBudget(options) {
+    const opts = options && typeof options === 'object' ? options : {};
+    return commitTrimmed({
+      conversationChars: opts.conversationChars,
+      totalBudgetChars: opts.totalBudgetChars,
+      archiveConvId: '',
+      archiveItems: [],
+      now: Date.now(),
+    });
   }
 
   async function loadArchive(convId) {
@@ -199,9 +315,16 @@ export function createConversationRepository(options) {
   async function removeArchive(convIds) {
     const ids = (Array.isArray(convIds) ? convIds : [convIds]).filter(Boolean).map(String);
     if (!ids.length) return 0;
-    for (const id of ids) memoryArchives.delete(id);
     if (mode === 'idb' && db) {
-      try { await deleteArchiveRows(db, ids); } catch (e) { return 0; }
+      try {
+        const deleted = await deleteArchiveRows(db, ids);
+        if (deleted === 0) return 0;
+      } catch (e) { return 0; }
+    }
+    for (const id of ids) {
+      memoryArchives.delete(id);
+      memoryArchiveUpdatedAt.delete(id);
+      archiveCharsById.delete(id);
     }
     return ids.length;
   }
@@ -224,7 +347,8 @@ export function createConversationRepository(options) {
 
   return {
     get mode() { return mode; },
+    get archiveChars() { return archiveChars(); },
     open, load, reload, flush, subscribe, close, broadcast, rememberActive, storedActiveId,
-    appendArchive, loadArchive, removeArchive,
+    appendArchive, commitTrimmed, enforceArchiveBudget, loadArchive, removeArchive,
   };
 }
