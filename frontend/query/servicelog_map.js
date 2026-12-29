@@ -19,6 +19,7 @@
     if (f.blockSize != null) out.block_size = f.blockSize;
     if (f.specTokens != null) out.num_speculative_tokens = f.specTokens;
     if (f.prefixCaching === true || f.prefixCaching === false) out.prefix_caching = f.prefixCaching;
+    if (f.enforceEager != null || f.enforce_eager != null) out.enforce_eager = f.enforceEager ?? f.enforce_eager;
     if (f.asyncSched === true || f.asyncSched === false) out.async_scheduling = f.asyncSched;
     if (f.worldSize != null) out.world_size = f.worldSize;
     if (f.kvTokens != null) out.kv_tokens = f.kvTokens;

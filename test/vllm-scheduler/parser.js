@@ -48,6 +48,7 @@ ok(r2b.found.blockSize === 128, `dict: block_size = ${r2b.found.blockSize}`);
 ok(r2b.found.prefixCaching === true, `dict: enable_prefix_caching = ${r2b.found.prefixCaching}`);
 ok(r2b.found.tp === 8 && r2b.found.pp === 4 && r2b.found.nnodes === 2, `dict: 部署 TP×PP×节点 = ${r2b.found.tp}×${r2b.found.pp}×${r2b.found.nnodes}`);
 ok(r2b.found.enableEP === true, `dict: enable_expert_parallel = ${r2b.found.enableEP}`);
+ok(r2b.found.enforceEager === true, `dict: enforce_eager = ${r2b.found.enforceEager}`);
 ok(r2b.found.pdHint === 'disagg', `dict: pdHint = ${r2b.found.pdHint}`);
 ok(r2b.found.kvRole === 'producer', `dict: kvRole = ${r2b.found.kvRole}`);
 ok(r2b.found.ep === 8, `dict: EP = DP×TP = ${r2b.found.ep}（顶层缺 DP 时按 1×TP）`);

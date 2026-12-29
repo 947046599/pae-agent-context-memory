@@ -1820,6 +1820,21 @@ function makeTools() {
         pp: z.number().int().positive().optional().nullable(),
         pipeline_parallel_size: z.number().int().positive().optional().nullable(),
         pp_layer_partition: z.union([z.string(), z.array(z.number().int().positive())]).optional().nullable(),
+        kv_cache_dtype: z.enum(['auto', 'bf16', 'int8', 'fp8', 'fp8_e4m3']).optional().nullable(),
+        kv_cache_dtype_skip_layers: z.array(z.number().int().nonnegative()).optional().nullable(),
+        aclgraph_count: z.number().int().nonnegative().optional().nullable(),
+        npu_graph_gb: z.number().nonnegative().optional().nullable(),
+        pp_buffer_mib: z.number().nonnegative().optional().nullable(),
+        mc2_buffer_mib: z.number().nonnegative().optional().nullable(),
+        activation_workspace_gb: z.number().nonnegative().optional().nullable(),
+        draft_workspace_gb: z.number().nonnegative().optional().nullable(),
+        indexer_kv_dtype: z.enum(['auto', 'bf16', 'int8', 'fp8', 'mxfp4']).optional().nullable(),
+        kv_cache_memory_gb: z.number().nonnegative().optional().nullable(),
+        attention_backend: z.enum(['auto', 'FLASHMLA_MEGA_ATTN_DSV41']).optional().nullable(),
+        enforce_eager: z.boolean().optional().nullable(),
+        async_scheduling: z.boolean().optional().nullable(),
+        async_scheduling_depth: z.number().int().min(2).optional().nullable(),
+        max_num_batched_tokens: z.number().int().positive().optional().nullable(),
         num_npus: z.number().int().positive().optional().nullable(),
         input_len: z.number().int().positive().optional().nullable(),
         output_len: z.number().int().min(0).optional().nullable(),
@@ -1832,18 +1847,7 @@ function makeTools() {
       execute: async (args) => {
         const api = await waitMemory();
         if (!api) return JSON.stringify({ error: '显存页未加载' });
-        const o = {};
-        for (const k of ['tp', 'dp', 'ep', 'pp', 'pipeline_parallel_size', 'pp_layer_partition']) {
-          if (args[k] != null) o[k] = args[k];
-        }
-        if (args.num_npus) o.num_npus = args.num_npus;
-        if (args.input_len) o.input_len = args.input_len;
-        if (args.output_len != null) o.output_len = args.output_len;
-        if (args.quantization) o.quantization = args.quantization;
-        if (args.device_type) o.device_type = args.device_type;
-        if (args.gpu_memory_utilization) o.gpu_memory_utilization = args.gpu_memory_utilization;
-        if (args.max_model_len) o.max_model_len = args.max_model_len;
-        if (args.num_speculative_tokens != null) o.num_speculative_tokens = args.num_speculative_tokens;
+        const o = Object.fromEntries(Object.entries(args).filter(([, value]) => value != null));
         return JSON.stringify(api.estimate(o));
       },
       isEnabled: enabled('estimate_memory'),

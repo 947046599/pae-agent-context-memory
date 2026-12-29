@@ -1,7 +1,7 @@
 {
  "model": "GLM-5.2-w4a8c8",
  "quantization": "w4a8c8",
- "device_type": "a5",
+ "device_type": "A2",
  "num_npus": 8,
  "input_len": 16384,
  "output_len": 1024,
@@ -14,7 +14,7 @@
   "num_speculative_tokens": 0
  },
  "enable_sparse_sfa_c8": false,
- "enable_sparse_li_c8": true,
+ "indexer_kv_dtype": "fp8",
  "enable_prefix_caching": null,
  "model_config": {
   "architectures": [

@@ -18,6 +18,10 @@ ok(typeof map.contextFromSnapshot === 'function', 'contextFromSnapshot');
 ok(map.mapFoundToParams(null) === null, 'null found → null');
 ok(map.mapFoundToParams({ memLines: [{ hbmTotal: 60.96 }] }).npu_hbm_gib === 60.96,
   'npu_hbm_gib 回退 memLines[0].hbmTotal');
+ok(map.mapFoundToParams({ enforceEager: true }).enforce_eager === true,
+  'enforceEager mapped');
+ok(map.mapFoundToParams({ enforce_eager: false }).enforce_eager === false,
+  'enforce_eager false mapped');
 
 var emptyCtx = map.contextFromSnapshot(null);
 ok(emptyCtx.ready === false && emptyCtx.params === null, 'no snapshot → ready false, no throw');

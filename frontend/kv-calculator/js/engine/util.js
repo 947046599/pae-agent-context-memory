@@ -106,8 +106,11 @@
       dget(inner, "num_local_experts", null)
       || dget(inner, "n_routed_experts", null)
       || dget(inner, "num_experts", null)
+      || dget(inner, "moe_num_experts", null)
       || dget(inner, "num_experts_per_tok", null)
       || dget(inner, "moe_topk", null)
+      || dget(inner, "num_experts_per_token", null)
+      || dget(inner, "moe_top_k", null)
       || dget(inner, "moe_intermediate_size", null)
       || 0,
     ) > 0;

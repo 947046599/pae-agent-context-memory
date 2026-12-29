@@ -31,7 +31,7 @@
   };
 
   /** 模板模式 + 模型族 → 固定 token 增量。
-   *  none 恒 0；族或模式未登记时返回 null（表示"未校准"，调用方按 0 计并提示）。 */
+   *  none 恒 0；族或模式未登记时返回 null（表示"未校准"，调用方按 0 计）。 */
   function chatTemplateTokens(mode, modelType) {
     const key = String(mode || "none");
     if (key === "none") return 0;
@@ -54,12 +54,45 @@
     return s;
   }
 
-  /** KV 缓存精度的字节数:auto 按设备(dtypeB)解析;显式 fp8=1、bf16=2。
-   *  vLLM 的 --kv-cache-dtype 对所有模型统一生效(fp8 时 KV 元素减半),
-   *  因此这里不能只在 V4 分支用。 */
+  const runtimeFields = [
+    "kv_cache_dtype_skip_layers", "kv_transfer_config", "attention_backend", "attention_config", "additional_config", "compilation_config",
+    "enforce_eager", "enable_lora", "skip_mm_profiling", "quant_description",
+    "vision_profile_tokens", "profile_num_reqs", "activation_workspace_gb",
+    "draft_workspace_gb", "free_memory_gb", "pp_buffer_mib", "mc2_buffer_mib", "npu_graph_gb",
+    "prefill_context_parallel_size", "decode_context_parallel_size", "use_sequence_parallel_moe",
+  ];
+
+  // Normalize the native vLLM config objects before UI/API overrides are
+  // merged, so an imported draft count also triggers checkpoint reslicing.
+  function runtimeInput(raw) {
+    const cache = raw.cache_config || {};
+    const spec = raw.speculative_config || {};
+    const fields = {
+      kv_cache_dtype: cache.cache_dtype,
+      indexer_kv_dtype: raw.attention_config?.indexer_kv_dtype,
+      attention_backend: raw.attention_config?.backend,
+      kv_cache_dtype_skip_layers: cache.kv_cache_dtype_skip_layers,
+      block_size: cache.block_size,
+      kv_cache_memory_gb: cache.kv_cache_memory_bytes == null ? null : cache.kv_cache_memory_bytes / 2 ** 30,
+      num_speculative_tokens: spec.num_speculative_tokens,
+      spec_method: spec.method,
+    };
+    const normalized = { ...raw };
+    for (const [key, value] of Object.entries(fields)) {
+      if (value != null && normalized[key] == null) normalized[key] = value;
+    }
+    return normalized;
+  }
+
+  function normalizeKvDtype(value) {
+    const name = String(value ?? "auto").trim().toLowerCase();
+    return name === "fp8_e4m3" ? "fp8" : name;
+  }
+
+  /** 单元素字节数。逐层回退、压缩与 scale 由各架构布局处理。 */
   function kvDtypeBytes(kvCacheDtype, defaultBytes) {
     const t = String(kvCacheDtype || "auto").toLowerCase();
-    if (t === "fp8" || t === "fp8_e4m3" || t === "fp8_e5m2") return 1;
+    if (t === "int8" || t === "fp8" || t === "fp8_e4m3" || t === "fp8_e5m2") return 1;
     if (t === "bf16" || t === "bfloat16" || t === "fp16" || t === "float16") return 2;
     return defaultBytes;
   }
@@ -79,20 +112,25 @@
     return false;
   }
 
+  function hasLightningIndexer(cfg) {
+    return Boolean(cfg?.kv_lora_rank && cfg.index_head_dim && cfg.model_type !== "glm5_next_text"
+      && !cfg.compress_ratios && isDsaMlaProfile(cfg));
+  }
+
   /** 统计 DSA 独立 full indexer 层数，优先顺序与 vllm/model_executor/models/deepseek_v2.py:1141-1152 一致：
    *  1. indexer_types (full / shared)
    *  2. index_topk_pattern ("F" vs "S")
    *  3. index_topk_freq > 1 + index_skip_topk_offset (默认 2)
    *  4. indexer_full_layers 显式数
    *  5. 缺省全 full（保守兜底） */
-  function countDsaIndexerLayers(profile, numLayers) {
+  function countDsaIndexerLayers(profile, numLayers, collect = null) {
     const nL = Math.max(0, Math.trunc(numLayers || 0));
     if (!nL) return { full: 0, shared: 0, source: "none" };
     const types = dget(profile, "indexer_types", null);
     if (Array.isArray(types) && types.length >= nL) {
       let full = 0;
       for (let i = 0; i < nL; i++) {
-        if (String(types[i]).toLowerCase() === "full") full++;
+        if (String(types[i]).toLowerCase() === "full") { full++; collect?.push(i); }
       }
       return { full: full, shared: nL - full, source: "indexer_types" };
     }
@@ -100,7 +138,7 @@
     if ((typeof pattern === "string" || Array.isArray(pattern)) && pattern.length >= nL) {
       let full = 0;
       for (let i = 0; i < nL; i++) {
-        if (String(pattern[i]).toUpperCase() !== "S") full++;
+        if (String(pattern[i]).toUpperCase() !== "S") { full++; collect?.push(i); }
       }
       return { full: full, shared: nL - full, source: "index_topk_pattern" };
     }
@@ -111,7 +149,7 @@
       let full = 0;
       for (let i = 0; i < nL; i++) {
         const skip = (Math.max(i - offset + 1, 0) % freq) !== 0;
-        if (!skip) full++;
+        if (!skip) { full++; collect?.push(i); }
       }
       return { full: full, shared: nL - full, source: "index_topk_freq" };
     }
@@ -120,6 +158,7 @@
       const full = Math.max(0, Math.min(nL, Math.trunc(explicit)));
       return { full: full, shared: nL - full, source: "indexer_full_layers" };
     }
+    if (collect) for (let i = 0; i < nL; i++) collect.push(i);
     return { full: nL, shared: 0, source: "all_full_default" };
   }
 
@@ -128,8 +167,25 @@
    *  × kv_heads × head_dim × dtype。linear/mamba 层持有固定 per-request state,
    *  另走 block overhead 口径。
    *  kvCacheDtype: --kv-cache-dtype 的解析结果,对所有模型生效。 */
-  function kvBytesPerToken(profile, model, defaults, runtimeSpecTokens, kvCacheDtype) {
+  // vllm_ascend/attention/utils.py and worker/model_runner_v1.py.
+  function dsaWidths(latent, rope, dim, packed, indexDtype = "auto") {
+    if (packed && latent % 128) throw new Error("SFA C8 要求 kv_lora_rank 能被 128 整除");
+    const mainPerTok = packed ? latent + 2 * rope + 4 * (latent / 128) : 2 * (latent + rope);
+    const widths = { auto: [2 * dim, 0], bf16: [2 * dim, 0], fp8: [dim, 4],
+      int8: [dim, 2], mxfp4: [dim / 2, dim / 32] };
+    if (!Array.isArray(widths[indexDtype]) || (indexDtype === "mxfp4" && dim % 32)) {
+      throw new Error("不支持的索引精度或维度 " + indexDtype + " / " + dim);
+    }
+    const [indexerKPerTok, indexerScalePerTok] = widths[indexDtype];
+    return { mainPerTok, indexerKPerTok, indexerScalePerTok: dim ? indexerScalePerTok : 0 };
+  }
+
+  function kvBytesPerToken(profile, model, defaults, runtimeSpecTokens, kvCacheDtype, indexerKvDtype) {
     if (runtimeSpecTokens === undefined) runtimeSpecTokens = 0;
+    if (profile.model_type === "glm5_next_text") {
+      const s = KVC.glm5Next.structure(profile, runtimeSpecTokens, kvCacheDtype || "auto", indexerKvDtype);
+      return { bpt: s.logical, source: "glm5_next_mla_kpool" };
+    }
     // MLA / DSA-MLA 结构推导(替代原 mla_kv_bytes_per_token_overrides 硬编码表):
     //   per-token = num_layers × (kv_lora_rank + qk_rope_head_dim) × kv_dtype_bytes
     //             + (DSA 时) indexer_layers × index_k_bytes_per_token
@@ -146,7 +202,7 @@
           ? Math.trunc(dget(profile, "mtp_num_layers", null) || 0) : 0;
         const layers = nL + mtp;
         if (layers > 0) {
-          const main = layers * (kvLora + ropeDim) * dtypeB;
+          let main = layers * (kvLora + ropeDim) * dtypeB;
           // DSA indexer:index_head_dim × index_num_key_heads × dtype,只在 full indexer 层 (+ MTP 层)
           const idxDim = num(dget(profile, "index_head_dim", null));
           const idxHeads = Math.trunc(num(dget(profile, "index_num_key_heads", null)) || 1);
@@ -156,9 +212,10 @@
             const cnt = countDsaIndexerLayers(profile, nL);
             // deepseek_v2.py:1164: MTP 层总是构造独立 Indexer
             idxLayers = cnt.full + mtp;
-            // DeepseekV32IndexerCache: fp8(1B) pairs with 4B fp32 scale per 128-dim block
-            const scaleB = dtypeB === 1 ? Math.max(1, Math.floor(idxDim / 128)) * 4 : 0;
-            idx = idxLayers * idxHeads * (idxDim * dtypeB + scaleB);
+            // Ascend 默认使用模型精度保存索引。
+            const widths = dsaWidths(kvLora, ropeDim, idxDim, dtypeB === 1, indexerKvDtype || "auto");
+            main = layers * widths.mainPerTok;
+            idx = idxLayers * idxHeads * (widths.indexerKPerTok + widths.indexerScalePerTok);
           }
           return {
             bpt: main + idx,
@@ -179,6 +236,17 @@
       let bpt = 2 * Math.trunc(effLayers) * Math.trunc(kvHeads) * Math.trunc(headDim) * dtypeB;
       // hybrid(linear/mamba)的 page 对齐因子 TP 相关,由 evaluate_combo 内
       // resolve_hybrid_block_size 逐组合推导;此处返回 RAW 值。
+      if ((profile.msa_sparse_freq || profile.msa_sparse_layers) && dtypeB === 1) {
+        // MiniMax-M3 retains the dense GQA layers in the model dtype.
+        const layout = profile.msa_layout;
+        const sparse = profile.msa_sparse_layers - (layout?.skipped || 0);
+        const dense = Math.max(0, baseLayers - sparse);
+        bpt += 2 * dense * kvHeads * headDim;
+        // AscendMiniMaxM3Int8CacheSpec stores one FP32 K scale per KV head.
+        if (kvCacheDtype === "int8") bpt += 4 * kvHeads * sparse;
+        // Compact A8C4 substitutes a packed row and 8 BF16 scales per K/V.
+        if (layout?.compact) bpt -= 2 * kvHeads * layout.compact * (headDim - 80);
+      }
       const factor = parseFloat(dget(defaults, "kv_page_alignment_factor", null) || 1.0);
       bpt *= factor;
       let src;
@@ -195,6 +263,126 @@
     return { bpt: 131072.0, source: "fallback_default_128KiB" };
   }
 
-  KVC.common = { GIB, DEVICE_HBM_GB, loadMemoryDefaults, normalizeModelKey, kvBytesPerToken,
-    kvDtypeBytes, isDsaMlaProfile, countDsaIndexerLayers, CHAT_TEMPLATE_TOKENS, chatTemplateTokens };
+  /** 解析每层 K/V 头数（兼容 GQA、Step-3.5 num_key_value_heads 缺省、Step-5 num_attention_groups）。 */
+  function resolveKvHeads(inner) {
+    if (!inner || typeof inner !== "object") return 0;
+    const explicit = dget(inner, "num_key_value_heads", null)
+      || dget(inner, "num_attention_groups", null)
+      || dget(inner, "num_attention_groups_full_attention", null);
+    if (explicit) return Math.trunc(explicit);
+    const mt = String(dget(inner, "model_type", null) || "").toLowerCase();
+    if (mt === "step3p5") return 8;
+    if (mt === "step5") return 4;
+    return Math.trunc(dget(inner, "num_attention_heads", null) || 0);
+  }
+
+  /** 判断是否为多模态（VL）配置（兼容原始 config / inner / profile）。 */
+  function isVlConfig(rawCfg) {
+    if (!rawCfg || typeof rawCfg !== "object") return false;
+    const inner = KVC.util.innerConfig(rawCfg);
+    if (dget(rawCfg, "vision_config", null) || dget(inner, "vision_config", null)) return true;
+    if (dget(rawCfg, "image_token_id", null) !== null && dget(rawCfg, "image_token_id", null) !== undefined) return true;
+    if (dget(inner, "image_token_id", null) !== null && dget(inner, "image_token_id", null) !== undefined) return true;
+    const wb = dget(inner, "weight_breakdown", null);
+    if (wb && Number(wb.vision_params_b) > 0) return true;
+    const mt = String(dget(inner, "model_type", null) || "").toLowerCase();
+    if (/_vl\b|kimi_k25/i.test(mt)) return true;
+    const archs = dget(rawCfg, "architectures", null) || dget(inner, "architectures", null);
+    if (Array.isArray(archs) && archs.some((a) => /VL|ConditionalGeneration/i.test(String(a)))) return true;
+    return false;
+  }
+
+  const _LINEAR_LT = new Set(["linear_attention", "linear", "mamba", "recurrent", "rwkv"]);
+
+  /** 正交架构分类（单一事实源）：
+   *    1) kv_family  — 5 大 KV 块池与并发调度族：
+   *         v41_cross_layer   DeepSeek-V4.1 跨层共享压缩 + 环形状态 + SWA
+   *         v4_compressed     DeepSeek-V4 compress_ratios 多压缩率分层
+   *         swa_hybrid        SWA + Full Attention 混合组（Step-3.5 / Step-3.7 / Step-5）
+   *         linear_hybrid     Linear / Mamba / KDA + Full Attention 混合（Qwen3.5/3.6/3.8 / Kimi-K3 / Ling / Ring）
+   *         single_group_full 单组全量（Standard GQA / Pure MLA / DSA-MLA / MSA-GQA）
+   *    2) kv_traits  — 注意力机制（mla / gqa）与可插拔 Indexer 特征
+   *    3) mem_traits — 正交显存与分片特征（moe/dense、vl/text、attn_sharding） */
+  function classifyArchitecture(profileOrConfig) {
+    const raw = (profileOrConfig && typeof profileOrConfig === "object") ? profileOrConfig : {};
+    const cfg = KVC.util.innerConfig(raw);
+    const mt = String(dget(cfg, "model_type", null) || "").toLowerCase();
+    const ratios = dget(cfg, "compress_ratios", null);
+    const kvSources = dget(cfg, "kv_source_layer_ids", null);
+    const lt = dget(cfg, "layer_types", null);
+    const swWin = Math.trunc(num(dget(cfg, "sliding_window", null)) || 0);
+    const hasSwLt = Array.isArray(lt) && lt.some((t) => String(t).toLowerCase() === "sliding_attention");
+    const hasFullLt = Array.isArray(lt) && lt.some((t) => String(t).toLowerCase() === "full_attention");
+    const hasSwCounts = (num(dget(cfg, "sliding_attention_layers", null)) || 0) > 0
+      && (num(dget(cfg, "full_attention_layers", null)) || 0) > 0;
+    const isSwaHybrid = swWin > 0 && (hasSwCounts || (hasSwLt && hasFullLt)
+      || mt === "step3p5" || mt === "step3p7" || mt === "step5");
+
+    const hasLinFlag = Boolean(dget(cfg, "has_linear_attention", null)
+      || (num(dget(cfg, "num_linear_attn_layers", null)) || 0) > 0);
+    const hasLinLt = Array.isArray(lt) && lt.some((t) => _LINEAR_LT.has(String(t).toLowerCase()));
+    const lac = dget(cfg, "linear_attn_config", null);
+    const hasLac = Boolean(lac && typeof lac === "object"
+      && Array.isArray(lac.kda_layers) && lac.kda_layers.length > 0);
+    const isLinMt = mt === "bailing_hybrid" || mt === "kimi_linear" || mt === "qwen3_next"
+      || mt.startsWith("qwen3_5") || mt.startsWith("qwen3_6") || mt.startsWith("qwen3_8");
+    const isLinearHybrid = hasLinFlag || hasLinLt || hasLac || isLinMt;
+
+    let kvFamily = "single_group_full";
+    if (mt === "glm5_next_text") {
+      kvFamily = "glm5_next";
+    } else if (mt === "deepseek_v41" || (Array.isArray(kvSources) && kvSources.length > 0)) {
+      kvFamily = "v41_cross_layer";
+    } else if (Array.isArray(ratios) && ratios.length > 0) {
+      kvFamily = "v4_compressed";
+    } else if (isSwaHybrid) {
+      kvFamily = "swa_hybrid";
+    } else if (isLinearHybrid) {
+      kvFamily = "linear_hybrid";
+    }
+
+    const isMla = Boolean(kvFamily === "glm5_next" ||
+      (num(dget(cfg, "kv_lora_rank", null)) && num(dget(cfg, "qk_rope_head_dim", null)))
+      || dget(cfg, "attention_type", null) === "mla"
+      || (Array.isArray(ratios) && ratios.length > 0)
+    );
+    const sac = dget(cfg, "sparse_attention_config", null);
+    const sparseCfg = dget(cfg, "sparse_config", null);
+    const hasMsa = Boolean((num(dget(cfg, "msa_sparse_layers", null)) || 0) > 0
+      || (sac && typeof sac === "object" && sac.use_sparse_attention));
+    const hasStep5Summary = Boolean((num(dget(cfg, "step5_summary_proxy_dim", null)) || 0) > 0
+      || (sparseCfg && typeof sparseCfg === "object" && sparseCfg.enabled && num(sparseCfg.proxy_dim))
+      || mt === "step5");
+
+    let indexer = "none";
+    if (kvFamily === "glm5_next") indexer = "kpool";
+    else if (kvFamily === "v41_cross_layer") indexer = "v41_shared";
+    else if (kvFamily === "v4_compressed") indexer = "v4_ratio";
+    else if (isMla && isDsaMlaProfile(cfg)) indexer = "dsa_mla";
+    else if (hasMsa) indexer = "msa_gqa";
+    else if (hasStep5Summary) indexer = "step5_summary";
+
+    let attnSharding = isMla ? "mla" : "gqa";
+    if (kvFamily === "v41_cross_layer" || kvFamily === "v4_compressed") attnSharding = "v4_mla";
+    else if (indexer === "dsa_mla") attnSharding = "dsa_mla";
+    else if (indexer === "msa_gqa") attnSharding = "msa_gqa";
+
+    return {
+      kv_family: kvFamily,
+      kv_traits: {
+        attn_type: isMla ? "mla" : "gqa",
+        indexer: indexer,
+      },
+      mem_traits: {
+        ffn_type: KVC.util.isMoeConfig(cfg) ? "moe" : "dense",
+        modality: isVlConfig(raw) ? "vl" : "text",
+        attn_sharding: attnSharding,
+      },
+    };
+  }
+
+  KVC.common = {
+    dsaWidths, GIB, DEVICE_HBM_GB, loadMemoryDefaults, normalizeModelKey, kvBytesPerToken,
+    runtimeFields, runtimeInput, normalizeKvDtype, kvDtypeBytes, isDsaMlaProfile, hasLightningIndexer, countDsaIndexerLayers, resolveKvHeads, isVlConfig,
+    classifyArchitecture, CHAT_TEMPLATE_TOKENS, chatTemplateTokens };
 })(globalThis);

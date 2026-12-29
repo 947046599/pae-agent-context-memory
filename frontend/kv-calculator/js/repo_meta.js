@@ -115,12 +115,32 @@
     return { mtp: mtpLayers > 0, dspark: dspark };
   }
 
+  // Only ModelSlim DSA variants need the optional layer filter. Retain
+  // indexer entries only, never the complete per-weight manifest.
+  const indexDescriptions = new Map();
+  function indexDescription(owner, repo, cfg, quant) {
+    const key = owner + "/" + repo;
+    if (!KVC.common?.hasLightningIndexer(innerConfig(cfg)) || !/^w[48]a/i.test(quant || "")) return null;
+    if (!indexDescriptions.has(key)) {
+      const request = req(resolveUrl(owner, repo, "quant_model_description.json"))
+        .then(res => res.ok ? res.json() : null)
+        .then(data => data && Object.fromEntries(Object.entries(data)
+          .filter(([k]) => /\.indexer\.(quant_type|wq_b\.weight)$/.test(k))))
+        .catch(() => null);
+      indexDescriptions.set(key, request);
+    }
+    return indexDescriptions.get(key);
+  }
+
   /** 解析某个权重仓库:config 优先,其次目录/仓库名给出的量化。 */
   async function describe(owner, repo, fallbackQuant) {
     const cfg = await fetchConfig(owner, repo);
     const fromCfg = quantFromConfig(cfg);
     const quant = fromCfg.quant || normalizeQuant(fallbackQuant) || quantFromRepoName(repo);
+    const quantDescription = cfg?.quant_description ?? cfg?.quantization_config?.quant_description
+      ?? await indexDescription(owner, repo, cfg, quant);
     return {
+      quantDescription,
       owner: owner, repo: repo, quant: quant, expertDtype: fromCfg.expertDtype,
       caps: capsFromConfig(cfg), config: cfg || null,
     };

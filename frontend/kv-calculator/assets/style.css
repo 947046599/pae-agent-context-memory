@@ -147,30 +147,6 @@ input:disabled { background: var(--surface-2); color: var(--text-faint); }
 details summary { cursor: pointer; font-size: 13px; color: var(--text-muted); user-select: none; }
 details[open] summary { margin-bottom: 8px; }
 
-/* 勾选行:15px 字号(比输入框文本大一档);行高 1.45 使总高仍等于输入框 33.7px,保持齐平 */
-.check-row {
-  display: flex; align-items: center; gap: 7px;
-  font-size: 15px; line-height: 1.45; color: var(--text);
-  padding: 5px 0; border: 1px solid transparent;
-  cursor: pointer; user-select: none; white-space: nowrap;
-}
-.check-row input[type="checkbox"] {
-  appearance: auto; -webkit-appearance: auto;
-  width: 15px; height: 15px; margin: 0; padding: 0; border: none;
-  accent-color: var(--accent); flex: 0 0 auto;
-}
-.field.check-field::before {
-  /* 与 .field label 同尺寸的占位:使勾选行从输入框顶部起始 */
-  content: ""; display: block;
-  font-size: 12px; line-height: 1.55;
-  height: 1.55em;
-}
-.field.check-field.is-disabled .check-row { color: var(--text-faint); cursor: not-allowed; }
-.field.check-field.is-disabled input[type="checkbox"] {
-  accent-color: var(--border); cursor: not-allowed;
-}
-
-
 /* ---------- error bar ---------- */
 .error-bar {
   background: var(--danger-soft); border: 1px solid var(--danger); color: var(--danger);
@@ -189,9 +165,9 @@ details[open] summary { margin-bottom: 8px; }
 .kpi-row { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .kpi .kpi-value { font-size: 17px; font-weight: 600; line-height: 1.25; font-variant-numeric: tabular-nums; color: var(--text); white-space: nowrap; }
 .kpi .kpi-value.mid { font-size: 19px; }
-.kpi .kpi-value.hero { font-size: 22px; }
-.kpi-row.sub { margin-top: 2px; padding-top: 4px; border-top: 1px dashed var(--border); }
-.kpi .kpi-sub { font-size: 11px; color: var(--text-faint); }
+.kpi-capacity { font-size: 13px; color: var(--text-muted); }
+.kpi-capacity > span { min-width: 4em; }
+.kpi .kpi-capacity .kpi-value { font-size: 16px; font-weight: 700; }
 .kpi.muted .kpi-value { color: var(--text-faint); }
 .kpi .meter { height: 4px; border-radius: 2px; background: var(--border); overflow: hidden; margin-top: 6px; }
 .kpi .meter > div { height: 100%; background: var(--seq-1); }
@@ -451,7 +427,6 @@ body::after { background: var(--pie-weight); bottom: -300px; left: -180px; opaci
 .mem-detail .md-label { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-muted); }
 .mem-detail .md-label i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
 .mem-detail .md-value { font-size: 14px; font-weight: 600; color: var(--text); white-space: nowrap; }
-.mem-detail .md-pct { font-size: 11px; color: var(--text-faint); }
 .mem-detail .md-step {
   display: grid; grid-template-columns: minmax(88px, max-content) minmax(0, 1fr) max-content;
   gap: 10px; margin-top: 6px; font-size: 11px; align-items: baseline;
@@ -517,3 +492,138 @@ body::after { background: var(--pie-weight); bottom: -300px; left: -180px; opaci
 /* 步骤表:结果列不换行 */
 .budget-table td:last-child, .budget-table th:last-child { white-space: nowrap; }
 .conc-table { table-layout: fixed; width: 100%; }
+.conc-table td { vertical-align: top; }
+.conc-intro { margin: 0 0 10px; padding: 8px 12px; border-radius: 8px; background: var(--surface-2);
+  border: 1px solid var(--border); font-size: 12.5px; line-height: 1.55; color: var(--text-muted); }
+.conc-step-desc { font-size: 12px; line-height: 1.5; color: var(--text-muted); margin-bottom: 5px; }
+.conc-math-group { display: flex; flex-direction: column; gap: 4px; overflow-x: auto; padding: 2px 0; }
+.conc-subnote { margin-top: 5px; font-size: 11.5px; line-height: 1.5; color: var(--text-muted); }
+.conc-subval { margin-top: 3px; font-size: 11px; font-weight: 400; color: var(--text-muted); }
+.conc-note { margin-top: 8px; font-size: 12px; color: var(--text-muted); }
+
+/* 离线 LaTeX 数学排版 */
+.kvc-math-line { display: block; line-height: 1.7; }
+.kvc-math-line.m-cont { padding-left: 1.4em; }
+.kvc-math { display: inline-flex; flex-wrap: nowrap; align-items: center; max-width: 100%;
+  font-family: "STIX Two Math", "Cambria Math", "Times New Roman", "Noto Serif SC", serif;
+  font-size: 13.5px; line-height: 1.4; color: var(--text); font-variant-numeric: tabular-nums;
+  white-space: nowrap; }
+.kvc-math .m-var { font-style: italic; font-weight: 500; padding: 0 0.04em; }
+.kvc-math .m-num-lit { font-style: normal; }
+.kvc-math .m-text { font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+  font-size: 0.88em; font-style: normal; font-weight: 500; letter-spacing: 0; }
+.kvc-math .m-text.m-bold { font-weight: 700; }
+.kvc-math .m-op { display: inline-block; margin: 0 0.24em; font-style: normal; }
+.kvc-math .m-punct { margin-right: 0.22em; }
+.kvc-math .m-sp { display: inline-block; width: 0.18em; }
+.kvc-math .m-quad { display: inline-block; width: 1em; }
+.kvc-math .m-frac { display: inline-flex; flex-direction: column; align-items: center;
+  vertical-align: middle; margin: 0 0.16em; line-height: 1.15; }
+.kvc-math .m-num { padding: 0 4px 2px; border-bottom: 1px solid currentColor; text-align: center; }
+.kvc-math .m-den { padding: 2px 4px 0; text-align: center; }
+.kvc-math .m-fence { display: inline-flex; align-items: center; vertical-align: middle; }
+.kvc-math .m-fence-inner { display: inline-flex; align-items: center; }
+.kvc-math .m-delim { font-style: normal; font-weight: 400; line-height: 1; }
+.kvc-math .m-delim.m-tall { font-size: 1.45em; line-height: 0.9; transform: scaleY(1.25);
+  margin: 0 0.06em; font-weight: 300; }
+.kvc-math .m-sub, .kvc-math .m-sup { font-size: 0.72em; line-height: 1; }
+.kvc-math .m-sub { vertical-align: -0.26em; }
+.kvc-math .m-sup { vertical-align: 0.42em; }
+.kvc-math .m-subsup { display: inline-flex; flex-direction: column; align-items: flex-start;
+  vertical-align: middle; line-height: 0.95; margin-left: 0.04em; }
+.kvc-math .m-opword { font-style: normal; font-weight: 500; margin-right: 0.14em; }
+.kvc-math .m-opword.m-sum { font-size: 1.15em; }
+.kvc-math .m-op-limits { display: inline-flex; flex-direction: column; align-items: center;
+  vertical-align: middle; margin: 0 0.22em 0 0.06em; line-height: 1.05; }
+.kvc-math .m-op-over, .kvc-math .m-op-under { font-size: 0.68em; line-height: 1.05; }
+.kvc-math .m-op-sym.m-sum { font-size: 1.28em; line-height: 1; }
+.kvc-math .m-op-sym.m-opword { font-size: 0.95em; margin-right: 0; }
+.single-max .sm-formula { overflow-x: auto; padding: 2px 0; }
+.pd-tabs { display: inline-flex; gap: 4px; padding: 3px; margin-bottom: 10px; border-radius: 8px;
+  background: var(--surface-2); border: 1px solid var(--border); }
+.pd-tab { appearance: none; border: 1px solid transparent; background: transparent;
+  color: var(--text-muted); font: inherit; font-size: 12px; font-weight: 500;
+  padding: 5px 12px; border-radius: 6px; cursor: pointer;
+  transition: background .15s ease, color .15s ease, border-color .15s ease; }
+.pd-tab:hover { color: var(--text); }
+.pd-tab.active { background: var(--surface); color: var(--accent); border-color: var(--border);
+  font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06); }
+
+/* 最大并发预估：可视化图表区（概览条 + KV 池装填 + 单请求占用 + 长度趋势） */
+.conc-viz { display: flex; flex-direction: column; gap: 12px; margin-bottom: 10px; }
+.conc-hero-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 900px) { .conc-hero-strip { grid-template-columns: 1fr; } }
+.conc-hero-card { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+  background: var(--surface); display: flex; flex-direction: column; justify-content: space-between; min-width: 0; }
+.conc-hero-card.is-primary { border-left: 3px solid var(--conc-accent, var(--pie-kv)); }
+.ch-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ch-eyebrow { font-size: 11.5px; color: var(--text-muted); font-weight: 500; }
+.ch-pill { font-size: 10.5px; padding: 1px 7px; border-radius: 999px; background: var(--surface-2);
+  border: 1px solid var(--border); color: var(--text-muted); white-space: nowrap; }
+.ch-value { font-size: 24px; font-weight: 700; color: var(--text); line-height: 1.2; margin: 4px 0 2px;
+  font-variant-numeric: tabular-nums; }
+.ch-value.is-sm { font-size: 20px; }
+.ch-value span { font-size: 12px; font-weight: 500; color: var(--text-muted); }
+.ch-sub { font-size: 11.5px; color: var(--text-muted); overflow-wrap: anywhere; }
+
+.conc-pd-bars { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.conc-pd-bar-row { appearance: none; border: 1px solid transparent; background: transparent; width: 100%;
+  padding: 3px 5px; border-radius: 6px; display: grid; grid-template-columns: 44px minmax(0, 1fr) max-content;
+  align-items: center; gap: 8px; cursor: pointer; font: inherit; color: var(--text); text-align: left; }
+.conc-pd-bar-row:hover { background: var(--surface-2); }
+.conc-pd-bar-row.is-active { background: var(--surface-2); border-color: var(--border); font-weight: 600; }
+.cpb-lbl { font-size: 11.5px; color: var(--text-muted); white-space: nowrap; }
+.conc-pd-bar-row.is-active .cpb-lbl { color: var(--text); }
+.cpb-track { height: 10px; border-radius: 999px; background: var(--surface-2); overflow: hidden; display: block; }
+.conc-pd-bar-row.is-active .cpb-track { background: var(--bg); }
+.cpb-fill { display: block; height: 100%; border-radius: 999px; transition: width .2s ease; }
+.cpb-fill.is-p { background: var(--pie-kv); }
+.cpb-fill.is-d { background: var(--pie-act); }
+.cpb-val { font-size: 12px; font-variant-numeric: tabular-nums; min-width: 28px; text-align: right; }
+
+.conc-len-bar { height: 7px; border-radius: 999px; background: var(--surface-2); overflow: hidden; margin: 6px 0 5px; }
+.conc-len-bar .clb-fill { display: block; height: 100%; border-radius: 999px; background: var(--seq-2); }
+.conc-len-bar .clb-fill.is-over { background: var(--danger); }
+
+.conc-chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 960px) { .conc-chart-grid { grid-template-columns: 1fr; } }
+.conc-chart-card { border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px;
+  background: var(--surface); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.conc-chart-title { font-size: 13px; font-weight: 600; color: var(--text); }
+.conc-chart-sub { font-size: 11.5px; line-height: 1.45; color: var(--text-muted); margin-top: 2px; }
+.conc-chart-svg { width: 100%; height: auto; display: block; overflow: visible; }
+.conc-chart-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 11px; color: var(--text-muted); }
+.conc-chart-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.conc-chart-legend span.is-danger { color: var(--danger); }
+.conc-chart-legend i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; flex: 0 0 auto; }
+
+.conc-chart-svg .csvg-axis { font-size: 10.5px; fill: var(--text-muted); font-variant-numeric: tabular-nums; }
+.conc-chart-svg .csvg-val { font-size: 11px; font-weight: 600; fill: var(--text); font-variant-numeric: tabular-nums; }
+.conc-chart-svg .csvg-badge { font-size: 10px; font-weight: 600; fill: var(--pie-weight); }
+.conc-chart-svg .csvg-inner-lbl { font-size: 10.5px; font-weight: 600; fill: #ffffff; pointer-events: none; }
+.conc-chart-svg .csvg-inner-lbl.is-muted { fill: var(--text-muted); }
+.conc-chart-svg .csvg-mini-lbl { font-size: 10px; font-weight: 600; fill: var(--text); pointer-events: none; }
+.conc-chart-svg .csvg-mini-lbl.is-danger { fill: var(--danger); }
+.conc-chart-svg .csvg-mini-lbl.is-kv { fill: var(--pie-kv); }
+
+.conc-details { margin-top: 10px; border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px;
+  background: var(--surface); }
+.conc-details > summary { cursor: pointer; list-style: none; font-size: 12.5px; font-weight: 600;
+  color: var(--text-muted); user-select: none; }
+.conc-details > summary::-webkit-details-marker { display: none; }
+.conc-details > summary::before { content: "▸"; color: var(--text-faint); font-size: 11px; margin-right: 6px; }
+.conc-details[open] > summary { margin-bottom: 10px; color: var(--text); }
+.conc-details[open] > summary::before { content: "▾"; }
+
+#fw-pp_layer_partition { grid-column: 1 / -1; }
+.pp-cards { display: flex; justify-content: space-between; margin-top: 12px; font-size: 13px; }
+#pp-binding { font-size: 13px; color: var(--text-muted); }
+#pp-details[hidden] { display: none; }
+#pp-details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+#pp-table { overflow-x: auto; font-size: 12px; font-variant-numeric: tabular-nums; }
+#pp-table table { width: 100%; table-layout: auto; white-space: nowrap; }
+#pp-table td, #pp-table th { padding: 7px 5px; font-size: 12px; }
+#pp-table .pp-status { white-space: normal; min-width: 60px; }
+#pp-table .pp-status span { display: inline-block; }
+#pp-table .pp-limit { color: var(--accent); font-weight: 700; }
+#pp-table .pp-fail { color: var(--danger, #d04a40); font-weight: 700; }

@@ -1,7 +1,7 @@
 /* pp.js — 移植自 kv-cache-analyse/scripts/kvcap/pp.py
    PP 分stage:层切片视图 + 每 stage 权重分解。
    vLLM 语义:world = dp × tp × pp;逐级连续层切片(显式分区或均衡缺省,
-   余数进前级);emb 首级、lm_head+MTP 末级;并发 = min(各 stage) × dp。 */
+   余数从倒数第二级向前分配);emb 首级、lm_head+MTP 末级;并发 = min(各 stage) × dp。 */
 ;(function (global) {
   "use strict";
   const KVC = (global.KVC = global.KVC || {});
@@ -9,26 +9,107 @@
   const B_TO_GIB = 1e9 / Math.pow(2, 30);
 
   function defaultPartition(totalLayers, pp) {
-    if (pp <= 1 || totalLayers <= 0) return [totalLayers];
+    if (!Number.isSafeInteger(pp) || pp < 1) throw new Error("PP 必须为正整数");
+    if (pp > totalLayers) throw new Error("PP 超过主干层数");
+    if (pp === 1) return [totalLayers];
     const base = Math.floor(totalLayers / pp), rem = totalLayers % pp;
     const out = [];
-    for (let i = 0; i < pp; i++) out.push(base + (i < rem ? 1 : 0));
+    for (let i = 0; i < pp; i++) out.push(base);
+    for (let i = 0; i < rem; i++) out[pp - 2 - i]++;
     return out;
   }
 
   function resolvePartition(explicit, totalLayers, pp) {
-    if (pp <= 1) return [totalLayers];
-    if (!explicit) return defaultPartition(totalLayers, pp);
-    const parts = explicit.map((x) => Math.trunc(x));
-    if (parts.length !== pp) {
-      throw new Error(`pp_layer_partition has ${parts.length} entries but pipeline_parallel_size=${pp}`);
+    if (!Number.isSafeInteger(pp) || pp < 1) throw new Error("PP 必须为正整数");
+    if (!Number.isSafeInteger(totalLayers) || pp > totalLayers) throw new Error("PP 超过主干层数");
+    if (explicit == null || (typeof explicit === "string" && !explicit.trim())) {
+      return defaultPartition(totalLayers, pp);
     }
-    const sum = parts.reduce((a, b) => a + b, 0);
-    if (sum !== totalLayers) {
-      throw new Error(`pp_layer_partition sums to ${sum} != num_hidden_layers ${totalLayers}`);
+    const parts = typeof explicit === "string"
+      ? explicit.split(",").map(s => /^-?\d+$/.test(s.trim()) ? Number(s) : NaN) : explicit;
+    if (!Array.isArray(parts) || !parts.every(Number.isSafeInteger)) {
+      throw new Error("pp_layer_partition 请填写逗号分隔的整数或整数数组");
     }
-    if (parts.some((p) => p <= 0)) throw new Error("pp_layer_partition entries must be positive");
-    return parts;
+    if (parts.length !== pp) throw new Error("pp_layer_partition 分段数量须等于 PP=" + pp);
+    if (parts.some(n => n <= 0)) throw new Error("每个 PP 阶段至少 1 层，暂不支持 0 层或负数");
+    if (parts.reduce((a, b) => a + b, 0) !== totalLayers) {
+      throw new Error("pp_layer_partition 层数总和须等于主干层数 " + totalLayers);
+    }
+    return parts.slice();
+  }
+
+  function size(config, fallback = 1) {
+    const value = config.pp ?? config.pipeline_parallel_size ?? fallback;
+    const pp = Number(value);
+    if (!["number", "string"].includes(typeof value)) throw new Error("PP 必须为正整数");
+    if (config.pipeline_parallel_size != null && Number(config.pipeline_parallel_size) !== pp) {
+      throw new Error("pp 与 pipeline_parallel_size 不一致");
+    }
+    if (!Number.isSafeInteger(pp) || pp < 1) throw new Error("PP 必须为正整数");
+    return pp;
+  }
+
+  function topology({ tp, dp, pp, num_npus }, dies) {
+    tp = Number(tp);
+    dp = dp == null && num_npus != null ? Number(num_npus) * dies / (tp * pp) : Number(dp ?? 1);
+    if (![tp, dp, pp].every(n => Number.isSafeInteger(n) && n > 0)) {
+      throw new Error("TP、DP、PP 须为正整数，卡数 × die 数须能整除 TP × PP");
+    }
+    const cards = tp * dp * pp / dies;
+    if (!Number.isSafeInteger(tp * dp * pp)) throw new Error("总 rank 数超出安全整数范围");
+    if (!Number.isSafeInteger(cards)) throw new Error("A3 每卡 2 die，TP × PP × DP 必须为 2 的倍数");
+    if (num_npus != null && Number(num_npus) !== cards) throw new Error("DP 与卡数不匹配，所需 NPU 卡数为 " + cards);
+    return { tp, dp, pp, num_npus: cards };
+  }
+
+  // v0.35.0 registry.py / SupportsPP (including inherited implementations)
+  // and Ascend v0.35.0rc1 models/__init__.py + worker/v2/pp_transport.py.
+  const registered = new Set([
+    "DeepseekV3", "DeepseekV32", "DeepseekV4", "DeepseekV41", "Glm4Moe", "GlmMoeDsa",
+    "HYV3", "HYV4", "Qwen3Moe", "Qwen3", "KimiLinear", "BailingMoeV2_5", "BailingMoeV3",
+    "MiniMaxM2", "MiniMaxM3Sparse", "Qwen3Next", "Qwen3_5Moe", "Step3p5",
+    "Step5", "Llama", "Cohere", "KimiK3",
+  ].map(name => name + "ForCausalLM").concat([
+    "MiniMaxM3Sparse", "Step3p7", "Step5", "Glm5Next", "KimiK25", "KimiK3", "KimiK31", "Qwen2_5_VL", "Qwen3VLMoe", "Qwen3VL", "Qwen3_5", "Qwen3_5Moe",
+  ].map(name => name + "ForConditionalGeneration")));
+  registered.add("InternVLChatModel");
+  const dspark = new Set([
+    "DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM", "GlmMoeDsaForCausalLM", "KimiLinearForCausalLM",
+    "KimiK3ForCausalLM", "KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration",
+  ]);
+
+  function validateFeatures(input, serving) {
+    const spec = input.speculative_config ?? serving.speculative_config;
+    if (spec?.enable_adaptive_verification || serving.enable_adaptive_verification) {
+      throw new Error("自适应验证（enable_adaptive_verification）不支持 PP > 1");
+    }
+    if (input.attention_config?.hisparse_config || serving.attention_config?.hisparse_config) {
+      throw new Error("HiSparse 不支持 PP > 1");
+    }
+    if (input.cache_config?.use_replayssm || serving.cache_config?.use_replayssm || serving.use_replayssm) {
+      throw new Error("RecoverSSM / ReplaySSM 仅支持 PP=1");
+    }
+    if (serving.enable_return_routed_experts || input.enable_return_routed_experts) {
+      throw new Error("enable_return_routed_experts 不支持 PP > 1");
+    }
+    if (input.additional_config?.shared_engram || serving.additional_config?.shared_engram) {
+      throw new Error("Ascend shared_engram 共享工作池仅支持 PP=1");
+    }
+  }
+
+  function compatibility(config, spec, method, draftLayers) {
+    const arch = config?.architectures?.[0] || KVC.util.innerConfig(config || {})?.architectures?.[0];
+    if (["HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"].includes(arch)) {
+      throw new Error("Ascend HY4 Flash 仅支持 PP=1");
+    }
+    // Qwen2 uses the Transformers fallback. Its supports_pp_plan is runtime dependent.
+    if (arch === "Qwen2ForCausalLM") return "PP 支持未验证（取决于 Transformers 的 Qwen2 分层计划）";
+    if (!registered.has(arch)) return "PP 支持未验证（" + (arch || "未知架构") + "）";
+    if (spec > 0 && !draftLayers && method !== "dspark") return "PP 支持未验证（未确认草稿层配置）";
+    if (spec > 0 && method && method !== "mtp" && !(method === "dspark" && dspark.has(arch))) {
+      return "PP 支持未验证（" + arch + " + " + method + "）";
+    }
+    return null;
   }
 
   /** 每 stage profile 视图:切 layer_types/compress_ratios/indexer_types,
@@ -42,8 +123,16 @@
     const globalLayers = Math.trunc(dget(profile, "num_hidden_layers", null) || 0);
     const draftLayers = (Array.isArray(compress) && globalLayers > 0 && compress.length > globalLayers)
       ? compress.length - globalLayers : 0;
+    // V1 forms strided global groups and then projects their members to each worker.
+    const draft = profile.runtime_spec_tokens ? (profile.mtp_num_layers || 0) : 0;
+    const globalFull = profile.num_kv_layers + draft;
+    const stateGroups = profile.num_linear_groups || 0;
+    const swDraft = draft ? (profile.mtp_sliding_layers || 0) : 0;
+    const swTotal = (profile.sliding_attention_layers || 0) + swDraft;
+    const fullTotal = globalFull - swTotal;
+    const [swSize] = KVC.profile.computeHybridLayout(fullTotal, swTotal);
     const views = [];
-    let start = 0;
+    let start = 0, priorStateLayers = 0;
     for (let idx = 0; idx < partition.length; idx++) {
       const count = partition[idx];
       const end = start + count;
@@ -64,7 +153,7 @@
         view.num_kv_layers = sl.length - nonKv;
         view.num_linear_attn_layers = nonKv;
         view.num_kv_layers_source = "layer_types";
-        if (sliding > 0) {
+        if (sliding > 0 || swSize) {
           view.sliding_attention_layers = sliding;
           view.full_attention_layers = view.num_kv_layers - sliding;
           if (!last) view.mtp_sliding_layers = 0;
@@ -76,7 +165,7 @@
       } else if (dget(profile, "num_linear_attn_layers", null) > 0) {
         const totalL = Math.trunc(dget(profile, "num_hidden_layers", null) || 0);
         const mt = String(dget(profile, "model_type", null) || "").toLowerCase();
-        const gs = mt === "bailing_hybrid" ? 5 : 4;
+        const gs = Number(profile.layer_group_size || profile.full_attention_interval || (mt === "bailing_hybrid" ? 5 : 4));
         const grouped = (mt === "bailing_hybrid" || mt === "kimi_linear")
           ? Math.floor(totalL / gs) * gs : totalL;
         let nonKv = 0;
@@ -91,21 +180,53 @@
         view.num_linear_attn_layers = 0;
       }
       if (Array.isArray(compress)) view.compress_ratios = compress.slice(start, end);
-      if (Array.isArray(indexer)) view.indexer_types = indexer.slice(start, end);
+      const topkPat = dget(profile, "index_topk_pattern", null);
+      const topkFreq = Math.trunc(dget(profile, "index_topk_freq", null) || 0);
+      const topkOffsetRaw = dget(profile, "index_skip_topk_offset", null);
+      const topkOffset = (topkOffsetRaw !== null && topkOffsetRaw !== undefined)
+        ? Math.trunc(topkOffsetRaw) : 2;
+      if (Array.isArray(indexer)) {
+        view.indexer_types = indexer.slice(start, end);
+      } else if (partition.length > 1) {
+        if ((typeof topkPat === "string" || Array.isArray(topkPat)) && topkPat.length >= end) {
+          view.index_topk_pattern = topkPat.slice(start, end);
+        } else if (topkFreq > 1) {
+          // 非首级 stage 不能直接套局部层号 0..count-1，须按全局层号展开后下发 indexer_types
+          const slIdx = [];
+          for (let g = start; g < end; g++) {
+            slIdx.push(((Math.max(g - topkOffset + 1, 0) % topkFreq) === 0) ? "full" : "shared");
+          }
+          view.indexer_types = slIdx;
+        }
+      }
       if (!last) view.mtp_num_layers = 0;
       // draft 层(compress_ratios 尾部条目)只挂在末级
       view._pp_draft_layers = last ? draftLayers : 0;
-      if (view.num_linear_attn_layers) {
-        const fullCount = (view.num_kv_layers || 0) + (view.mtp_num_layers || 0);
-        const [gs, ng, waste] = KVC.profile.computeHybridLayout(fullCount, view.num_linear_attn_layers);
-        view.kv_group_size = gs;
-        view.num_linear_groups = ng;
-        view.kv_padding_waste = KVC.util.roundN(waste, 4);
+      if (profile.msa_sparse_freq) {
+        view.msa_sparse_freq = profile.msa_sparse_freq.slice(start, end);
+        view.msa_sparse_layers = view.msa_sparse_freq.filter(Number).length;
+      }
+      if (stateGroups) {
+        const before = priorStateLayers;
+        priorStateLayers += view.num_linear_attn_layers;
+        const sizes = Array(stateGroups).fill(0);
+        for (let i = 0; i < view.num_linear_attn_layers; i++) sizes[(before + i) % stateGroups]++;
+        const fullCount = view.num_kv_layers + (last ? draft : 0);
+        view._pp_state_sizes = sizes;
+        view.has_linear_attention = true;
+        view.kv_group_size = Math.max(fullCount, ...sizes);
+        view.num_linear_groups = stateGroups;
+        view.kv_padding_waste = view.num_linear_attn_layers
+          ? (view.kv_group_size * stateGroups - view.num_linear_attn_layers) / view.num_linear_attn_layers : 0;
+      }
+      if (swSize) {
+        view._pp_swa = { full: Math.ceil(fullTotal / swSize), sliding: Math.ceil(swTotal / swSize) };
+        view.full_attention_layers = view.num_kv_layers - (view.sliding_attention_layers || 0);
       }
       view._pp_stage = {
         index: idx, start, end, first, last,
         has_emb: first, has_lm_head: last,
-        mtp_layers: last ? Math.trunc(dget(profile, "mtp_num_layers", null) || 0) : 0,
+        mtp_layers: last && profile.runtime_spec_tokens ? Math.trunc(dget(profile, "mtp_num_layers", null) || 0) : 0,
       };
       views.push(view);
       start = end;
@@ -240,5 +361,5 @@
     return out;
   }
 
-  KVC.pp = { defaultPartition, resolvePartition, stageViews, stageWeightBreakdown, embLmParts };
+  KVC.pp = { size, topology, validateFeatures, compatibility, defaultPartition, resolvePartition, stageViews, stageWeightBreakdown, embLmParts };
 })(globalThis);

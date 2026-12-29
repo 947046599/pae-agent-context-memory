@@ -130,7 +130,7 @@
       },
       "g3_swa_sub": {
         "max_pages": 261,
-        "sum_page": 428032,
+        "sum_page": 408576,
         "window": 128
       },
       "g4_c4_state": {
@@ -147,7 +147,7 @@
     "kv_bytes_source": "v4_structural_layered"
   },
   "glm_dsa_structural": null,
-  "block_size": 128,
+  "block_size": 32,
   "overhead_blocks": 0,
   "overhead_blocks_runtime": 0,
   "overhead_source": "none(non-hybrid)",

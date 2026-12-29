@@ -31,10 +31,15 @@
     });
   }
 
+  function allocatedGiB(c) {
+    return c.runtime_meta?.allocated_bytes != null
+      ? c.runtime_meta.allocated_bytes / 2 ** 30 : Number(c.available_kv_gb) || 0;
+  }
+
   function donutHtml(kv, c, zeroMode) {
     const consumers = [
       { label: "权重(每卡)", value: Number(c.weight_per_npu_gb) || 0, color: "var(--pie-weight)" },
-      { label: "KV Cache Memory", value: Number(c.available_kv_gb) || 0, color: "var(--pie-kv)" },
+      { label: "KV Cache Memory", value: allocatedGiB(c), color: "var(--pie-kv)" },
       { label: "peak activation", value: Number(c.peak_activation_gb) || 0, color: "var(--pie-act)" },
       { label: "non-torch", value: Number(c.non_torch_gb) || 0, color: "var(--pie-nontorch)" },
       { label: "NPU graph memory", value: Number(c.npu_graph_gb) || 0, color: "var(--pie-os)" },
@@ -168,13 +173,24 @@
       const nt = Number(c.non_torch_gb) || 0;
       const graph = Number(c.npu_graph_gb) || 0;
       const kvAvail = Number(c.available_kv_gb) || 0;
-      const over = Math.max(0, (weight + kvAvail + act + nt + graph + os) - hbm);
+      const over = Math.max(0, (weight + allocatedGiB(c) + act + nt + graph + os) - hbm);
       html = donutHtml(kv, c) + budgetFormulaHtml({
         hbm: hbm, os: os, util: util, weight: weight, nt: nt, act: act, kvAvail: kvAvail, over: over,
         memC: memC || { hccl: 0, aclgraph: 0, cann: 0 },
       });
     }
 
+    const rm = c.runtime_meta || {};
+    const check = rm.feasibility;
+    if (check) {
+      if (rm.auto_budget_gib < 0) {
+        html += '<div class="conc-note">自动预算缺口 ' + F.fmtGiB(-rm.auto_budget_gib, 3) + '</div>';
+      }
+      html += '<div class="conc-note">规划预算 ' + F.fmtGiB(rm.planner_bytes / 2 ** 30, 3)
+        + ' · 物理分配 ' + F.fmtGiB(rm.allocated_bytes / 2 ** 30, 3)
+        + ' · 含图捕获后最小余量 ' + F.fmtGiB(check.headroom_gib, 3)
+        + (check.feasible ? '' : ' · 仅供理论试算') + '</div>';
+    }
     host.innerHTML = html;
     bindDonutHover(host);
   }

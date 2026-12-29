@@ -47,10 +47,19 @@ test/
     fixtures/dp0_pp0_tp0_dcp0_ep0_rank0_2975203_20260610033559857_ascend_pt.zip
     accept-smoke.js             Chrome CDP 浏览器冒烟
   kv-calculator/
+    capacity.cjs                推理显存、KV 池和 P/D 并发容量校验
+    runtime_boundaries.cjs      运行时预算、图捕获和块边界校验
+    pipeline.cjs                744 种 PP 拓扑、分阶段预算和张量归属校验
+    glm5_next.cjs               GLM-5.3-Flash 布局、边界、PP 与查询校验
     unit.mjs                    显存公式纯函数单测（离线 gate）
     v4_formula.mjs              V4/0731 并发口径 + 逐模块权重锁定
     checkpoint.mjs              权重分片逐模块归类/切分纯函数单测（不联网）
-    golden.mjs                  与 Python 源仓库对拍（需 --src）
+    ep_sync_sim.mjs             专家并行同步开销模拟
+    regression.mjs              多模型与核心场景回归
+    catalog_audit.mjs           全量模型目录与异步/同步组合审计
+    formula_verify.mjs          V4、V4.1、MiniMax、Step-5 与 LinearHybrid 公式校验
+    pa_memory_api.mjs           显存查询桥接口契约校验
+    golden.mjs                  默认离线 golden 对拍；传 --src 时与 Python 源仓库对拍
     fixtures/                   profiles + synthetic
   vllm-scheduler/
     parser.js                   服务化日志 / aisbench 文本解析
@@ -91,9 +100,19 @@ node test/agent/chat_message_budget.js
 node test/agent/fetch_view.js
 node test/workload-analysis/test.js
 node test/workload-analysis/fixture_rank.js
+node test/kv-calculator/capacity.cjs
+node test/kv-calculator/runtime_boundaries.cjs
+node test/kv-calculator/pipeline.cjs
+node test/kv-calculator/glm5_next.cjs
+node test/kv-calculator/golden.mjs
 node test/kv-calculator/unit.mjs
 node test/kv-calculator/v4_formula.mjs
 node test/kv-calculator/checkpoint.mjs
+node test/kv-calculator/ep_sync_sim.mjs
+node test/kv-calculator/regression.mjs
+node test/kv-calculator/catalog_audit.mjs
+node test/kv-calculator/formula_verify.mjs
+node test/kv-calculator/pa_memory_api.mjs
 node test/vllm-scheduler/parser.js
 node test/vllm-scheduler/engine.js
 PYTHONPATH=. python3 test/host-analysis/test_analyzer.py
@@ -137,4 +156,4 @@ node test/agent/live_message_limit.js
 node test/kv-calculator/golden.mjs --src /path/to/kv-cache-analyse
 ```
 
-`frontend/kv-calculator` 的 `npm test` 会转发到 `test/kv-calculator/unit.mjs`。
+`frontend/kv-calculator` 的 `npm test` 会串行运行上述全部 KV 计算器离线测试。

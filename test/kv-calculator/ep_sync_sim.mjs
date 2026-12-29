@@ -60,17 +60,20 @@ load("js/engine/pool_solver.js");
 load("js/engine/layout_v4.js");
 load("js/engine/layout_v41.js");
 load("js/engine/layout_glm.js");
+load("js/engine/layout_glm5_next.js");
 load("js/engine/analysis.js");
 load("js/engine/pp.js");
 load("js/engine/evaluate.js");
 load("js/mem_model.js");
 load("js/models.js");
 load("js/format.js");
+load("js/latex.js");
 load("js/catalog.js");
 load("js/app.js");
 load("js/views/kpi.js");
 load("js/views/kv_memory.js");
 load("js/views/structure.js");
+load("js/views/concurrency_charts.js");
 load("js/views/host_memory.js");
 
 const KVC = globalThis.KVC;
@@ -109,18 +112,18 @@ function evalError(desc, wantIncludes) {
   }
 }
 
-// ---- 场景 1:导入并行参数 → 原样回填(UI 已移除 PP),引擎通过 ----
-console.log("场景 1:DeepSeek-V4-Flash(MoE)+ 导入 dp1/tp2/ep2(2 卡)");
+// ---- 场景 1:导入并行参数 → 原样回填(包含 PP),引擎通过 ----
+console.log("场景 1:DeepSeek-V4-Flash(MoE)+ 导入 dp1/tp2/pp4/ep2(8 卡)");
 app.selectByName("DeepSeek-V4-Flash");
 app.applyData({ dp: 1, tp: 2, pp: 4, ep: 2, source: "profiling" });
 check(fakeEl("f-tp").value, 2, "导入后 TP(原样)");
 check(fakeEl("f-dp").value, 1, "导入后 DP(原样)");
 check(fakeEl("f-ep").value, 2, "导入后 EP(原样)");
-check(app.buildEffInput().serving.pipeline_parallel_size, undefined, "UI 不再传递 PP");
-check(app.buildEffInput().num_npus, 2, "导入后卡数(=dp×tp)");
+check(app.buildEffInput().serving.pipeline_parallel_size, 4, "UI 传递 PP");
+check(app.buildEffInput().num_npus, 8, "导入后卡数(=dp×tp×pp)");
 const c1 = evalOk("导入后引擎计算");
 check(c1 && c1.ep, 2, "引擎 combo.ep");
-check(c1 && c1.label.includes("DP1TP2EP2"), true, "引擎 label");
+check(c1 && c1.label.includes("DP1TP2PP4EP2"), true, "引擎 label");
 
 // ---- 场景 2:模型默认(EP/DP 空)+ 导入 dp/tp 无 ep → 缺省 EP=TP×DP ----
 console.log("场景 2:重新选模型(EP 空)+ 导入 dp2/tp2(4 卡)无 ep");
@@ -182,7 +185,7 @@ fakeEl("f-dp").value = "1"; fakeEl("f-dp").dispatch("input");
 console.log("场景 7:TP3(无手填卡数)→ world=3,引擎通过");
 fakeEl("f-tp").value = "3"; fakeEl("f-tp").dispatch("input");
 check(app.buildEffInput().num_npus, 3, "TP3 → 卡数 3");
-evalOk("TP=3 引擎计算(world=3 恒整除)");
+evalError("TP=3 无法均分 64 个 Q 头", "Q heads");
 fakeEl("f-tp").value = "8"; fakeEl("f-tp").dispatch("input");
 
 // ---- 场景 8:EP=0 → 无专家并行(按 TP 切分,发 ep=TP, enable_expert_parallel=false) ----
@@ -211,6 +214,7 @@ console.log("场景 11:服务化日志参数预填(模型/并行/mml/mns/mnbt/ut
 const VPP = require(path.join(root, "..", "vllm-scheduler", "js", "parser.js"));
 const servicelogMap = require(path.join(root, "..", "query", "servicelog_map.js"));
 const dsv4Log = [
+  'VLLM_PP_LAYER_PARTITION="9,11,11,12"',
   "(APIServer pid=1) INFO 09-18 15:46:46 [api_utils.py:273] non-default args: {'model_tag': '/home/weights/DeepSeek-V4-Flash-w8a8-mtp', 'model': '/home/weights/DeepSeek-V4-Flash-w8a8-mtp', 'max_model_len': 133120, 'quantization': 'ascend', 'pipeline_parallel_size': 4, 'tensor_parallel_size': 2, 'enable_expert_parallel': True, 'gpu_memory_utilization': 0.88, 'enable_prefix_caching': False, 'max_num_batched_tokens': 8192, 'max_num_seqs': 64, 'async_scheduling': True, 'speculative_config': {'num_speculative_tokens': 3, 'method': 'mtp'}}",
   "(APIServer pid=1) WARNING 09-18 15:46:48 [utils.py:1261] For deepseek_v4 model, block size should be 32, 64 or 128. Setting block size to 32 for better performance.",
   "(EngineCore pid=2) INFO 09-18 15:47:09 [core.py:116] Initializing a V1 LLM engine with config: model='/home/weights/DeepSeek-V4-Flash-w8a8-mtp', speculative_config=SpeculativeConfig(method='mtp', model='x', num_spec_tokens=3), tensor_parallel_size=2, pipeline_parallel_size=4, data_parallel_size=1",
@@ -229,17 +233,20 @@ check(fakeEl("model-select").value, "DeepSeek-V4-Flash", "模型选择(去后缀
 check(fakeEl("f-tp").value, 2, "TP=2");
 check(fakeEl("f-dp").value, 1, "DP=1");
 check(fakeEl("f-ep").value, 2, "EP=2(enableEP→DP×TP)");
-check(app.buildEffInput().num_npus, 2, "卡数=dp×tp=2 (UI 不带 PP)");
+check(app.buildEffInput().num_npus, 8, "日志卡数=dp×tp×pp=8");
+check(app.buildEffInput().serving.pp_layer_partition, "9,11,11,12", "服务化日志导入自定义分层");
 check(fakeEl("f-max_model_len").value, 133120, "mml=133120");
-check(fakeEl("f-max_num_seqs").value, 64, "mns=64");
+check(fakeEl("form-runtime").innerHTML.includes("f-max_num_seqs"), false, "表单不再渲染 max_num_seqs 输入");
+check(fakeEl("f-max_num_seqs").value, "", "mns 不再回填表单");
 check(fakeEl("f-max_num_batched_tokens").value, 8192, "mnbt=8192");
 check(fakeEl("f-gpu_memory_utilization").value, "0.88", "util=0.88");
 check(fakeEl("f-block_size").value, 32, "block_size=32");
 check(fakeEl("f-num_speculative_tokens").value, 3, "MTP spec=3");
-check(fakeEl("f-async_scheduling").value, "1", "async 三态=强制开");
+check(fakeEl("form-runtime").innerHTML.includes("f-async_scheduling"), false, "表单不再渲染 async scheduling 输入");
+check(fakeEl("f-async_scheduling").value, "", "async_scheduling 不再回填表单");
 check(app.state.prefillSource, "servicelog", "预填来源=服务化日志(仅提示用)");
 const c11 = evalOk("日志预填后引擎计算");
-check(c11 && c11.label.includes("DP1TP2EP2"), true, "引擎 label=DP1TP2EP2");
+check(c11 && c11.label.includes("DP1TP2PP4EP2"), true, "引擎 label=DP1TP2PP4EP2");
 // 关键:日志里的实测字段不参与计算,页面口径与不挂日志完全一致
 fakeEl("deploy-config").firstChild = { textContent: "" };
 app.state.checkpointWeightBytes = 40 * 1073741824;
@@ -284,8 +291,10 @@ const c14 = app.state.result.combinations[0];
 check(hm.includes("mem-detail"), true, "显存构成改为逐分量子方框");
 
 check(cc.includes("conc-table"), true, "含并发分析表格");
-const conc14 = c14.effective_concurrency.sweep[0].effective_concurrency;
-check(cc.includes(`<b>${conc14} 个</b>`), true, `最大并发=${conc14} 与引擎 sweep[0] 一致`);
+check(cc.includes("P 节点最大并发预估") && cc.includes("D 节点最大并发预估"), true, "含 P/D 节点双 Sheet 切换页");
+const conc14 = c14.pd_concurrency.prefill.total_concurrency;
+check(cc.includes(`<b>${conc14} 个</b>`), true, `P 节点最大并发=${conc14} 与引擎 pd_concurrency.prefill 一致`);
+check(cc.includes("仅按显存估算，P 与 D 容量独立，不能相加"), true, "说明 P/D 口径");
 check(cc.includes("KV Cache block数"), true, "含 KV 池块数推导");
 
 console.log(failed ? `\n${failed} FAILED` : "\nALL PASS");

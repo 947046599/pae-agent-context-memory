@@ -11,6 +11,8 @@ const load = (rel) => require(path.join(root, rel));
 load("js/engine/util.js");
 load("js/engine/common.js");
 load("js/engine/device.js");
+load("js/format.js");
+load("js/latex.js");
 const { cdiv, roundN, dget, fmtPct } = globalThis.KVC.util;
 const KVC = globalThis.KVC;
 
@@ -127,13 +129,56 @@ console.log("kvIndex:");
 load("js/engine/kv_index.js");
 const KI = KVC.kvIndex;
 ok(KI, "kvIndex 模块已加载");
-// 支持集合:与 visualizer 对齐 + GLM-5.3 / Hy4-preview / DSV4.1
+// 支持集合:覆盖全部模型（不再限制 33 模型白名单）
 for (const n of ["GLM-5", "GLM-5.1", "GLM-5.2", "GLM-5.3", "Hy4-preview", "DeepSeek-V3.2",
   "Kimi-K2.5", "MiniMax-M3", "Qwen3-32B", "Qwen3.5-27B", "Step-5-Preview",
-  "DeepSeek-V4.1-Flash-1017"]) ok(KI.supports(n), `${n} 应支持 KV + Index`);
-for (const n of ["Ling-2.5-1T", "Ring-2.5-1T", "GLM-4.7",
+  "DeepSeek-V4.1-Flash-1017", "Ling-2.5-1T", "Ring-2.5-1T", "GLM-4.7",
   "Kimi-K3", "DeepSeek-Math-V2", "Qwen3.8-2B", "Step-3.5-Flash"]) {
-  ok(!KI.supports(n), `${n} 不应计算/展示 KV + Index`);
+  ok(KI.supports(n), `${n} 应支持 KV + Index`);
+}
+
+// 正交架构分类（5 大 KV 族 + 显存/分片特征）
+{
+  const cV41 = C.classifyArchitecture({ model_type: "deepseek_v41", kv_source_layer_ids: [2, 8], n_routed_experts: 384, vision_config: {} });
+  eq(cV41.kv_family, "v41_cross_layer", "classifyArchitecture V4.1");
+  eq(cV41.mem_traits.modality, "vl", "classifyArchitecture V4.1 VL");
+  const cV4 = C.classifyArchitecture({ compress_ratios: [0, 4], n_routed_experts: 256 });
+  eq(cV4.kv_family, "v4_compressed", "classifyArchitecture V4");
+  const cSwa = C.classifyArchitecture({ model_type: "step5", sliding_window: 512, layer_types: ["full_attention", "sliding_attention"], moe_num_experts: 384 });
+  eq(cSwa.kv_family, "swa_hybrid", "classifyArchitecture SWA hybrid");
+  eq(cSwa.kv_traits.indexer, "step5_summary", "classifyArchitecture Step5 summary");
+  const cLin = C.classifyArchitecture({ model_type: "bailing_hybrid", kv_lora_rank: 512, qk_rope_head_dim: 64, num_experts: 256 });
+  eq(cLin.kv_family, "linear_hybrid", "classifyArchitecture LinearHybrid MLA");
+  eq(cLin.kv_traits.attn_type, "mla", "classifyArchitecture LinearHybrid attn_type=mla");
+  const cFull = C.classifyArchitecture({ model_type: "qwen3", hidden_size: 5120, num_attention_heads: 64, num_key_value_heads: 8 });
+  eq(cFull.kv_family, "single_group_full", "classifyArchitecture Standard GQA");
+  eq(cFull.mem_traits.ffn_type, "dense", "classifyArchitecture Dense FFN");
+  eq(cFull.mem_traits.modality, "text", "classifyArchitecture Text");
+}
+
+// Kimi-K3 / Ling-2.5 (LinearHybrid-MLA) & Step-3.5-Flash (SWA) & V4.1 A2 非 packed
+{
+  const k3kvi = KI.compute({
+    model_type: "kimi_linear", num_hidden_layers: 93, kv_lora_rank: 512, qk_rope_head_dim: 64,
+    linear_attn_config: { kda_layers: Array.from({ length: 70 }, (_, i) => i), full_attn_layers: Array.from({ length: 23 }, (_, i) => 70 + i) },
+  }, { tokens: 1024, sequences: 2, tp: 8, kvBytesPerElem: 2 });
+  eq(k3kvi.family, "linear_mla_hybrid", "Kimi-K3 kvIndex 走 linear_mla_hybrid");
+  eq(k3kvi.kvBytes, 2 * 1024 * 23 * 576 * 2, "Kimi-K3 仅计 23 个 full MLA 层");
+
+  const s35kvi = KI.compute({
+    model_type: "step3p5", num_hidden_layers: 45, head_dim: 128, sliding_window: 512,
+    layer_types: Array.from({ length: 45 }, (_, i) => (i % 4 === 0 ? "full_attention" : "sliding_attention")),
+  }, { tokens: 1024, sequences: 1, tp: 4, kvBytesPerElem: 2 });
+  eq(s35kvi.family, "mixed_full_sliding_gqa", "Step-3.5-Flash kvIndex 走 mixed_full_sliding_gqa");
+  // kvh=8, TP=4 -> local_kv_heads=2; full=12, sw=33
+  eq(s35kvi.kvBytes, 1 * 2 * 2 * 128 * 2 * (12 * 1024 + 33 * 512), "Step-3.5-Flash resolveKvHeads=8");
+
+  const v41A2 = KI.compute({
+    model_type: "deepseek_v41", num_hidden_layers: 4, head_dim: 512, sliding_window: 128,
+    compress_ratios: [0, 2, 0, 1], kv_source_layer_ids: [1, 3], index_head_dim: 128, candidate_source_layer_id: 3,
+  }, { tokens: 1024, sequences: 2, tp: 8, kvBytesPerElem: 1, deviceFamily: "A2" });
+  eq(v41A2.kvBytes, 2 * (4 * 128 * 1024 + (512 + 1024) * 1024), "V4.1 A2 deviceFamily 强制走非 packed BF16 (1024B)");
+  eq(v41A2.indexBytes, 2 * (512 + 1024) * 130, "V4.1 A2 非 packed Index 130B/state（无 folded）");
 }
 const T = 131072, S = 8;
 // DSA/MLA:GLM-5.2 结构(78 层,21 个 full indexer)
@@ -144,14 +189,14 @@ const glmCfg = {
 };
 let kr = KI.compute(glmCfg, { tokens: T, sequences: S, tp: 8, modelName: "GLM-5.2" });
 eq(kr.family, "dsa_mla", "GLM 走 DSA/MLA");
-eq(kr.kvBytes, S * T * 78 * 576, "GLM KV = 8×131072×78×576 (MLA 不除以 TP)");
-eq(kr.indexBytes, S * T * 21 * (128 + 4), "GLM Index = 8×131072×21×(128+4)");
-eq(kr.total, S * T * (78 * 576 + 21 * 132), "GLM KV + Index 合计");
+eq(kr.kvBytes, S * T * 78 * 656, "GLM KV = 8×131072×78×656 (MLA 不除以 TP)");
+eq(kr.indexBytes, S * T * 21 * 256, "GLM Index = 8×131072×21×256");
+eq(kr.total, S * T * (78 * 656 + 21 * 256), "GLM KV + Index 合计");
 // 无 indexer_types 时按全 full(与 layout_glm.py 一致)
 kr = KI.compute({ num_hidden_layers: 61, kv_lora_rank: 512, qk_rope_head_dim: 64,
   index_head_dim: 128 }, { tokens: T, sequences: S, tp: 8, modelName: "DeepSeek-V3.2" });
 eq(kr.family, "dsa_mla", "DSV3.2 走 DSA/MLA");
-eq(kr.indexBytes, S * T * 61 * (128 + 4), "DSV3.2 index 层数 = 全部层(含 fp8 scale)");
+eq(kr.indexBytes, S * T * 61 * 256, "DSV3.2 index 层数 = 全部层(默认 BF16)");
 // 纯 MLA(无 index_head_dim)
 kr = KI.compute({ num_hidden_layers: 61, kv_lora_rank: 512, qk_rope_head_dim: 64 },
   { tokens: T, sequences: S, tp: 8, modelName: "DeepSeek-V3" });
@@ -178,6 +223,7 @@ eq(kr.indexBytes, 2 * (512 + 1024) * 68, "V4.1 A5 packed: 仅 owns_k=kv_source_l
 // Hybrid block size + GLM-DSA effBpt + layerSplit 回归验证
 load("js/engine/layout.js");
 load("js/engine/layout_glm.js");
+load("js/engine/layout_glm5_next.js");
 load("js/engine/profile.js");
 {
   const q27 = {
@@ -212,7 +258,7 @@ kr = KI.compute({ num_hidden_layers: 60, num_key_value_heads: 4, head_dim: 128,
     sparse_attention_freq: [0, 0, 0].concat(Array(57).fill(1)) } },
   { tokens: T, sequences: S, tp: 8, modelName: "MiniMax-M3" });
 eq(kr.family, "minimax_msa", "MiniMax M3 走 MSA");
-eq(kr.kvBytes, S * T * 60 * 2 * 1 * 128, "M3 KV");
+eq(kr.kvBytes, S * T * (57 + 3 * 2) * 2 * 1 * 128, "M3 KV 密集层保留 BF16");
 eq(kr.indexBytes, S * T * 57 * 128, "M3 index = 57 个 sparse 层");
 // standard GQA
 kr = KI.compute({ num_hidden_layers: 64, num_key_value_heads: 8, head_dim: 128 },
@@ -270,6 +316,30 @@ eq(C.chatTemplateTokens(undefined, "deepseek_v4"), 0, "undefined 模式 → 0");
 eq(C.chatTemplateTokens("unknown-mode", "deepseek_v4"), null, "未知模式 → null");
 eq(C.CHAT_TEMPLATE_TOKENS.deepseek_v4["chat-thinking"], 83, "V4 常量 thinking=83");
 eq(C.CHAT_TEMPLATE_TOKENS.deepseek_v41["chat-thinking"], 30, "V4.1 常量 thinking=30");
+
+// ---------- latex: 离线 LaTeX 数学渲染器 ----------
+console.log("latex:");
+{
+  const L = KVC.latex;
+  const htmlFrac = L.render(String.raw`\left\lfloor \frac{N_{\text{可用}} - B_P}{B_R} \right\rfloor \times \text{DP}`);
+  const visFrac = htmlFrac.replace(/data-tex="[^"]*"/g, "");
+  ok(htmlFrac.includes('class="kvc-math"') && htmlFrac.includes("data-tex="), "latex.render 包含 kvc-math 与 data-tex");
+  ok(visFrac.includes('class="m-frac"') && visFrac.includes('class="m-num"') && visFrac.includes('class="m-den"'), "latex.render 渲染分数");
+  ok(visFrac.includes("m-delim m-tall") && visFrac.includes("⌊") && visFrac.includes("⌋"), "latex.render 渲染自适应 floor 定界符");
+  ok(visFrac.includes("×") && visFrac.includes("DP"), "latex.render 渲染乘法与中文/罗马文文本");
+  ok(!/\\[A-Za-z]+/.test(visFrac), "latex.render 可见 HTML 无未解析的反斜杠命令残留");
+
+  const htmlLim = L.render(String.raw`\sum_{g=1}^{6} x_g^2 + \max_{L \in [1, 100]} B(L)`, { display: true });
+  const visLim = htmlLim.replace(/data-tex="[^"]*"/g, "");
+  ok(htmlLim.includes("kvc-math-block") && visLim.includes("m-op-limits") && visLim.includes("∑") && visLim.includes("max"),
+    "latex.render display 模式渲染 sum/max 上下标限");
+  ok(visLim.includes("m-subsup"), "latex.render 同时带下标与上标时渲染 m-subsup");
+
+  const htmlEsc = L.render(String.raw`\text{<script> & "} \le a < b`);
+  const visEsc = htmlEsc.replace(/data-tex="[^"]*"/g, "");
+  ok(!visEsc.includes("<script>") && visEsc.includes("&lt;script&gt;") && visEsc.includes("&amp;"),
+    "latex.render 对特殊字符正确做 HTML 转义");
+}
 
 console.log(`\nunit: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
