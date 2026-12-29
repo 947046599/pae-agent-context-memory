@@ -191,7 +191,12 @@ console.log("2. host_memory KV + Index Cache 展示校验:");
   const pool = res.combinations[0];
   const allocated = pool.num_blocks * pool.bytes_per_block;
   eq(pool.runtime_meta.allocated_bytes, allocated, "V4.1 按块计算物理占用");
-  ok(fakeEl("host-memory").innerHTML.includes(KVC.format.fmtNum(allocated / 2 ** 30, 3) + " GiB"), "展示已分配池容量");
+  const v41KvIdx = KVC.kvIndex.compute(
+    KVC.catalog.activeModelConfig(v41M, { currentVariant: null }),
+    { tokens: 131072, sequences: 8, tp: 1, kvBytesPerElem: 1, indexBytesPerElem: 1, modelName: v41M.name },
+  );
+  ok(fakeEl("host-memory").innerHTML.includes(KVC.format.fmtNum(v41KvIdx.total / 2 ** 30, 3) + " GiB"),
+    "展示 128k × 8 基准 KV + Index Cache");
   const tiles = fakeEl("kpi-tiles").innerHTML;
   ok(tiles.includes(">Per Token Size</span>") &&
     tiles.includes(KVC.format.fmtBytes(pool.runtime_meta.rank_page_bytes_per_token)), "Per Token Size 保留每 rank 页字节值");
@@ -241,6 +246,44 @@ console.log("2. host_memory KV + Index Cache 展示校验:");
   }
   KVC.app.state.zeroMode = false;
 
+  // 与 GitCode 页面同配置回归：DeepSeek-V4-Flash-0731 / 950DT / TP=EP=8 / 0.9。
+  const flashM = byName.get("DeepSeek-V4-Flash-0731");
+  const flashV = KVC.catalog.variantOptions(flashM)
+    .find((v) => KVC.catalog.variantKey(v).toLowerCase() === "eco-tech/deepseek-v4-flash-0731-w8a8");
+  KVC.app = { state: { currentModel: flashM, currentVariant: flashV, zeroMode: false } };
+  const flashRes = KVC.evaluate.evaluateFromConfig({
+    model: flashM.compute_name || flashM.name,
+    model_config: KVC.catalog.activeModelConfig(flashM, { currentVariant: flashV }),
+    weight_repo: KVC.catalog.variantKey(flashV),
+    quantization: flashV.quant || "w8a8",
+    device_type: "950DT",
+    npu_hbm_override_gb: 96,
+    num_npus: 8,
+    input_len: 16467,
+    output_len: 1024,
+    checkpoint_weight_gb_per_npu: 39.599,
+    enable_dsa_cp: true,
+    enable_prefix_caching: true,
+    serving: {
+      tp: 8, ep: 8, dp: 1, max_model_len: 1048576, max_num_seqs: 64,
+      max_num_batched_tokens: 8192, gpu_memory_utilization: 0.9,
+      block_size: 128, num_speculative_tokens: 7, spec_method: "dspark",
+    },
+  }, {});
+  const flashC = flashRes.combinations[0];
+  KVC.kpi.render(flashRes);
+  KVC.hostMemory.render(flashRes);
+  const flashKpi = fakeEl("kpi-tiles").innerHTML;
+  const flashMem = fakeEl("host-memory").innerHTML;
+  eq(flashC.kv_cache_size, 3573616, "DeepSeek-V4-Flash KV Cache Size 对齐 GitCode");
+  ok(flashKpi.includes('<span>Prefill:</span> <strong class="kpi-value">64</strong>'),
+    "DeepSeek-V4-Flash Prefill 并发按 max_num_seqs=64 显示");
+  ok(flashKpi.includes('<span>Decode:</span> <strong class="kpi-value">64</strong>'),
+    "DeepSeek-V4-Flash Decode 并发按 max_num_seqs=64 显示");
+  ok(flashMem.includes("3.401 GiB"), "DeepSeek-V4-Flash KV + Index Cache 显示 3.401 GiB");
+  ok(flashMem.includes("0.251 GiB"), "DeepSeek-V4-Flash NPU graph memory 显示 0.251 GiB");
+  ok(fakeEl("hero-memory").innerHTML.includes(">41<"), "DeepSeek-V4-Flash 预算显示 41 GiB");
+
   // 高 KV 场景与 PD 分离双 Sheet 切换 + KPI 联动校验
   const qwenM = byName.get("Qwen3-32B");
   KVC.app = { state: { currentModel: qwenM, zeroMode: false } };
@@ -254,6 +297,9 @@ console.log("2. host_memory KV + Index Cache 展示校验:");
   const highKvRes = KVC.evaluate.evaluateFromConfig(highInput, {});
   const highC = highKvRes.combinations[0];
   const pdHigh = highC.pd_concurrency;
+  const displayCap = highC.effective_concurrency.max_num_seqs;
+  const shownPrefill = Math.min(pdHigh.prefill.total_concurrency, displayCap);
+  const shownDecode = Math.min(pdHigh.decode.total_concurrency, displayCap);
   ok(Boolean(pdHigh && pdHigh.prefill && pdHigh.decode), "Qwen3-32B 产出 pd_concurrency.prefill / decode");
   ok(pdHigh.prefill.resident_held_blocks < pdHigh.decode.peak_held_blocks,
     `长输出 GQA P 节点常驻(${pdHigh.prefill.resident_held_blocks}) < D 节点峰值(${pdHigh.decode.peak_held_blocks})`);
@@ -293,8 +339,8 @@ console.log("2. host_memory KV + Index Cache 展示校验:");
     ok(html.includes(">Max Concurrency</span>") && !html.includes("节点"), "并发标题独立于当前标签");
     const rows = Array.from(html.matchAll(/<div class="kpi-row kpi-capacity"><span>(Prefill|Decode):<\/span> <strong class="kpi-value">([^<]+)<\/strong><\/div>/g));
     eq(rows.length, 2, "两行并发");
-    eq(rows[0]?.[1] + " " + rows[0]?.[2], "Prefill " + pdHigh.prefill.total_concurrency, "第一行 Prefill");
-    eq(rows[1]?.[1] + " " + rows[1]?.[2], "Decode " + pdHigh.decode.total_concurrency, "第二行 Decode");
+    eq(rows[0]?.[1] + " " + rows[0]?.[2], "Prefill " + shownPrefill, "第一行 Prefill");
+    eq(rows[1]?.[1] + " " + rows[1]?.[2], "Decode " + shownDecode, "第二行 Decode");
   }
   checkCapacityTile(kpiP);
   const concP = fakeEl("concurrency").innerHTML;

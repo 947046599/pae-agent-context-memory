@@ -528,9 +528,28 @@
     const isMoeModel = mc ? Boolean(mc.isMoe) : isMoeConfig(cfg);
     const enableEp = mc ? Boolean(mc.enableEp) : isMoeModel;
     const localExp = nExp ? nExp / Math.max(1, ep) : 0;
-    // 物理池只计一次。单请求块占用是池内的逻辑份额。
     const stride = rm.physical_bytes_per_block || c.bytes_per_block || 0;
-    const kvIndex = zero ? 0 : (rm.allocated_bytes ?? (c.num_blocks || 0) * stride) / GIB;
+    const modelObj = (KVC.app && KVC.app.state && KVC.app.state.currentModel) || null;
+    const modelName = (modelObj && modelObj.name) || kv.model || "";
+    const computeName = (modelObj && modelObj.compute_name) || "";
+    const kvSupported = Boolean(KVC.kvIndex
+      && (KVC.kvIndex.supports(modelName) || KVC.kvIndex.supports(computeName)));
+    const kvDtVal = String(rm.kv_cache_dtype || "auto").toLowerCase();
+    const devFam = KVC.device ? KVC.device.normalizeDeviceFamily(kv.device_type || "") : "";
+    const isV4Family = Boolean(kv.v4_structural || c.v41_layout || c.v4_layout);
+    const kvB = kvDtVal === "fp8" ? 1
+      : (kvDtVal === "bf16" ? 2 : ((isV4Family && devFam === "A5") ? 1 : 2));
+    const liC8 = Boolean(rm.enable_sparse_li_c8) && devFam !== "A5";
+    const idxB = liC8 ? 1 : kvB;
+    const kvIdx = (kvSupported && KVC.kvIndex)
+      ? KVC.kvIndex.compute(cfg, {
+        tokens: 131072, sequences: zero ? 0 : 8, tp: Math.max(1, tp),
+        kvBytesPerElem: kvB, indexBytesPerElem: idxB,
+        modelName: KVC.kvIndex.supports(modelName) ? modelName : computeName,
+      })
+      : null;
+    const kvPoolIndex = zero ? 0 : (rm.allocated_bytes ?? (c.num_blocks || 0) * stride) / GIB;
+    const kvIndex = kvIdx ? kvIdx.total / GIB : kvPoolIndex;
 
     const zeroMem = {
       activation: 0, activationBaseBytes: 0, activationMoeBytes: 0,
@@ -584,23 +603,30 @@
     const steps = [];
     {
       const pd = c.pd_concurrency;
-      const st = [
-        ["每 rank 分配池", F.fmtTokens(poolBlocks) + " 块 × " + F.fmtTokens(stride) + " B", gibv(kvIndex)],
-      ];
-      const layout = !zero && c.glm5_next_layout;
-      if (layout) {
-        st.push(["主页面（MLA / KDA）", layout.main_slots + " × " + F.fmtTokens(layout.main_page_bytes) + " B",
-          F.fmtTokens(layout.main_slots * layout.main_page_bytes) + " B / 块"]);
-        st.push(["索引与尾部页面", layout.small_slots + " × " + F.fmtTokens(layout.small_page_bytes) + " B",
-          F.fmtTokens(layout.small_slots * layout.small_page_bytes) + " B / 块"]);
-      }
-      if (!zero && pd) {
-        for (const [label, blocks] of [
-          ["P 单请求驻留", pd.prefill.resident_held_blocks],
-          ["D 单请求峰值", pd.decode.peak_held_blocks],
-        ]) {
-          st.push([label, blocks + " 块 × " + c.bytes_per_block + " B（池内逻辑份额）",
-            gibv(blocks * c.bytes_per_block / GIB)]);
+      const st = [];
+      if (kvIdx && Array.isArray(kvIdx.rows)) {
+        for (const row of kvIdx.rows) {
+          const value = row.bytes !== null && row.bytes !== undefined
+            ? gibv(row.bytes / GIB) : String(row.text);
+          st.push([row.k, row.expr, value]);
+        }
+      } else {
+        st.push(["每 rank 分配池", F.fmtTokens(poolBlocks) + " 块 × " + F.fmtTokens(stride) + " B", gibv(kvIndex)]);
+        const layout = !zero && c.glm5_next_layout;
+        if (layout) {
+          st.push(["主页面（MLA / KDA）", layout.main_slots + " × " + F.fmtTokens(layout.main_page_bytes) + " B",
+            F.fmtTokens(layout.main_slots * layout.main_page_bytes) + " B / 块"]);
+          st.push(["索引与尾部页面", layout.small_slots + " × " + F.fmtTokens(layout.small_page_bytes) + " B",
+            F.fmtTokens(layout.small_slots * layout.small_page_bytes) + " B / 块"]);
+        }
+        if (!zero && pd) {
+          for (const [label, blocks] of [
+            ["P 单请求驻留", pd.prefill.resident_held_blocks],
+            ["D 单请求峰值", pd.decode.peak_held_blocks],
+          ]) {
+            st.push([label, blocks + " 块 × " + c.bytes_per_block + " B（池内逻辑份额）",
+              gibv(blocks * c.bytes_per_block / GIB)]);
+          }
         }
       }
       steps.push({ label: "KV + Index Cache", value: kvIndex, color: "var(--pie-kv)", steps: st });

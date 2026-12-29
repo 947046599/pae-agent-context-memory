@@ -27,6 +27,14 @@
     ].join("");
   }
 
+  function capByMaxSeqs(value, combo, kv) {
+    if (value == null) return value;
+    const dp = Math.max(1, Math.trunc(Number(combo && combo.dp) || 1));
+    const ecMax = combo && combo.effective_concurrency && combo.effective_concurrency.max_num_seqs;
+    const maxSeqs = Number(ecMax) || (Number(kv && kv.max_num_seqs) || 0) * dp;
+    return maxSeqs > 0 ? Math.min(Number(value), maxSeqs) : value;
+  }
+
   function render(kv) {
     if (KVC.app?.state?.zeroMode) {
       renderTiles("0", "0 B", 0, 0);
@@ -36,7 +44,8 @@
     const bpt = c.runtime_meta?.rank_page_bytes_per_token ?? kv.kv_bytes_per_token;
     const pd = c.runtime_meta?.feasibility?.feasible === false ? null : c.pd_concurrency;
     renderTiles(F.fmtTokens(c.kv_cache_size), F.fmtBytes(bpt),
-      pd?.prefill?.total_concurrency, pd?.decode?.total_concurrency);
+      capByMaxSeqs(pd?.prefill?.total_concurrency, c, kv),
+      capByMaxSeqs(pd?.decode?.total_concurrency, c, kv));
   }
 
   function renderError() {

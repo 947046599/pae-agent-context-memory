@@ -635,6 +635,9 @@ console.log("12. PA.memory.estimate & PA.memory.apply:");
 // =========================================================================
 console.log("13. DSpark spec_method & host_memory sync / SWA rendering:");
 {
+  app.selectByName("DeepSeek-V4-Flash-0731");
+  eq(fakeEl("f-gpu_memory_utilization").value, "0.9",
+    "DeepSeek-V4-Flash 默认 gpu_memory_utilization 对齐 GitCode 页面");
   app.selectByName("DeepSeek-V4.1-Flash-1017");
   fakeEl("f-spec_type").value = "mtp";
   fakeEl("f-num_speculative_tokens").value = "5";

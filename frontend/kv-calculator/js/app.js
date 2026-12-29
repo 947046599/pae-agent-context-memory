@@ -496,10 +496,8 @@
     el("f-attention_backend").value = "auto";
     el("f-pp").value = "1";
     el("f-pp_layer_partition").value = "";
-    // 两个字段不取模型参考部署值：
-    //   · 常规 KV 使用 CacheConfig 默认值；GLM-5.3 官方部署示例显式使用 0.9。
-    //   · max_model_len 默认取 config.json 的 max_position_embeddings
-    el("f-gpu_memory_utilization").value = m.name === "GLM-5.3-Flash" ? "0.9" : "0.92";
+    // 与 GitCode 页面保持相同的默认预算起点。
+    el("f-gpu_memory_utilization").value = "0.9";
     // NPU graph 张数 / CANN+PTA+算子预估:默认 5 张 / 1 GiB
     el("f-aclgraph_count").value = "5";
     el("f-cann_gb").value = "1";
