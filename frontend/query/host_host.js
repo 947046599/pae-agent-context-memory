@@ -39,6 +39,15 @@
     }
   }
 
+  function uploadBridgeSource(file) {
+    var g = groupApi();
+    if (!g || typeof g.uploadSource !== "function") return Promise.resolve(null);
+    return g.uploadSource("host", file).catch(function (error) {
+      if (error && error.name === "AbortError") throw error;
+      throw new Error("写入本机数据桥失败：" + ((error && error.message) || error));
+    });
+  }
+
   function rememberName(name) {
     var g = groupApi();
     var gid = activeGroupId();
@@ -325,8 +334,8 @@
     setWork(true);
     var mb = file.size ? (file.size / (1024 * 1024)).toFixed(1) : "?";
     var kind = isTable ? "解析表" : "Host trace";
-    setStatus("正在本地解析" + kind + "「" + file.name + "」（" + mb + " MB），文件不会上传…");
-    return loadAnalyzer().then(function (az) {
+    setStatus("正在本地解析" + kind + "「" + file.name + "」（" + mb + " MB），文件只在本机处理，不上传云端…");
+    return uploadBridgeSource(file).then(function () { return loadAnalyzer(); }).then(function (az) {
       return az.analyzeFile(file, { topN: 50 });
     }).then(function (data) {
       return persist({
@@ -342,7 +351,17 @@
   }
 
   function clear() {
-    return persist(null);
+    var g = groupApi();
+    var gid = activeGroupId();
+    var removed = g && gid && typeof g.removeSource === "function"
+      ? g.removeSource(gid, "host")
+      : Promise.resolve(null);
+    return removed.then(function () {
+      return persist(null);
+    }).catch(function (error) {
+      setStatus("移除 Host trace 失败：" + ((error && error.message) || error));
+      return null;
+    });
   }
 
   function forgetGroup() {
@@ -373,7 +392,7 @@
       var rec = recordOf(val);
       payload = rec;
       if (!rec && val && (val.cacheId || val.name)) {
-        setStatus("已保存的 Host 结果不在本机，请重新选择文件。解析在浏览器里完成，不会上传。", "bad");
+        setStatus("已保存的 Host 结果不在本机，请重新选择文件。解析在本机完成，不上传云端。", "bad");
       }
       writeSession(payload);
       pushToFrame();

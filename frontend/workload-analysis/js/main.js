@@ -17,6 +17,8 @@
   var list = [];          // store.list() 元信息缓存
   var cur = null;         // { id, rec, meta, segs: Map } 当前打开数据集
   var fullLoaders = new Map(); // rankKey → Promise<seg 完整>
+  var pageLoaders = new Map();
+  var aggregateCache = new Map();
   var appRef = null;
 
   function updateList() {
@@ -40,9 +42,15 @@
       return Promise.resolve(cur.segs.get(key));
     }
     if (fullLoaders.has(key)) return fullLoaders.get(key);
-    var p = IMP.readCached(STORE, id, key).then(function (text) {
-      if (!text) return null;
-      return g.PA.parse.parseFull(text, dir || key);
+    var bridgeLoad = typeof STORE.getFullSeg === 'function'
+      ? STORE.getFullSeg(id, key).catch(function () { return null; })
+      : Promise.resolve(null);
+    var p = bridgeLoad.then(function (bridgeSeg) {
+      if (bridgeSeg) return bridgeSeg;
+      return IMP.readCached(STORE, id, key).then(function (text) {
+        if (!text) return null;
+        return g.PA.parse.parseFull(text, dir || key);
+      });
     }).then(function (seg) {
       if (seg && !seg.err && cur && cur.id === id) {
         cur.segs.set(key, seg);
@@ -52,6 +60,111 @@
     }).finally(function () { fullLoaders.delete(key); });
     fullLoaders.set(key, p);
     return p;
+  }
+
+  function pageBounds(scope) {
+    return {
+      t0: scope && Number.isFinite(scope.t0) ? scope.t0 : null,
+      t1: scope && Number.isFinite(scope.t1) ? scope.t1 : null
+    };
+  }
+
+  function loadBridgePage(id, key, scope, baseSeg) {
+    if (!STORE.getSegmentPage || !baseSeg || !baseSeg.__bridgePaged) {
+      return Promise.resolve(baseSeg || null);
+    }
+    var bounds = pageBounds(scope);
+    var pageKey = [id, key, baseSeg.__bridgeSourceVersion || '', bounds.t0, bounds.t1].join('|');
+    var existing = cur && cur.segs.get(key);
+    if (existing && existing._bridgePageKey === pageKey) {
+      return Promise.resolve(existing);
+    }
+    if (pageLoaders.has(pageKey)) return pageLoaders.get(pageKey);
+    var request = {
+      source_version: baseSeg.__bridgeSourceVersion || null,
+      t0: bounds.t0,
+      t1: bounds.t1,
+      row_start: 0,
+      limit: 2000
+    };
+    var pending = STORE.getSegmentPage(id, key, request).then(function (page) {
+      return applyBridgePage(id, key, baseSeg, page, pageKey, true, bounds);
+    }).finally(function () { pageLoaders.delete(pageKey); });
+    pageLoaders.set(pageKey, pending);
+    return pending;
+  }
+
+  function applyBridgePage(id, key, baseSeg, page, pageKey, reset, bounds) {
+    if (!cur || cur.id !== id) return null;
+    if (!reset) {
+      var current = cur.segs.get(key);
+      if (!current || current._bridgePageKey !== pageKey) return current || null;
+    }
+    if (baseSeg.__bridgeSourceVersion && page.source_version &&
+        page.source_version !== baseSeg.__bridgeSourceVersion) {
+      throw new Error('Profiling 源数据已变化，请重新打开数据组');
+    }
+    var rows = reset || !Array.isArray(baseSeg.rows) ? [] : baseSeg.rows.slice();
+    var header = rows.length ? rows[0] : page.header;
+    var dataRows = page.rows || [];
+    var merged = Object.assign({}, baseSeg, {
+      rows: header ? [header].concat(rows.slice(1), dataRows) : [],
+      map: page.map || baseSeg.map,
+      _bridgePageKey: pageKey,
+      _bridgeT0: bounds.t0,
+      _bridgeT1: bounds.t1,
+      _bridgeNextStart: page.next_start,
+      _bridgeHasMore: !!page.has_more,
+      __bridgePartial: !!page.has_more
+    });
+    cur.segs.set(key, merged);
+    UI.refreshVm();
+    return merged;
+  }
+
+  function loadMoreBridgePage(id, key) {
+    var seg = cur && cur.id === id ? cur.segs.get(key) : null;
+    if (!seg || !seg.__bridgePaged || !seg._bridgeHasMore || !STORE.getSegmentPage) {
+      return Promise.resolve(seg || null);
+    }
+    var requestKey = [seg._bridgePageKey, seg._bridgeNextStart].join('|more|');
+    if (pageLoaders.has(requestKey)) return pageLoaders.get(requestKey);
+    var bounds = { t0: seg._bridgeT0, t1: seg._bridgeT1 };
+    var pending = STORE.getSegmentPage(id, key, {
+      source_version: seg.__bridgeSourceVersion || null,
+      t0: bounds.t0,
+      t1: bounds.t1,
+      row_start: seg._bridgeNextStart,
+      limit: 2000
+    }).then(function (page) {
+      return applyBridgePage(id, key, seg, page, seg._bridgePageKey, false, bounds);
+    }).finally(function () { pageLoaders.delete(requestKey); });
+    pageLoaders.set(requestKey, pending);
+    return pending;
+  }
+
+  function loadBridgeAggregate(id, key, range, filter) {
+    var seg = cur && cur.id === id ? cur.segs.get(key) : null;
+    if (!seg || !STORE.getSegmentAggregate) return Promise.reject(new Error('当前数据不支持桥侧聚合'));
+    var bounds = pageBounds(range);
+    var cacheKey = [
+      id, key, seg.__bridgeSourceVersion || '', bounds.t0, bounds.t1, String(filter || '').trim().toLowerCase()
+    ].join('|');
+    if (aggregateCache.has(cacheKey)) return Promise.resolve(aggregateCache.get(cacheKey));
+    return STORE.getSegmentAggregate(id, key, {
+      source_version: seg.__bridgeSourceVersion || null,
+      t0: bounds.t0,
+      t1: bounds.t1,
+      filter: String(filter || '')
+    }).then(function (aggregate) {
+      if (seg.__bridgeSourceVersion && aggregate.source_version &&
+          aggregate.source_version !== seg.__bridgeSourceVersion) {
+        throw new Error('Profiling 源数据已变化，请重新打开数据组');
+      }
+      aggregateCache.set(cacheKey, aggregate);
+      while (aggregateCache.size > 32) aggregateCache.delete(aggregateCache.keys().next().value);
+      return aggregate;
+    });
   }
 
   function rankDirOf(rec, key) {
@@ -635,14 +748,36 @@
       refresh: refreshCurrent,
       /* 点选某卡（如 tp 副本）而其算子明细未解析 → 后台按需解析
        *（ensureFullSeg 去重；完成后 refreshVm 自动补渲染，条带期间显示占位） */
-      ensure: function (rk) {
+      ensure: function (rk, scope) {
         if (!cur || !rk) return;
         var s = cur.segs.get(rk);
-        if (s && s.rows) return;
+        if (s && s.rows && !s.__bridgePaged) return;
+        if (s && s.__bridgePaged) {
+          loadBridgePage(cur.id, rk, scope, s).catch(function (e) {
+            UI.toast('加载分页失败：' + ((e && e.message) || e), 'err');
+          });
+          return;
+        }
         var dir = rankDirOf(cur.rec, rk);
-        ensureFullSeg(cur.id, rk, dir).catch(function (e) {
+        var openedId = cur.id;
+        ensureFullSeg(cur.id, rk, dir).then(function (seg) {
+          if (seg && seg.__bridgePaged && cur && cur.id === openedId) {
+            return loadBridgePage(cur.id, rk, scope, seg);
+          }
+          return seg;
+        }).catch(function (e) {
           UI.toast(dir + ' 解析失败：' + (e && e.message || e), 'err');
         });
+      },
+      loadMore: function (rk) {
+        if (!cur || !rk) return;
+        loadMoreBridgePage(cur.id, rk).catch(function (e) {
+          UI.toast('继续加载失败：' + ((e && e.message) || e), 'err');
+        });
+      },
+      aggregate: function (rk, range, filter) {
+        if (!cur || !rk) return Promise.reject(new Error('请先选择 Profiling 卡片'));
+        return loadBridgeAggregate(cur.id, rk, range, filter);
       },
       _list: list
     };
